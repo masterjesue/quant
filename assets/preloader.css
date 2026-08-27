@@ -1,0 +1,239 @@
+/* =============================================================================
+   preloader.css — splash da marca Anticovardia (dashboard.py e
+   diario_app_classico.py, mesmo assets/, ver tema.js) + as variantes
+   compactas reaproveitadas como spinner de carregamento em qualquer lugar
+   do sistema (troca de painel do menu, troca de ativo, dcc.Loading). Nunca
+   define cor própria: tudo deriva de --bg/--gold/--text2 (já em style.css)
+   via color-mix(), então segue o tema claro/escuro automaticamente.
+
+   Estrutura: as camadas visuais (.sq-pre-marca/.sq-pre-halo/.sq-pre-anel/
+   .sq-pre-logo-wrap/.sq-pre-sheen) são genéricas, sem prefixo de #id —
+   funcionam tanto dentro do splash de página cheia (#sq-preloader) quanto
+   dentro de um overlay de conteúdo (.sq-pre-overlay) ou de um spinner
+   inline (.sq-pre-marca--mini via custom_spinner do dcc.Loading). Só o
+   tamanho muda, via --sq-pre-marca-tam.
+   ============================================================================= */
+
+#sq-preloader {
+    position: fixed;
+    inset: 0;
+    z-index: 999999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    background: var(--bg);
+    transition: opacity 0.5s ease, visibility 0.5s ease;
+}
+
+#sq-preloader.sq-preloader--oculto {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+#sq-preloader .sq-pre-grain {
+    position: absolute;
+    inset: -20%;
+    pointer-events: none;
+    opacity: var(--pre-grain, 0.02);
+    mix-blend-mode: overlay;
+}
+
+#sq-preloader .sq-pre-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    opacity: 0;
+    transform: scale(0.86);
+    filter: blur(7px);
+    animation: sq-pre-entrada 1.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.sq-pre-marca {
+    --sq-pre-marca-tam: min(28vmin, 210px);
+    position: relative;
+    width: var(--sq-pre-marca-tam);
+    aspect-ratio: 1080 / 826;
+    display: grid;
+    place-items: center;
+}
+
+.sq-pre-marca--mini { --sq-pre-marca-tam: 40px; }
+.sq-pre-marca--media { --sq-pre-marca-tam: 76px; }
+
+.sq-pre-anel {
+    position: absolute;
+    inset: 6%;
+    border-radius: 50%;
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1.5px));
+    mask: radial-gradient(farthest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1.5px));
+}
+
+.sq-pre-anel--1 {
+    background: conic-gradient(from 0deg,
+        transparent 0deg, var(--gold) 40deg,
+        color-mix(in srgb, var(--gold) 65%, white) 78deg,
+        var(--gold) 110deg, transparent 205deg, transparent 360deg);
+    animation: sq-pre-girar 7s linear infinite;
+    opacity: 0.85;
+}
+
+.sq-pre-anel--2 {
+    inset: 13%;
+    background: conic-gradient(from 180deg,
+        transparent 0deg, color-mix(in srgb, var(--gold) 55%, transparent) 30deg,
+        var(--gold) 55deg, transparent 140deg, transparent 360deg);
+    animation: sq-pre-girar 5.2s linear infinite reverse;
+    opacity: 0.4;
+}
+
+/* Splash de página cheia (#sq-preloader) — removido por pedido do Jesué
+   (2026-08-13 e 2026-08-14): o halo lia como uma "sombra" suja no fundo
+   claro, e os anéis girando saem de cena pra dar lugar à animação de
+   candlesticks (.sq-pre-candles, ver abaixo). ESCOPADO só ao splash —
+   `.sq-pre-halo`/`.sq-pre-anel` continuam ativos nos spinners mini/media
+   (`_marca_mini_carregamento`, todo `dcc.Loading` do sistema), que nunca
+   foram pedidos pra mudar. Vazou pro seletor genérico numa correção
+   anterior (removia o halo em TODO lugar, não só aqui) — corrigido junto. */
+#sq-preloader .sq-pre-halo,
+#sq-preloader .sq-pre-anel {
+    display: none;
+}
+
+.sq-pre-logo-wrap {
+    position: relative;
+    width: 72%;
+    aspect-ratio: 1080 / 826;
+    z-index: 1; /* garante que a marca sempre pinte por cima de .sq-pre-candles */
+}
+
+.sq-pre-logo-img,
+.sq-pre-sheen {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+}
+
+.sq-pre-logo-img {
+    object-fit: contain;
+}
+
+/* luz varrendo só o traço das letras -- usa a própria imagem como máscara,
+   nunca escapa pro fundo, independente do tema */
+.sq-pre-sheen {
+    background: linear-gradient(115deg,
+        transparent 42%, color-mix(in srgb, var(--gold) 20%, white) 50%, transparent 58%);
+    background-size: 300% 300%;
+    -webkit-mask-image: url('anticovardia_av.png');
+    mask-image: url('anticovardia_av.png');
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    mix-blend-mode: overlay;
+    animation: sq-pre-varrer 3.4s ease-in-out infinite;
+}
+
+/* Candles de fundo (marca d'água) removidos (2026-08-19, pedido do
+   Jesué: "remova esses candles no fundo como marca d'água") -- passaram
+   por 3 formatos (escada subindo, pivô em N em destaque, marca d'água
+   discreta) sem convencer. Splash volta a ser só marca + rótulo, sem
+   camada extra atrás. JS de injeção removido junto em
+   assets/preloader.js (não sobra nenhum .sq-pre-candle* no DOM). */
+
+#sq-preloader .sq-pre-rotulo {
+    margin-top: 22px;
+    font-family: 'Space Grotesk', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.42em;
+    text-transform: uppercase;
+    color: var(--text2);
+    opacity: 0;
+    animation: sq-pre-rotulo-in 0.9s ease-out 0.7s forwards;
+}
+
+#sq-preloader .sq-pre-trilha {
+    margin-top: 14px;
+    width: 110px;
+    height: 1px;
+    background: color-mix(in srgb, var(--gold) 22%, transparent);
+    position: relative;
+    overflow: hidden;
+    opacity: 0;
+    animation: sq-pre-rotulo-in 0.9s ease-out 0.85s forwards;
+}
+
+#sq-preloader .sq-pre-trilha::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 34%;
+    background: linear-gradient(90deg, transparent, var(--gold), transparent);
+    animation: sq-pre-escanear 2.1s ease-in-out infinite;
+}
+
+@keyframes sq-pre-entrada {
+    to { opacity: 1; transform: scale(1); filter: blur(0); }
+}
+@keyframes sq-pre-girar {
+    to { transform: rotate(360deg); }
+}
+@keyframes sq-pre-respirar {
+    0%, 100% { opacity: 0.55; transform: scale(0.96); }
+    50% { opacity: 1; transform: scale(1.04); }
+}
+@keyframes sq-pre-varrer {
+    0% { background-position: 130% 0%; }
+    55%, 100% { background-position: -30% 0%; }
+}
+@keyframes sq-pre-rotulo-in {
+    to { opacity: 1; }
+}
+@keyframes sq-pre-escanear {
+    0% { transform: translateX(-140%); }
+    100% { transform: translateX(320%); }
+}
+
+:root { --pre-grain: 0.018; }
+:root[data-theme="dark"] { --pre-grain: 0.045; }
+
+/* -----------------------------------------------------------------------
+   Overlay de transição — troca de painel do menu / troca de ativo. Cobre
+   só a área de conteúdo (o pai precisa de position:relative — ver
+   #conteudo-principal em dashboard.py), nunca o menu lateral, pra manter
+   a navegação visível enquanto o conteúdo troca.
+   ----------------------------------------------------------------------- */
+.sq-pre-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 500;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: color-mix(in srgb, var(--bg) 85%, transparent);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    opacity: 0;
+    transition: opacity 0.3s ease;
+}
+.sq-pre-overlay.sq-pre-overlay--visivel {
+    display: flex;
+    opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #sq-preloader .sq-pre-stage { animation: none; opacity: 1; transform: none; filter: none; }
+    .sq-pre-halo,
+    .sq-pre-anel--1,
+    .sq-pre-anel--2,
+    .sq-pre-sheen,
+    #sq-preloader .sq-pre-trilha::after { animation: none !important; opacity: 0.7; }
+    #sq-preloader .sq-pre-rotulo,
+    #sq-preloader .sq-pre-trilha { animation: none !important; opacity: 1; }
+}

@@ -1,58 +1,36 @@
-/* Tokens de tema (2026-07-17, modo claro/escuro do SQ Padrão) — fonte
-   única de verdade das 10 cores semânticas antes hardcoded no dicionário
-   `C` de dashboard.py/diario_app_classico.py (ambos passaram a emitir
-   'var(--x)' em vez de hex cru — ver PALETA_GAUGE nesses arquivos pro
-   equivalente em hex literal, usado só onde CSS var não serve: Plotly e
-   Lightweight Charts). `--text-disabled`/`--stroke-strong` não fazem parte
-   dos 10 tokens "de negócio" — existem só pra dar contraparte clara aos
-   blocos --Dash-Text-x e --Dash-Stroke-x abaixo. Trocar `data-theme` no
-   <html> (assets/tema.js) é o único gatilho — tudo aqui reage sozinho.
-   Claro é o padrão do sistema (2026-07-20, pedido do Jesué) — `:root` sem
-   atributo carrega a paleta clara direto, escuro vira o override explícito
-   em `:root[data-theme="dark"]` (antes era o contrário). */
-:root {
-    /* 2026-07-17 — retrabalho: a primeira versão desta paleta (F3F4F8/
-       FFFFFF/DDE0EA) calculava contraste de TEXTO (WCAG) mas não contraste
-       ESTRUTURAL — bg-vs-panel era só 255→243 (~5% de salto relativo) e
-       border-vs-panel 255→221 (~13%), contra os ~50-60% do escuro abaixo.
-       Resultado real (screenshot, feedback Jesué): "perdeu os blocos, as
-       bordas e todo o desenho do layout" — os cards viravam branco-sobre-
-       branco, indistinguíveis da página. Branco não pode ficar mais claro
-       que 255 pra abrir esse degrau do lado do `panel` — a correção é
-       aprofundar `bg`/`border` E somar uma sombra suave (`--shadow-card`),
-       igual todo design system claro de referência (GitHub/Linear/Stripe)
-       já faz: em fundo claro, contraste de PAINEL se apoia em sombra +
-       borda, não só em delta de luminosidade. */
-    --bg: #E4E7F0; --panel: #FFFFFF; --border: #C7CCDC;
-    --gold: #A87C2E; --green: #128A55; --red: #B33A3A;
-    --text: #14141C; --text2: #5B5B78; --blue: #3573B5; --yellow: #8A6508;
-    --text-disabled: #9A9AB2; --stroke-strong: #AEB4C9;
-    --bolha-neutra: #EEF0F6; --bolha-atencao: #FBF3DE; --bolha-erro: #FBEAEA;
-    --mme21: #0F6E82;
-    --shadow-card: 0 1px 2px rgba(23, 28, 55, 0.06), 0 6px 16px rgba(23, 28, 55, 0.08);
+/* Fase 2.6 (2026-08-26): o <body> nunca teve regra de fundo/fonte neste
+   projeto — o visual sempre veio da <div> raiz do layout, que tem
+   `background: var(--bg)` e `minHeight: 100vh`. Funciona ate o momento em
+   que NAO funciona: overscroll, conteudo mais curto que a viewport, e
+   principalmente os PORTAIS do Mantine (Drawer/Modal/Popover), que o React
+   monta como filhos diretos do <body>, FORA da div raiz — por isso eles
+   herdavam a fonte padrao do navegador em vez da Inter.
+
+   Uma regra, os dois temas: as variaveis ja trocam sozinhas com
+   `data-theme`. */
+body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: Inter, system-ui, sans-serif;
 }
-:root[data-theme="dark"] {
-    --bg: #0A0A0F; --panel: #12121A; --border: #1C1C28;
-    --gold: #C8A96E; --green: #2ECC8A; --red: #E05C5C;
-    --text: #E8E8F0; --text2: #8888AA; --blue: #4A90D9; --yellow: #F0C040;
-    --text-disabled: #55556A; --stroke-strong: #2A2A3A;
-    /* Bolhas de mensagem do Mentor IA — tons quase-pretos, cada um com um
-       leve tingimento (neutro/atenção/erro). Achados hardcoded FORA do
-       dicionário `C` (não eram um dos 10 tokens) — ficariam escuros pra
-       sempre mesmo no modo claro, mesmo bug do gradiente do hero
-       (2026-07-17, achado real no screenshot de verificação). */
-    --bolha-neutra: #1A1A28; --bolha-atencao: #1A1A14; --bolha-erro: #1A1414;
-    /* Azul petróleo da MME21 (gráfico + ícone do olho ao lado) — cor
-       própria pedida pelo Jesué, sem relação com a paleta semântica de
-       mercado. */
-    --mme21: #1B4F5C;
-    /* Elevação de card — no escuro o degrau bg→panel→border (10,15→18,18,26
-       →28,28,40) já é ~50-60% de salto RELATIVO em cada passo (perceptível
-       mesmo com deltas absolutos pequenos, efeito Weber-Fechner em tons
-       baixos); sombra própria não faz falta. `none` preserva o visual atual
-       intocado. */
-    --shadow-card: none;
-}
+
+/* Os tokens :root / :root[data-theme="dark"] SAIRAM daqui em 2026-08-26
+   (Fase 2.1 do upgrade de UX/Design/Performance).
+
+   Agora a origem unica e `design_tokens.py`, que gera este bloco e o injeta
+   no <head> do index_string dos DOIS apps (dashboard.py e
+   diario_app_classico.py). O mesmo modulo deriva, da MESMA tabela, o hex
+   literal por tema pro Plotly, o dicionario `C` de estilos inline, o
+   `theme=` do MantineProvider e as variaveis --ag-* do AG Grid.
+
+   NAO redeclare --bg/--panel/--gold/... aqui: como este arquivo carrega
+   DEPOIS do <head>, uma declaracao solta aqui venceria a do Python em
+   silencio e o sistema voltaria a ter duas fontes de verdade — que era
+   exatamente o problema que esta fase resolveu.
+
+   O historico do retrabalho da paleta clara ("perdeu os blocos, as bordas e
+   todo o desenho do layout") esta preservado em design_tokens.py, junto dos
+   valores. */
 
 /* Switch de tema (aba Configurações) — pílula + bolinha deslizante, classe
    alternada direto via JS (assets/tema.js), nunca recriado pelo Dash —
@@ -234,6 +212,16 @@
     color: var(--text) !important;
     z-index: 2000 !important;
 }
+/* `.tz-card` (Mantine Card, `_bloco_diario` em diario_app_classico.py) tem
+   overflow:hidden por padrão do Mantine — a lista aberta de qualquer
+   dcc.Dropdown perto do fim do card fica cortada nela mesmo sendo
+   position:fixed (confirmado ao vivo 2026-08-15: dropdown "Corretora" na
+   aba Contas cortava a opção NinjaTrader, inclicável). Sem imagem/conteúdo
+   nenhum dependendo do clip de cantos arredondados nos usos atuais de
+   `.tz-card`, liberar overflow é seguro globalmente. */
+.tz-card.mantine-Card-root {
+    overflow: visible !important;
+}
 .dash-dropdown-option {
     /* 13px pra bater com a caixa fechada acima — era 10px, ilegível e
        destoando do resto da UI (feedback 2026-07-11). #chat-modelo
@@ -249,13 +237,25 @@
 
 /* Esconde as setas +/- nativas de <input type=number> — só fazem sentido
    no campo Lote (poucas unidades); em Alvo/Stop/Preço/Resultado/Saldo
-   ninguém vai clicar +/- até o valor certo (feedback diário.txt). */
+   ninguém vai clicar +/- até o valor certo (feedback diário.txt).
+
+   Achado real 2026-08-07: `className` de `dcc.Input` vai pro `<div class=
+   "dash-input-container">` que ENVOLVE o `<input>`, não pro `<input>` em
+   si — então `.no-spinner[type=number]` (as duas coisas no MESMO
+   elemento) nunca batia, o spinner nativo continuava visível mesmo com a
+   classe aplicada (pegou o Checklist Pré-Trade, mas provavelmente já
+   afetava Autocuidado/Meditação também). Corrigido pra cobrir os dois
+   casos: `.no-spinner` direto no input (se algum dia mudar de padrão) E
+   `.no-spinner` no container, mirando o `<input>` descendente. */
 .no-spinner::-webkit-outer-spin-button,
-.no-spinner::-webkit-inner-spin-button {
+.no-spinner::-webkit-inner-spin-button,
+.no-spinner input[type=number]::-webkit-outer-spin-button,
+.no-spinner input[type=number]::-webkit-inner-spin-button {
     -webkit-appearance: none;
     margin: 0;
 }
-.no-spinner[type=number] {
+.no-spinner[type=number],
+.no-spinner input[type=number] {
     -moz-appearance: textfield;
 }
 
@@ -478,10 +478,17 @@
     background: var(--border);
     color: var(--text);
 }
-/* Miniatura de print com "×" de remover que só aparece no hover
-   (pedido 2026-07-27) — ver `_thumb_com_remover` em diario_app_classico.py.
-   O × fica fora do fluxo (position:absolute) pra não empurrar a imagem, e a
-   área de clique é generosa o bastante pra acertar sem precisar de precisão. */
+/* Miniatura de print com "×" de remover (pedido 2026-07-27) — ver
+   `_thumb_com_remover` em diario_app_classico.py. O × fica fora do fluxo
+   (position:absolute) pra não empurrar a imagem.
+
+   2026-08-06 — bug real relatado pelo Jesué ("clico no × e não acontece
+   nada"): antes o × só ficava clicável (`pointer-events:auto`) durante
+   `:hover` — um alvo pequeno no canto da thumb, fora da própria imagem;
+   o mouse saía do `:hover` entre revelar e clicar e o clique caía no
+   vazio, sem erro nenhum (a callback nunca chegava a disparar). Corrigido:
+   SEMPRE visível/clicável, sem depender de hover. Tamanho acompanha a
+   thumb 2× maior (pedido no mesmo recado). */
 .diario-thumb-wrap {
     position: relative;
     display: inline-block;
@@ -489,29 +496,21 @@
 }
 .diario-thumb-x {
     position: absolute;
-    top: -6px;
-    right: -6px;
-    width: 20px;
-    height: 20px;
+    top: -8px;
+    right: -8px;
+    width: 26px;
+    height: 26px;
     padding: 0;
-    line-height: 18px;
+    line-height: 24px;
     text-align: center;
-    font-size: 14px;
+    font-size: 17px;
     font-weight: 700;
     border-radius: 50%;
     border: 1px solid var(--border);
     background: var(--panel);
     color: var(--red);
     cursor: pointer;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity .12s ease;
     box-shadow: 0 1px 4px rgba(0, 0, 0, .35);
-}
-.diario-thumb-wrap:hover .diario-thumb-x,
-.diario-thumb-x:focus-visible {
-    opacity: 1;
-    pointer-events: auto;
 }
 .diario-thumb-x:hover {
     background: var(--red);
@@ -725,4 +724,92 @@
 }
 .sq-submenu-item {
     font-size: 12px !important;
+}
+
+/* -------------------------------------------------------------------------
+   Toasts dentro do iframe do Diario (Fase 4.1, 2026-08-26).
+
+   Mesmo problema (e mesma correcao) de Drawer/Modal logo acima: o Mantine
+   posiciona o container de notificacoes com `position: fixed`, e dentro do
+   iframe isso resolve contra a altura TOTAL do conteudo — nao contra a
+   fatia visivel. Sem esta regra o toast renderiza a milhares de pixels da
+   tela, ou seja: o feedback de "salvo" simplesmente nunca aparece.
+
+   `--sq-vp-topo`/`--sq-vp-altura` sao escritas pelo PAI
+   (assets/diario_overlay_viewport.js), que mede a intersecao real do
+   iframe com a viewport. Nenhum JS novo — so reaproveitar o que ja existe.
+   ------------------------------------------------------------------------- */
+.diario-embutido .mantine-Notifications-root {
+    position: absolute !important;
+    /* Aqui `top`/`height` PRECISAM ser explicitos (e o unico jeito de
+       ancorar contra a fatia visivel do iframe), entao este container e
+       mesmo uma coluna de altura inteira. So nao bloqueia clique por
+       causa do `pointer-events: none` na regra base logo abaixo — nao
+       remova de la sem reler o bug de 2026-08-27 documentado ali. */
+    top: var(--sq-vp-topo, 0px) !important;
+    height: var(--sq-vp-altura, 100vh) !important;
+    bottom: auto !important;
+}
+
+/* -------------------------------------------------------------------------
+   Posicao dos toasts (Fase 4.1, 2026-08-26) — ancorada AQUI, nao pelo prop
+   `position` do NotificationContainer.
+
+   Motivo: o Diario ja precisa sobrescrever este MESMO seletor por CSS (o
+   `position:fixed` do Mantine e inutil dentro do iframe — ver a regra
+   `.diario-embutido .mantine-Notifications-root` logo acima). Ter a posicao
+   num lugar so evita duas fontes de verdade brigando entre si.
+
+   Nota de investigacao, pra ninguem repetir: eu cheguei a diagnosticar que
+   `position='bottom-right'` estava quebrado, porque o toast aparecia parado
+   ~400px FORA da tela em 4 amostras ao longo de 3,6s. Era artefato do
+   ambiente de teste — o navegador roda com o painel oculto e nao compoe
+   frames, entao `requestAnimationFrame` nunca dispara e a transicao de
+   entrada do Mantine congela no ponto inicial. Nao era bug da lib.
+   POSICAO E ANIMACAO DE TOAST NAO SAO VERIFICAVEIS SEM NAVEGADOR VISIVEL.
+   ------------------------------------------------------------------------- */
+.mantine-Notifications-root {
+    left: auto !important;
+    right: 16px !important;
+    bottom: 16px !important;
+    transform: none !important;
+    width: min(400px, calc(100vw - 32px)) !important;
+    max-width: calc(100vw - 32px) !important;
+
+    /* -----------------------------------------------------------------
+       BUG REAL, 2026-08-27 — a faixa direita inteira dos DOIS apps ficou
+       morta ao clique desde a Fase 4.1, e so caiu a ficha depois de duas
+       rodadas de feedback do Jesue ("o Personalizar nao funciona", "o
+       Editar do trade pendente tambem nao").
+
+       Causa: o Mantine ancora o root com `top` E `bottom`, e a regra
+       acima so trocava `bottom`. Com o `top` original preservado, o
+       container deixou de abracar o conteudo e virou uma COLUNA de
+       400px x altura-inteira-da-tela, z-index 2000, invisivel e vazia —
+       mas solida. Medido no DOM: `elementFromPoint` no centro do botao
+       Personalizar devolvia `.mantine-Notifications-root`, nunca o botao.
+       Todo controle alinhado a direita (o proprio Personalizar, as setas
+       subir/descer do painel, o "Editar" de cada pendencia no Historico)
+       estava debaixo dessa coluna.
+
+       Sao DUAS correcoes, de proposito:
+
+       `top: auto` conserta a GEOMETRIA — o container volta a ter altura
+       de conteudo (zero quando nao ha toast nenhum).
+
+       `pointer-events: none` conserta a CLASSE do bug. Geometria de
+       overlay e fragil: basta a proxima regra de posicionamento — ou o
+       `height` que o Diario JA precisa forcar logo acima, pro iframe —
+       reesticar o container pra ele voltar a bloquear tudo em silencio.
+       Com o root atravessavel e o clique reabilitado so em cada
+       notificacao, essa volta fica impossivel por construcao.
+       ----------------------------------------------------------------- */
+    top: auto !important;
+    pointer-events: none !important;
+}
+
+/* O clique volta a valer onde de fato serve: no card da notificacao (X de
+   fechar, acao). O root em volta continua atravessavel. */
+.mantine-Notifications-root > * {
+    pointer-events: auto;
 }

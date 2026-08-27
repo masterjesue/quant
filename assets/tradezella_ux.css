@@ -8,9 +8,16 @@
   animation: tz-fade-in-up 300ms ease both;
 }
 
+/* Fase 3.5 (2026-08-26): a sombra daqui era hardcoded pra modo CLARO —
+   no escuro, onde `--shadow-card` e `none` de proposito (o degrau
+   bg->panel->border ja da ~50-60% de salto relativo), o card ganhava uma
+   sombra preta que nao existe em lugar nenhum do design escuro. Agora o
+   hover usa a MESMA linguagem de elevacao do tema: no claro aprofunda a
+   sombra, no escuro clareia a borda. */
 .tz-card:hover {
   transform: translateY(-2px);
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--shadow-card-hover, var(--shadow-card));
+  border-color: var(--stroke-strong);
 }
 
 /* Fade-in escalonado — cada card na ordem em que aparece no DOM entra um
@@ -37,4 +44,97 @@
 /* Número animável (count-up) — ver assets/tradezella_ux.js */
 .tz-numero-animado {
   font-variant-numeric: tabular-nums;
+}
+
+
+/* =========================================================================
+   Fase 3.5 (2026-08-26) — AFORDANCIA DE INTERACAO
+
+   Diagnostico que motivou este bloco: o projeto inteiro tinha 8 regras
+   `:hover` no CSS, contra 473 elementos com estilo inline. Ou seja, a
+   esmagadora maioria das superficies clicaveis nao dava nenhum sinal de
+   que era clicavel — nem no hover, nem no foco de teclado.
+
+   Escopo deliberadamente conservador: so `cursor`, `background`,
+   `border-color`, `opacity` e o anel de foco. Nada aqui mexe em layout
+   (nem padding, nem tamanho, nem posicao), entao nenhum hover pode
+   deslocar conteudo e provocar clique errado.
+   ========================================================================= */
+
+/* Todo botao real vira clicavel aos olhos. `:not(:disabled)` pra nao
+   prometer interacao onde nao ha. Os botoes que ja tem tratamento proprio
+   (.btn-ativo, .sq-menu-item, .diario-zoom-btn-icone, .tag-chip-remover,
+   .diario-thumb-x, .tag-widget-limpar) ficam de fora — ja resolvidos. */
+button:not(:disabled):not(.btn-ativo):not(.sq-menu-item) {
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+button:not(:disabled):not(.btn-ativo):not(.sq-menu-item):hover {
+    background-color: color-mix(in srgb, var(--gold) 12%, transparent);
+    border-color: var(--stroke-strong);
+}
+button:not(:disabled):not(.btn-ativo):not(.sq-menu-item):active {
+    opacity: 0.82;
+}
+
+/* Linhas/cards clicaveis construidos como <div> (pattern-matching do Dash:
+   linha do Dia, card da Galeria, dia do calendario, chip de replay). Todos
+   ja usam cursor:pointer inline; aqui entra so o realce. */
+[id*='"type"'][role='button'],
+.tz-clicavel {
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.tz-clicavel:hover {
+    background-color: color-mix(in srgb, var(--gold) 8%, transparent);
+    border-color: var(--stroke-strong);
+}
+
+/* ANEL DE FOCO — acessibilidade de teclado.
+   Antes so existia um `outline: none` (no seletor de modelo do chat) e
+   nenhum anel positivo em lugar nenhum: navegar de Tab pelo app era
+   literalmente invisivel. `:focus-visible` (nao `:focus`) pra o anel
+   aparecer no teclado e NAO no clique de mouse. */
+:focus-visible {
+    outline: 2px solid var(--gold);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
+
+/* Cursor de ajuda onde ha titulo explicativo (padrao do card da KTrader:
+   um alvo pequeno de ajuda ao lado do titulo). */
+.tz-ajuda { cursor: help; }
+
+
+/* =========================================================================
+   Fase 3.6 (2026-08-26) — MOVIMENTO REDUZIDO
+
+   Ate aqui, `prefers-reduced-motion` cobria SO o splash
+   (assets/preloader.css). O stagger dos cards, o pulso de troca de ativo e
+   o piscar de posicao aberta ignoravam a preferencia do sistema.
+
+   O piscar em especial importa: `.diario-status-piscante` marca posicao
+   REAL aberta e roda `infinite`. Animacao infinita e exatamente o que a
+   preferencia existe pra desligar — mas a informacao nao pode sumir junto,
+   entao no lugar dela fica um estado estatico de destaque.
+   ========================================================================= */
+@media (prefers-reduced-motion: reduce) {
+    .tz-card {
+        animation: none !important;
+        transition: none !important;
+    }
+    .tz-card:hover { transform: none; }
+
+    #conteudo-principal.trocando-ativo { animation: none !important; }
+
+    .diario-status-piscante {
+        animation: none !important;
+        outline: 2px solid var(--gold);
+        outline-offset: 2px;
+    }
+
+    button:not(:disabled), .tz-clicavel, .sq-menu-coluna,
+    .sq-menu-texto, .sq-menu-chevron, .sq-arvore {
+        transition: none !important;
+    }
 }

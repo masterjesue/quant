@@ -8,6 +8,7 @@
 # e ticks novos desde a última sessão) — sem nenhuma ação manual do usuário.
 # =============================================================================
 
+import subprocess
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -24,6 +25,7 @@ from plotly.subplots import make_subplots
 import pandas as pd
 import numpy as np
 import threading
+import time
 import json
 import calendar
 import logging
@@ -46,17 +48,24 @@ if not log_sync_posicoes.handlers:
     log_sync_posicoes.addHandler(_handler_sync)
 
 import config_backtest as cfg
+import contas_ativos
 import config_operacional
 import persistencia
 import run_backtest
 import mt5_loader
 import diario_trade
+import design_tokens as dtok
+import componentes_ui as ui
 import diario_trade as dt
+import replay_tick
+import simulador_monte_carlo as smc
 import aprendizagem
 import tracados
 import indice_medo_ganancia
+import indice_vix
 import correlacao_ativos
 import calendario_economico as cal_eco
+import fred_dados
 import ai_analyst
 import metricas
 import backtesting_tick as backtest
@@ -69,6 +78,49 @@ try:
 except ImportError:
     MT5_OK = False
 
+# Flag: cTrader Open API disponível (Fase 3, 2026-08-11) — mesmo espírito
+# do MT5_OK: pacotes (twisted/ctrader-open-api) ou `credenciais_ctrader.py`
+# (gitignored, contém segredo — pode não existir em outra máquina) ausentes
+# degradam pra "sem sync cTrader", nunca derrubam o processo inteiro.
+try:
+    import ctrader_openapi_loader
+    import credenciais_ctrader
+    # Troca de conta Real/Demo via UI (2026-08-18) — resolve qual conta
+    # cTrader está ATIVA agora em `contas_ativos` e reatribui
+    # `credenciais_ctrader.CTRADER_OPENAPI` pra apontar pra ela, antes de
+    # qualquer classe de sessão (`_SessaoHistorico`/`_ClientePersistente`
+    # etc.) ler o módulo — todo o resto de `ctrader_openapi_loader.py`
+    # continua lendo `cred.CTRADER_OPENAPI["..."]` sem saber que a conta
+    # mudou, então basta reatribuir aqui uma vez. `None` (Demo sem
+    # credenciais Sandbox geradas ainda, ou nenhuma conta cTrader ativa)
+    # mantém o default (Real) sem quebrar nada.
+    _cred_ctrader_ativa = ctrader_openapi_loader.resolver_credenciais_ativas()
+    if _cred_ctrader_ativa:
+        credenciais_ctrader.CTRADER_OPENAPI = _cred_ctrader_ativa
+    CTRADER_OK = bool(credenciais_ctrader.CTRADER_OPENAPI.get("access_token"))
+except ImportError:
+    CTRADER_OK = False
+
+# Porta marcadora do processo filho `ctrader_sync_worker.py` (Troca de
+# conta via UI, 2026-08-18) — mesmo valor de `ctrader_sync_worker.
+# PORTA_MARCADOR`, usado só por `gp.garantir_processo_filho` (o worker não
+# fala HTTP, então isso nunca é um endereço real, só o "está vivo?" que
+# `porta_ocupada()` já sabe checar).
+CTRADER_SYNC_WORKER_PORTA = 8090
+
+# Flag: NinjaTrader ATI disponível (treino Apex, 2026-08-12) — mesmo
+# espírito do MT5_OK/CTRADER_OK: `pythonnet` ausente ou o NinjaTrader não
+# instalado nesta máquina degradam pra "sem sync NinjaTrader", nunca
+# derrubam o processo. Não importa `pythonnet`/`clr` aqui de propósito —
+# só isso já carregaria o runtime CLR pro processo (`pythonnet.load()`,
+# ver `ninjatrader_loader.py`), que só pode acontecer 1x e só deve
+# acontecer dentro da thread de sync dedicada, nunca no import do módulo.
+try:
+    import ninjatrader_loader
+    NINJATRADER_OK = ninjatrader_loader.dll_disponivel()
+except ImportError:
+    NINJATRADER_OK = False
+
 # =============================================================================
 # PALETA E TOKENS
 # =============================================================================
@@ -79,40 +131,16 @@ except ImportError:
 # ~300 usos de `C['x']` espalhados pelo arquivo. EXCEÇÃO: Plotly
 # (`gauge_cockpit`) não entende `var(...)` — usa `PALETA_GAUGE` abaixo, que
 # mantém os hex literais de verdade por tema.
-C = {
-    'bg':        'var(--bg)',
-    'panel':     'var(--panel)',
-    'border':    'var(--border)',
-    'gold':      'var(--gold)',
-    'green':     'var(--green)',
-    'red':       'var(--red)',
-    'text':      'var(--text)',
-    'text2':     'var(--text2)',
-    'blue':      'var(--blue)',
-    'yellow':    'var(--yellow)',
-}
-
-# Paleta paralela em hex literal — só pra Plotly (SVG renderizado a partir
-# do JSON da figura, não entende `var(--x)`). Mesmos 10 tokens de `C`/
-# assets/style.css, mantidos em sincronia manualmente (ver comentário lá).
-PALETA_GAUGE = {
-    'dark': {
-        'bg': '#0A0A0F', 'panel': '#12121A', 'border': '#1C1C28',
-        'gold': '#C8A96E', 'green': '#2ECC8A', 'red': '#E05C5C',
-        'text': '#E8E8F0', 'text2': '#8888AA', 'blue': '#4A90D9', 'yellow': '#F0C040',
-    },
-    'light': {
-        'bg': '#E4E7F0', 'panel': '#FFFFFF', 'border': '#C7CCDC',
-        'gold': '#A87C2E', 'green': '#128A55', 'red': '#B33A3A',
-        'text': '#14141C', 'text2': '#5B5B78', 'blue': '#3573B5', 'yellow': '#8A6508',
-    },
-}
-
-FONTS = {
-    'display': 'Space Grotesk, system-ui, sans-serif',
-    'mono':    'JetBrains Mono, monospace',
-    'body':    'Inter, system-ui, sans-serif',
-}
+# Fonte unica: design_tokens.py (Fase 2.1, 2026-08-26). `C`, `PALETA_GAUGE`
+# e `FONTS` continuam existindo com os MESMOS nomes e o MESMO conteudo — os
+# ~435 call-sites de `C[...]` e os 15 de `PALETA_GAUGE` nao mudam uma linha.
+# O que mudou e de onde vem: antes as 10 cores estavam declaradas 3x (aqui em
+# `var(--x)`, aqui de novo em hex por tema, e no :root de assets/style.css),
+# sincronizadas na mao. Agora o modulo gera as tres formas + o tema do Mantine
+# + as variaveis do AG Grid + o template do Plotly a partir de UMA tabela.
+C = dtok.C
+PALETA_GAUGE = dtok.PALETA_GAUGE
+FONTS = dtok.FONTS
 
 # =============================================================================
 # ESTADO GLOBAL
@@ -132,8 +160,46 @@ estado = {
     'posicoes_abertas': None,          # DataFrame — ver sincronizar_posicoes
     'sincronizando_posicoes': False,
     'reconciliando': False,            # ver _reconciliar_background
+    # Fase 4 (2026-08-11) — cotação ao vivo (bid/ask) por ativo cTrader,
+    # {'XAUUSD': {'bid':..., 'ask':..., 'atualizado_em':...}, ...}. Vazio
+    # até a primeira cotação chegar. Desde 2026-08-18 (Troca de conta via
+    # UI), quem povoa isto é `sincronizar_ctrader` (poll do relay JSON que
+    # `ctrader_sync_worker.py`, processo separado, escreve) — não mais
+    # populado direto por uma callback da conexão neste processo.
+    'ultimo_preco_ctrader': {},
+    # Integração NinjaTrader (treino Apex, 2026-08-12) — flag PRÓPRIA, mesmo
+    # espírito de 'sincronizando_ctrader'. A ATI não empurra evento (é
+    # síncrona, chamada-a-chamada — ver ninjatrader_loader.py), então o
+    # próprio ciclo de sync precisa lembrar o que já viu pra detectar
+    # fechamento por DELTA: 'ninjatrader_pedidos_conhecidos' (ids de ordem
+    # já processados, nunca reprocessa o mesmo), 'ninjatrader_pnl_
+    # realizado_anterior' (último RealizedPnL(conta) lido — a diferença pro
+    # valor atual é o PnL de qualquer fechamento, parcial ou total, desde o
+    # ciclo anterior; None só na primeira leitura, pra nunca confundir o
+    # saldo JÁ realizado antes do sync ligar com um fechamento novo).
+    # Gerenciamento de Contas e Carteiras (2026-08-14) — os 2 abaixo viraram
+    # dict POR CONTA (chave = `slug` da Conta em `contas_ativos.py`), não
+    # mais escalares — o loop de sync agora itera N contas NinjaTrader
+    # ativas (hoje sempre 1, `ninjatrader_sim101`), cada uma com seu
+    # próprio estado de correlação, nunca cruzando dado entre contas.
+    'sincronizando_ninjatrader': False,
+    'ninjatrader_pedidos_conhecidos': {},
+    'ninjatrader_pnl_realizado_anterior': {},
+    # Backfill de tick manual disparado pela UI de Configurações (Fase 2 do
+    # Replay, 2026-08-11) — substitui o comando de terminal
+    # `run_backtest.py --backfill-ticks`. `tick_backfill_status` é texto
+    # livre lido por `interval-slow` (30s de granularidade é suficiente,
+    # backfill real leva minutos).
+    'tick_backfill_rodando': False,
+    'tick_backfill_status': None,
 }
 lock = threading.Lock()
+
+# Filas thread-safe de deal/tick ao vivo do cTrader (Fase 3, 2026-08-11)
+# viviam aqui até 2026-08-18 — a conexão persistente que as populava
+# (`ao_receber_evento`/`ao_receber_tick`) mudou de processo (ver
+# `ctrader_sync_worker.py`, que mantém sua PRÓPRIA fila local), então este
+# processo não precisa mais delas.
 
 # =============================================================================
 # CARREGAMENTO INICIAL (ao abrir o dashboard)
@@ -147,7 +213,20 @@ def carregar_bases():
 
     try:
         # Carrega o que já está salvo (instantâneo)
-        for ativo in cfg.ATIVOS:
+        for ativo in contas_ativos.ativos_motor():
+            df = persistencia.carregar_candles(ativo)
+            if df is not None:
+                with lock:
+                    estado['bases'][ativo] = df
+
+        # Ativos cTrader (Fase 4, 2026-08-11) — só carga estática (o que
+        # `run_backtest.py --setup-ctrader`/`--atualizar-ctrader` já
+        # calculou e salvou); SEM equivalente do loop incremental MT5
+        # acima (candle M5 novo pra XAUUSD/EURUSD não é recalculado
+        # automaticamente aqui — limitação conhecida, "preço ao vivo" no
+        # Quant Lab pra esses ativos vem da cotação bid/ask ao vivo via
+        # `estado['ultimo_preco_ctrader']`, não de candle novo fechando).
+        for ativo in contas_ativos.ativos_por_corretora("cTrader"):
             df = persistencia.carregar_candles(ativo)
             if df is not None:
                 with lock:
@@ -169,7 +248,7 @@ def carregar_bases():
                 else:
                     try:
                         mt5_loader.conectar()
-                        for ativo in cfg.ATIVOS:
+                        for ativo in contas_ativos.ativos_motor():
                             if persistencia.base_existe(ativo):
                                 df_novo = run_backtest.atualizar_incremental_silencioso(ativo)
                                 if df_novo is not None:
@@ -222,26 +301,62 @@ def carregar_bases():
                             estado['cotacoes_correlacionadas'] = cotacoes_correlacionadas
                             estado['fechamentos_di'] = fechamentos_di
 
+                        # Detecção automática de conta real/simulador
+                        # (Gerenciamento de Contas, 2026-08-14) — roda
+                        # ANTES do bloco de status abaixo (Fase 7) porque
+                        # o `id_conta` que ela resolve/cria é o mesmo que
+                        # o status de conexão agora precisa pra saber em
+                        # qual linha do `diario_status_conexao.parquet`
+                        # gravar. `trade_mode` é fato direto do terminal,
+                        # não palpite, então sempre confia (`forcar_tipo_
+                        # conta=True`). Falha aqui nunca derruba o resto
+                        # do ciclo de atualização (best-effort).
+                        try:
+                            conectividade = mt5_loader.checar_conectividade()
+                            conta = mt5_loader.obter_info_conta()
+                        except Exception:
+                            conectividade, conta = {}, None
+
+                        id_conta_mt5 = None
+                        try:
+                            tipo_conta_mt5 = mt5_loader.tipo_conta_atual()
+                            if conta and tipo_conta_mt5 is not None:
+                                id_conta_mt5 = contas_ativos.resolver_ou_registrar_conta_ativa(
+                                    corretora="MT5",
+                                    identificador_login=str(conta.get('login')),
+                                    tipo_conta_detectado=tipo_conta_mt5,
+                                    tipo_execucao=contas_ativos.TIPO_EXECUCAO_HEDGING,
+                                    nome_exibicao_sugerido=f"MT5 {conta.get('login')} ({conta.get('servidor')})",
+                                    forcar_tipo_conta=True,
+                                )
+                        except Exception:
+                            log_sync_posicoes.exception('Falha ao detectar tipo de conta MT5')
+                        if id_conta_mt5 is None:
+                            # Fallback: detecção não rodou neste ciclo
+                            # (ex: `conta` veio None) — resolve pra
+                            # "a conta MT5 ativa" mesmo assim, senão o
+                            # status de conexão fica sem lugar pra gravar.
+                            id_conta_mt5 = contas_ativos.resolver_conta_legado("MT5")
+
                         # Cabeçalho de conexão em Posição (Playbook,
                         # 2026-08-03) — capturado aqui (única thread que
                         # fala com o MT5 de verdade) e persistido pro
                         # processo FILHO (diario_app_classico.py) ler,
                         # mesmo padrão de `posicoes_abertas.parquet`.
                         try:
-                            conectividade = mt5_loader.checar_conectividade()
-                            conta = mt5_loader.obter_info_conta()
-                            persistencia.salvar_status_conexao({
-                                'conectado': conectividade.get('status') == 'ok',
-                                'status': conectividade.get('status'),
-                                'latencia_ms': conectividade.get('latencia_ms'),
-                                'login': conta.get('login') if conta else None,
-                                'servidor': conta.get('servidor') if conta else None,
-                                'saldo': conta.get('saldo') if conta else None,
-                                'patrimonio': conta.get('patrimonio') if conta else None,
-                                'margem_livre': conta.get('margem_livre') if conta else None,
-                                'moeda': conta.get('moeda') if conta else None,
-                                'atualizado_em': datetime.now(),
-                            })
+                            if id_conta_mt5 is not None:
+                                persistencia.salvar_status_conexao_conta(id_conta_mt5, {
+                                    'conectado': conectividade.get('status') == 'ok',
+                                    'status': conectividade.get('status'),
+                                    'latencia_ms': conectividade.get('latencia_ms'),
+                                    'login': conta.get('login') if conta else None,
+                                    'servidor': conta.get('servidor') if conta else None,
+                                    'saldo': conta.get('saldo') if conta else None,
+                                    'patrimonio': conta.get('patrimonio') if conta else None,
+                                    'margem_livre': conta.get('margem_livre') if conta else None,
+                                    'moeda': conta.get('moeda') if conta else None,
+                                    'atualizado_em': datetime.now(),
+                                })
                         except Exception:
                             pass
 
@@ -250,13 +365,40 @@ def carregar_bases():
                         with lock:
                             estado['erro'] = f"MT5: {str(e)[:60]}"
                         try:
-                            persistencia.salvar_status_conexao({
-                                'conectado': False, 'status': 'erro_conexao', 'latencia_ms': None,
-                                'login': None, 'servidor': None, 'saldo': None, 'patrimonio': None,
-                                'margem_livre': None, 'moeda': None, 'atualizado_em': datetime.now(),
-                            })
+                            id_conta_mt5_erro = contas_ativos.resolver_conta_legado("MT5")
+                            if id_conta_mt5_erro is not None:
+                                persistencia.salvar_status_conexao_conta(id_conta_mt5_erro, {
+                                    'conectado': False, 'status': 'erro_conexao', 'latencia_ms': None,
+                                    'login': None, 'servidor': None, 'saldo': None, 'patrimonio': None,
+                                    'margem_livre': None, 'moeda': None, 'atualizado_em': datetime.now(),
+                                })
                         except Exception:
                             pass
+
+        # Mentor de IA — Notícias do Dia: geração automática 1x/dia
+        # (2026-08-21, pedido do Jesué: "ele precisa gerar automaticamente
+        # no dia, e se eu achar necessário clico no botão pra gerar de
+        # novo" — antes só gerava sob clique manual, cache ficava velho
+        # por dias inteiros se ninguém clicasse). FORA do `if MT5_OK:`
+        # acima de propósito — não depende do MT5, só do calendário
+        # econômico + API do Gemini/OpenRouter. Roda neste mesmo ciclo de
+        # 30s de sempre (`carregar_bases`, via interval-slow) — na
+        # prática só dispara a chamada de API 1x por dia: a checagem em
+        # si (`carregar_analise_noticias`) é uma leitura de JSON em disco
+        # barata, e só segue pra geração de verdade quando `data` do
+        # cache ainda não é hoje. Só sucesso é cacheado (mesmo contrato
+        # de `ai_analyst.gerar_analise_noticias_dia`) — erro/429 tenta de
+        # novo no próximo ciclo, sem travar "gerado hoje" com uma falha.
+        # Lock de arquivo próprio (`ai_analyst._lock_analise_noticias`)
+        # evita corrida com um clique manual simultâneo no botão.
+        try:
+            cache_noticias = ai_analyst.carregar_analise_noticias()
+            hoje_str = date.today().isoformat()
+            if not cache_noticias or cache_noticias.get('data') != hoje_str:
+                resumo_calendario = cal_eco.montar_resumo_para_mentor_ia()
+                ai_analyst.gerar_analise_noticias_dia(resumo_calendario)
+        except Exception:
+            pass
 
     except Exception as e:
         with lock:
@@ -300,97 +442,10 @@ def _fmt_ts(iso_str) -> str:
         return '—'
 
 
-def gauge_cockpit(valor_norm: float, label: str, sub: str, cor: str, tema: str = 'light') -> go.Figure:
-    """
-    Velocímetro estilo cockpit aeronáutico — arco angular com agulha.
-    valor_norm: 0.0 (mínimo) a 1.0 (máximo), 0.5 = neutro.
-
-    `tema` (2026-07-17) seleciona `PALETA_GAUGE['dark'|'light']` — Plotly
-    renderiza em SVG a partir do JSON da figura, não entende `var(--x)`
-    (ao contrário do resto da UI, que usa `C['x']` = 'var(--x)' e reage
-    sozinho a data-theme). `cor` continua vindo já resolvido em hex
-    literal pelo chamador (ver construir_hero).
-    """
-    p = PALETA_GAUGE.get(tema, PALETA_GAUGE['light'])
-    ang_min, ang_max = 225, -45  # graus, sentido horário no SVG
-    ang = ang_min + (ang_max - ang_min) * valor_norm
-
-    fig = go.Figure()
-
-    # Arco de fundo (zona vermelha → amarela → verde)
-    for i, (a_start, a_end, c) in enumerate([
-        (225, 165, p['red']),
-        (165, 105, p['yellow']),
-        (105, 45,  p['green']),
-        (45,  -45, p['green']),
-    ]):
-        thetas = np.linspace(np.radians(a_start), np.radians(a_end), 30)
-        x_out = [0.85 * np.cos(t) for t in thetas]
-        y_out = [0.85 * np.sin(t) for t in thetas]
-        x_in  = [0.65 * np.cos(t) for t in thetas][::-1]
-        y_in  = [0.65 * np.sin(t) for t in thetas][::-1]
-        fig.add_trace(go.Scatter(
-            x=x_out + x_in, y=y_out + y_in,
-            fill='toself', fillcolor=c,
-            line=dict(width=0), opacity=0.25,
-            showlegend=False, hoverinfo='skip'
-        ))
-
-    # Arco de progresso (preenchido até o valor atual)
-    ang_rad_start = np.radians(225)
-    ang_rad_end   = np.radians(ang)
-    if ang_rad_end < ang_rad_start:
-        thetas_prog = np.linspace(ang_rad_start, ang_rad_end, 40)
-    else:
-        thetas_prog = np.linspace(ang_rad_start, ang_rad_end, 40)
-    x_prog = [0.75 * np.cos(t) for t in thetas_prog]
-    y_prog = [0.75 * np.sin(t) for t in thetas_prog]
-    fig.add_trace(go.Scatter(
-        x=x_prog, y=y_prog,
-        mode='lines', line=dict(color=cor, width=6),
-        showlegend=False, hoverinfo='skip'
-    ))
-
-    # Agulha
-    ang_rad = np.radians(ang)
-    fig.add_trace(go.Scatter(
-        x=[0, 0.72 * np.cos(ang_rad)],
-        y=[0, 0.72 * np.sin(ang_rad)],
-        mode='lines', line=dict(color=p['text'], width=3),
-        showlegend=False, hoverinfo='skip'
-    ))
-
-    # Centro
-    fig.add_trace(go.Scatter(
-        x=[0], y=[0], mode='markers',
-        marker=dict(color=cor, size=10),
-        showlegend=False, hoverinfo='skip'
-    ))
-
-    # Label central
-    fig.add_annotation(x=0, y=-0.55, text=sub,
-                       font=dict(family=FONTS['mono'], size=13, color=cor),
-                       showarrow=False)
-    fig.add_annotation(x=0, y=-0.75, text=label,
-                       font=dict(family=FONTS['display'], size=11, color=p['text2']),
-                       showarrow=False)
-
-    fig.update_layout(
-        paper_bgcolor='rgba(0,0,0,0)',
-        plot_bgcolor='rgba(0,0,0,0)',
-        margin=dict(l=10, r=10, t=10, b=10),
-        xaxis=dict(visible=False, range=[-1.1, 1.1]),
-        yaxis=dict(visible=False, range=[-1.1, 1.1], scaleanchor='x'),
-        height=200,
-        # `responsive=True` no dcc.Graph (ver construir_hero) some sozinho
-        # sem isso quando `height` já vem fixo no layout (mesmo bug do
-        # radar da Roda da Vida, 2026-07-12) — sem `autosize`, o gauge
-        # mede o container só 1x na montagem e nunca corrige se pegar um
-        # width errado nessa hora, o que piora reconstruindo do zero a
-        # cada 1s (2026-07-16, achado real do Jesué).
-        autosize=True,
-    )
-    return fig
+# `gauge_cockpit` (arco Plotly desenhado à mão, cockpit aeronáutico com
+# agulha) foi removida na reforma TradeZella (Fase 3, 2026-08-07) —
+# substituída por `dmc.RingProgress` (ver `_gauge_shell`/
+# `calcular_hero_gauges_valores`), órfã depois da troca.
 
 
 def grafico_candles(df: pd.DataFrame, n: int = 60) -> go.Figure:
@@ -495,7 +550,7 @@ def card(titulo: str, valor: str, sub: str = '', cor: str = None,
     cor = cor or C['text']
     return html.Div([
         html.Div(titulo, style={
-            'fontSize': '10px', 'color': C['text2'],
+            'fontSize': '11px', 'color': C['text2'],
             'textTransform': 'uppercase', 'letterSpacing': '0.08em',
             'fontFamily': FONTS['display'], 'marginBottom': '6px',
         }),
@@ -519,14 +574,19 @@ def card(titulo: str, valor: str, sub: str = '', cor: str = None,
     })
 
 
-def secao(titulo: str, cor_titulo: str = None) -> html.Div:
+def secao(titulo: str, cor_titulo: str = None, id: str = None) -> html.Div:
     cor = cor_titulo or C['gold']
+    # Dash rejeita `id=None` explícito (`TypeError: id prop must be a
+    # string or dict, not None`) — diferente de simplesmente omitir o
+    # kwarg. Só passa `id` quando o chamador de fato pediu um (2026-08-11,
+    # bug real achado no restart logo após o título dinâmico do Diário).
+    kwargs_span = {'id': id} if id else {}
     return html.Div([
         html.Span(titulo, style={
             'fontSize': '11px', 'fontFamily': FONTS['display'],
             'fontWeight': '600', 'color': cor,
             'textTransform': 'uppercase', 'letterSpacing': '0.1em',
-        }),
+        }, **kwargs_span),
         html.Div(style={
             'flex': '1', 'height': '1px',
             'background': C['border'], 'marginLeft': '12px',
@@ -544,7 +604,7 @@ def secao(titulo: str, cor_titulo: str = None) -> html.Div:
 from metricas import (
     extrair_metricas, candles_para_grafico, niveis_sr_para_grafico,
     mme21_para_grafico, mme21_ponto_live, analisar_tracados,
-    analisar_rastreador_tendencia,
+    analisar_rastreador_tendencia, alinhamento_medias_para_grafico,
 )
 
 
@@ -583,13 +643,27 @@ _EXPLICACAO_GAUGES = {
         'indica': 'Mede se o DI está seguindo o WDO (correlação positiva) e inverso ao WIN (negativa) nos últimos 20 pregões — a leitura de que isso indica direcionamento mais confiável.',
         'fazer': 'Direcionamento Claro reforça confiança pra operar a favor do fluxo; Parcial/Neutra pedem mais cautela; Invertida é alerta — os 3 ativos se comportando ao contrário do esperado, considere reduzir tamanho ou ficar de fora.',
     },
+    'vix': {
+        'titulo': 'VIX — o "índice do medo" (CBOE, oficial)',
+        'indica': 'Mede a volatilidade implícita de 30 dias do S&P 500 (opções, metodologia CBOE) — direto do FRED, sem adaptação, é o número real do mercado. Quanto MAIS ALTO, mais volatilidade e medo o mercado está precificando; abaixo de ~15-20 é calmaria, acima de ~30 é medo alto/pânico (nas crises de 2008 e mar/2020 passou de 80).',
+        'fazer': 'VIX subindo rápido = mercado global mais nervoso, cuidado redobrado com tamanho de posição mesmo em WIN/WDO (risco global contamina B3). VIX muito baixo por muito tempo também é alerta — complacência costuma preceder choques.',
+    },
 }
-# Posição horizontal (px) do centro de cada gauge dentro da fileira, pra
-# posicionar a "seta" do balão apontando pro velocímetro certo — gauges de
-# 200px + gap de 8px (ver `gauges` em `construir_hero`), centros em
-# 100/308/516/724/932. 'big_players' (Fase 4, 2026-07-21) é o 5º —
-# condensa a antiga seção própria "Big Players Footprints".
-_POSICAO_TAIL_GAUGE = {'forca': 100, 'contexto': 308, 'medo_ganancia': 516, 'correlacao': 724, 'big_players': 932}
+# Posição horizontal (px) do centro de cada gauge DENTRO DA SUA PRÓPRIA
+# LINHA, pra posicionar a "seta" do balão apontando pro velocímetro certo.
+# Duas fileiras de 3 desde 2026-08-19 (VIX entrou, o gauge de regime de
+# correlação saiu da fileira — tem seção própria em "Alinhamento de
+# Médias") — cada linha reinicia a
+# contagem em 75 (RingProgress 150px + gap 8px = +158 por item, mesmo
+# valor medido ao vivo via `getBoundingClientRect` desde a reforma
+# TradeZella Fase 3, 2026-08-07). O balão em si sempre fica ABAIXO das 2
+# linhas (ver _construir_hero_gauges_estatico) — pra gauges da linha 1 a
+# setinha não alcança visualmente o círculo (fica ~1 linha de distância),
+# limitação cosmética conhecida e aceita, não afeta o clique/conteúdo.
+_POSICAO_TAIL_GAUGE = {
+    'forca': 75, 'contexto': 233, 'medo_ganancia': 391,
+    'correlacao': 75, 'big_players': 233, 'vix': 391,
+}
 
 
 def _gauge_clicavel(chave: str, grafico: dcc.Graph) -> html.Div:
@@ -598,6 +672,173 @@ def _gauge_clicavel(chave: str, grafico: dcc.Graph) -> html.Div:
     `n_clicks` do Dash (ver comentário acima sobre por que)."""
     return html.Div(grafico, className='gauge-clicavel', **{'data-gauge': chave},
                      style={'cursor': 'pointer'})
+
+
+# GAUGES DO HERO — reforma TradeZella (Fase 3, 2026-08-07): `gauge_cockpit`
+# (arco Plotly desenhado à mão) → `dmc.RingProgress` (anel Mantine nativo,
+# transição de preenchimento suave entre valores — o que o Plotly NUNCA
+# teve, mesmo antes; era um arco redesenhado do zero a cada tick). Casca
+# estática (`_construir_hero_gauges_estatico`) com os slots SEMPRE
+# presentes no DOM — visibilidade (gauge tem dado ainda ou não) vira
+# `style.display`, nunca add/remove de `children`, então o wrapper nunca é
+# recriado e o clique delegado (`.gauge-clicavel`/`assets/hero_gauges.js`,
+# ZERO mudança de JS) e a transição do anel sobrevivem ao tick de 1s. Só
+# valores (seções do anel + texto central) trocam via
+# `atualizar_hero_gauges_valores`. Ver plano
+# `C:\Users\jesue\.claude\plans\frolicking-jumping-pascal.md`.
+#
+# 2026-08-19: VIX entrou como 6º gauge (`indice_vix.py`); o gauge de
+# regime de correlação (que já tinha sido o 6º antes) SAIU da fileira a
+# pedido do Jesué — o Alinhamento de Médias já tem seção própria dedicada
+# (`_construir_alinhamento_medias_estatico`), o gauge redundante aqui só
+# confundia (raramente visível, "não tem [esse gauge], veja o print"). A
+# lógica de classificação (`correlacao_ativos.classificar_regime_
+# correlacao`) continua viva, só não alimenta mais um velocímetro do
+# Hero. 2 fileiras de 3 (LINHA1/LINHA2) em vez de 1 fileira de 6, mesmo
+# motivo — a fileira única ficava larga demais.
+_GAUGE_SLUGS_LINHA1 = ('forca', 'contexto', 'medo_ganancia')
+_GAUGE_SLUGS_LINHA2 = ('correlacao', 'big_players', 'vix')
+_GAUGE_SLUGS = _GAUGE_SLUGS_LINHA1 + _GAUGE_SLUGS_LINHA2
+_NOME_GAUGE = {
+    'forca': 'FORÇA', 'contexto': 'CONTEXTO', 'medo_ganancia': 'MEDO/GANÂNCIA',
+    'correlacao': 'CORRELAÇÃO', 'big_players': 'BIG PLAYERS', 'vix': 'VIX',
+}
+_GAUGES_SEMPRE_VISIVEIS = ('forca', 'contexto')  # os outros 4 dependem de dado disponível
+
+
+def _gauge_shell(chave: str) -> html.Div:
+    """Casca estática de 1 gauge — `dmc.RingProgress` com id estável
+    (`gauge-{chave}` pras seções, `gauge-{chave}-sub` pro texto central),
+    preenchidos por `atualizar_hero_gauges_valores`. Mantém EXATAMENTE o
+    wrapper que `assets/hero_gauges.js` já espera (`className=
+    'gauge-clicavel'`, `data-gauge`).
+
+    Fix de fonte não encaixando (2026-08-19, bug real reportado com print:
+    textos longos como 'C 52% · V 48%' ou 'Configuração Invertida'
+    estouravam o círculo — não havia NENHUMA proteção de largura/quebra no
+    label). `maxWidth` trava a largura útil do anel (150px - 2×14px de
+    thickness ≈ 122px, com folga), `whiteSpace:'normal'`+`wordBreak`
+    permite quebrar em 2 linhas em vez de vazar, fonte um pouco menor
+    (13px→12px). Corrigido UMA VEZ aqui (não por gauge) porque todos os
+    gauges compartilham exatamente este mesmo componente."""
+    visivel = chave in _GAUGES_SEMPRE_VISIVEIS
+    return html.Div(
+        dmc.RingProgress(
+            id=f'gauge-{chave}', size=150, thickness=14, roundCaps=True,
+            sections=[{'value': 50, 'color': 'var(--border)'}],
+            label=html.Div([
+                html.Div('—', id=f'gauge-{chave}-sub', style={
+                    'fontSize': '12px', 'fontWeight': '700', 'fontFamily': FONTS['mono'],
+                    'textAlign': 'center', 'lineHeight': '1.15',
+                    'whiteSpace': 'normal', 'wordBreak': 'break-word', 'overflowWrap': 'anywhere',
+                }),
+                html.Div(_NOME_GAUGE[chave], style={
+                    'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['display'],
+                    'textAlign': 'center', 'marginTop': '2px',
+                }),
+            ], style={
+                'display': 'flex', 'flexDirection': 'column', 'alignItems': 'center',
+                'justifyContent': 'center', 'maxWidth': '104px', 'margin': '0 auto',
+            }),
+        ),
+        id=f'gauge-wrap-{chave}', className='gauge-clicavel', **{'data-gauge': chave},
+        style={'cursor': 'pointer', 'display': 'block' if visivel else 'none'},
+    )
+
+
+def _construir_hero_gauges_estatico() -> html.Div:
+    """Casca dos 6 gauges (2 fileiras de 3, ver comentário acima de
+    `_GAUGE_SLUGS_LINHA1`/`LINHA2`) + placeholder do painel CORRELACIONADOS
+    — montada 1x no layout, nunca alvo do tick de 1s. O painel
+    CORRELACIONADOS (`hero-correlacionados-conteudo`) fica na fileira 2,
+    junto de correlação/big players/vix (os 3 mais "de mercado")— seu
+    `children` continua trocando a cada tick, é texto puro sem
+    `RingProgress`/animação, recriar é inofensivo (mesmo padrão já usado
+    em `price-action-conteudo`)."""
+    linha_estilo = {'display': 'flex', 'gap': '8px', 'alignItems': 'center', 'flexWrap': 'wrap'}
+    return html.Div([
+        html.Div([_gauge_shell(chave) for chave in _GAUGE_SLUGS_LINHA1], style=linha_estilo),
+        html.Div(
+            [_gauge_shell(chave) for chave in _GAUGE_SLUGS_LINHA2] + [html.Div(id='hero-correlacionados-conteudo')],
+            style=linha_estilo,
+        ),
+    ], style={'display': 'flex', 'flexDirection': 'column', 'gap': '8px'})
+
+
+def calcular_hero_gauges_valores(m_ativo: dict, ativo: str, indice_mg: dict | None,
+                                  correlacao: dict | None, big_players: dict | None,
+                                  vix: dict | None = None) -> dict[str, tuple]:
+    """Só o CÁLCULO dos 6 gauges (sem componente) — retorna
+    `{chave: (sections, sub_texto, visivel)}`, consumido por
+    `atualizar_hero_gauges_valores`. `sections` já é a lista PRONTA pro
+    `dmc.RingProgress` (normalmente 1 item — `[{'value':pct,'color':cor}]`
+    — mas 'big_players' usa 2, ver abaixo). Cores usam `C[...]` (CSS var,
+    reativo a tema de graça) em vez do hex literal de `PALETA_GAUGE` — só
+    o Plotly antigo precisava de hex resolvido em Python; `dmc.RingProgress`
+    aceita `var(--x)` normalmente.
+
+    `m_ativo` já vem calculado pro ativo REALMENTE selecionado (Fase 4,
+    2026-08-11 — bug real corrigido: antes recebia `m_win`/`m_wdo` e
+    escolhia com `if ativo=='WIN' else m_wdo`, então XAUUSD/EURUSD
+    calculava Força/Contexto em cima do WDO por engano). `medo_ganancia`/
+    `correlacao`/`big_players` continuam B3-específicos por natureza
+    (índice medo/ganância e correlação DI1×WIN×WDO não fazem sentido fora
+    de B3) — escondidos (`visivel=False`) quando o ativo selecionado não é
+    WIN/WDO, decisão do Jesué. `vix` (2026-08-19) é a EXCEÇÃO: NÃO é
+    gateado por `eh_b3` — é um índice global (S&P 500/CBOE), relevante
+    pra qualquer ativo selecionado, WIN/WDO ou XAUUSD/EURUSD."""
+    eh_b3 = ativo in contas_ativos.ativos_motor()
+    sf = m_ativo.get('score_forca', 0.5)
+    sc = m_ativo.get('score_contexto', 0.5)
+    cor_forca = C['green'] if sf > 0.6 else (C['red'] if sf < 0.4 else C['yellow'])
+    cor_ctx   = C['green'] if sc > 0.6 else (C['red'] if sc < 0.4 else C['yellow'])
+    label_forca = 'COMPRADORES' if sf > 0.6 else ('VENDEDORES' if sf < 0.4 else 'NEUTRO')
+    label_ctx   = 'FAVORÁVEL' if sc > 0.6 else ('DESFAVORÁVEL' if sc < 0.4 else 'NEUTRO')
+
+    vazio = [{'value': 50.0, 'color': C['border']}]
+    valores = {
+        'forca':    ([{'value': sf * 100, 'color': cor_forca}], label_forca, True),
+        'contexto': ([{'value': sc * 100, 'color': cor_ctx}], label_ctx, True),
+        'medo_ganancia': (vazio, '—', False),
+        'correlacao':    (vazio, '—', False),
+        'big_players':   (vazio, '—', False),
+        'vix':           (vazio, '—', False),
+    }
+    if eh_b3 and indice_mg is not None:
+        cor_mg = C.get(indice_mg['cor'], C['yellow'])
+        valores['medo_ganancia'] = ([{'value': indice_mg['valor'], 'color': cor_mg}], indice_mg['nivel_nome'], True)
+    if eh_b3 and correlacao is not None:
+        cor_corr = C.get(correlacao['cor'], C['yellow'])
+        pct_corr = ((correlacao['alinhamento'] + 1) / 2) * 100
+        valores['correlacao'] = ([{'value': pct_corr, 'color': cor_corr}], correlacao['nivel_nome'], True)
+        if big_players is not None and big_players.get('tem_dado'):
+            # Anel dividido em 2 fatias PROPORCIONAIS — verde=compradores,
+            # vermelho=vendedores — em vez de 1 arco só numa cor fixa por
+            # limiar de 60% (2026-08-19, pedido do Jesué: "as cores devem
+            # ser verde e vermelho representando a proporção e o
+            # equilíbrio de forças"). O anel agora É o gráfico de
+            # equilíbrio (tipo pizza 2 fatias), não só "quem passou de
+            # 60%" — mesmo 52/48 já aparece visualmente como quase-metade
+            # verde/quase-metade vermelho, não mais um arco amarelo neutro.
+            pct_c = big_players['pct_c']
+            pct_v = max(0.0, 100.0 - pct_c)
+            valores['big_players'] = (
+                [{'value': pct_c, 'color': C['green']}, {'value': pct_v, 'color': C['red']}],
+                big_players['lado_dominante'], True,
+            )
+    if vix is not None:
+        cor_vix = C.get(vix['cor'], C['text2'])
+        variacao = vix['variacao'] or 0
+        seta = '▲' if variacao > 0 else ('▼' if variacao < 0 else '—')
+        # Variação % do dia (2026-08-19, pedido do Jesué com print de
+        # referência do próprio cTrader: valor + seta + variação %, não só
+        # a seta) — `variacao_pct` já vem com o sinal certo de
+        # `indice_vix.obter_vix_atual`, ':+.1f' só garante o '+' explícito
+        # pro lado positivo (negativo já mostra '-' sozinho).
+        pct_variacao_txt = f" {vix['variacao_pct']:+.1f}%" if vix.get('variacao_pct') is not None else ''
+        sub_vix = f"{vix['valor']:.1f}% {seta}{pct_variacao_txt}"
+        valores['vix'] = ([{'value': vix['pct_gauge'], 'color': cor_vix}], sub_vix, True)
+    return valores
 
 
 def _balao_explicacao_gauge(gauge_selecionado: str) -> html.Div:
@@ -644,7 +885,7 @@ def _balao_big_players(resumo: dict | None) -> html.Div:
     que fazer). Mesma moldura visual de `_balao_explicacao_gauge` (seta +
     fundo), conteúdo calculado fresco no clique (ver
     `renderizar_balao_gauge`)."""
-    left_px = _POSICAO_TAIL_GAUGE.get('big_players', 932)
+    left_px = _POSICAO_TAIL_GAUGE.get('big_players', 233)
     seta = [
         html.Div(style={
             'position': 'absolute', 'top': '-8px', 'left': f'{left_px}px', 'transform': 'translateX(-50%)',
@@ -684,87 +925,40 @@ def _balao_big_players(resumo: dict | None) -> html.Div:
     })
 
 
-def construir_hero(m_win: dict, m_wdo: dict, ativo: str, indice_mg: dict | None = None,
-                    correlacao: dict | None = None, cotacoes_correlacionadas: list | None = None,
-                    tema: str = 'light', big_players: dict | None = None) -> html.Div:
-    """Seção hero: velocímetros de força e contexto do ativo selecionado,
-    mais o Índice de Medo e Ganância e o alinhamento DI1FUT×WINFUT×WDOFUT
-    (ambos independem do ativo selecionado — ver `indice_medo_ganancia.py`
-    e `correlacao_ativos.py`), com um painel de variação % do dia dos 3
-    ativos ao lado do velocímetro de correlação (2026-07-16, simplificado
-    de 4 pra 3 ativos a pedido do Jesué).
+# O balão dedicado do gauge de regime de correlação foi removido
+# (2026-08-19) junto com ele saindo da fileira do Hero — a classificação
+# em si (`correlacao_ativos.classificar_regime_correlacao`) continua viva,
+# só não alimenta mais um velocímetro/balão aqui; a leitura do regime mora
+# na seção própria "Alinhamento de Médias"
+# (`_construir_alinhamento_medias_estatico`, `_corpo_alinhamento_medias`).
 
-    Não inclui mais o seletor WIN/WDO — esse bloco virou estático no
-    cabeçalho (ver `_estilo_botao_ativo`) porque esta função é reconstruída
-    a cada 1s (`atualizar_dashboard`), e recriar os `html.Button` com
-    `n_clicks=0` a cada tick zerava o contador de cliques no browser — causa
-    raiz do bug "troca pra WDO e volta sozinho pro WIN" (ver CHANGELOG.md
-    2026-07-04). O antigo botão "WIN × WDO" (puro placeholder, nunca
-    calculou nada) foi removido e substituído por este velocímetro real.
-    """
-    m = m_win if ativo == 'WIN' else m_wdo
-    p = PALETA_GAUGE.get(tema, PALETA_GAUGE['light'])
 
-    # Cores dos gauges — hex literal de PALETA_GAUGE (Plotly, ver
-    # gauge_cockpit), não C['x'] (esse é 'var(--x)', não resolvido em SVG).
-    sf = m.get('score_forca', 0.5)
-    sc = m.get('score_contexto', 0.5)
-    cor_forca   = p['green'] if sf > 0.6 else (p['red'] if sf < 0.4 else p['yellow'])
-    cor_ctx     = p['green'] if sc > 0.6 else (p['red'] if sc < 0.4 else p['yellow'])
+def construir_hero(indice_mg: dict | None = None, correlacao: dict | None = None,
+                    ativo: str | None = None) -> html.Div:
+    """Legendas do hero (texto explicativo abaixo dos gauges) — os 5
+    velocímetros em si e o painel CORRELACIONADOS saíram daqui na reforma
+    TradeZella (Fase 3, 2026-08-07): ver `_construir_hero_gauges_estatico`/
+    `calcular_hero_gauges_valores`/`_painel_correlacionados`, que agora
+    vivem fora de `hero-conteudo` (casca estática, não recriada a cada
+    tick — necessário pra `dmc.RingProgress` transicionar suave em vez de
+    "piscar"). Esta função só monta os parágrafos de legenda, que
+    continuam sendo texto puro sem animação — reconstruir a cada tick
+    continua inofensivo, mesmo padrão de `price-action-conteudo`.
 
-    label_forca = 'COMPRADORES' if sf > 0.6 else ('VENDEDORES' if sf < 0.4 else 'NEUTRO')
-    label_ctx   = 'FAVORÁVEL' if sc > 0.6 else ('DESFAVORÁVEL' if sc < 0.4 else 'NEUTRO')
-
-    gauges = [
-        _gauge_clicavel('forca', dcc.Graph(id='gauge-forca',
-                  figure=gauge_cockpit(sf, 'FORÇA', label_forca, cor_forca, tema),
-                  config={'displayModeBar': False, 'responsive': True},
-                  style={'width': '200px'})),
-        _gauge_clicavel('contexto', dcc.Graph(id='gauge-contexto',
-                  figure=gauge_cockpit(sc, 'CONTEXTO', label_ctx, cor_ctx, tema),
-                  config={'displayModeBar': False, 'responsive': True},
-                  style={'width': '200px'})),
-    ]
+    `ativo` (Fase 4, 2026-08-11): legendas de Medo/Ganância e correlação
+    DI1×WIN×WDO são B3-específicas — escondidas quando XAUUSD/EURUSD
+    selecionado, mesma decisão dos gauges (`calcular_hero_gauges_valores`)
+    e do painel CORRELACIONADOS (`_painel_correlacionados`)."""
+    eh_b3 = ativo is None or ativo in contas_ativos.ativos_motor()
     legendas = []
-    if indice_mg is not None:
-        cor_mg = p.get(indice_mg['cor'], p['yellow'])
-        gauges.append(_gauge_clicavel('medo_ganancia', dcc.Graph(
-            id='gauge-medo-ganancia',
-            figure=gauge_cockpit(indice_mg['valor'] / 100.0, 'MEDO/GANÂNCIA', indice_mg['nivel_nome'], cor_mg, tema),
-            config={'displayModeBar': False, 'staticPlot': True, 'responsive': True},
-            style={'width': '200px'},
-        )))
+    if eh_b3 and indice_mg is not None:
         legendas.append(html.Div(
             'Medo/Ganância: índice adaptado (3 fatores só com WIN/WDO — momentum, volatilidade, '
             'dólar x ações — não é o índice oficial da CNN, primeiro palpite não calibrado)',
-            style={'fontSize': '9px', 'fontFamily': FONTS['display'], 'color': C['text2'],
+            style={'fontSize': '11px', 'fontFamily': FONTS['display'], 'color': C['text2'],
                    'marginTop': '2px', 'width': '100%'},
         ))
-    if correlacao is not None:
-        cor_corr = p.get(correlacao['cor'], p['yellow'])
-        gauges.append(_gauge_clicavel('correlacao', dcc.Graph(
-            id='gauge-correlacao',
-            figure=gauge_cockpit((correlacao['alinhamento'] + 1) / 2, 'CORRELAÇÃO', correlacao['nivel_nome'], cor_corr, tema),
-            config={'displayModeBar': False, 'staticPlot': True, 'responsive': True},
-            style={'width': '200px'},
-        )))
-        # Big Players (Fase 4, Modo Aprendizagem, 2026-07-21) — condensado num
-        # único velocímetro, ao lado dos outros gauges (pedido do Jesué: "não
-        # teve nenhuma relevância pra mim até agora... resuma em um indicador
-        # só"). % do lado dominante no ponteiro; os outros 3 fatos (absorção/
-        # volume anômalo/ação) ficam no balão ao clicar — ver
-        # renderizar_balao_gauge/_balao_big_players (a única leitura DINÂMICA
-        # dos gauges, as outras usam texto estático de _EXPLICACAO_GAUGES).
-        # Inserido AQUI (antes do painel de texto CORRELACIONADOS) pra ficar
-        # visualmente junto dos outros velocímetros, não depois do painel.
-        if big_players is not None and big_players.get('tem_dado'):
-            cor_bp = p.get(big_players['cor_lado'], p['yellow'])
-            gauges.append(_gauge_clicavel('big_players', dcc.Graph(
-                id='gauge-big-players',
-                figure=gauge_cockpit(big_players['pct_c'] / 100.0, 'BIG PLAYERS', big_players['lado_dominante'], cor_bp, tema),
-                config={'displayModeBar': False, 'staticPlot': True, 'responsive': True},
-                style={'width': '200px'},
-            )))
+    if eh_b3 and correlacao is not None:
         legendas.append(html.Div(
             f"DI1FUT×WDOFUT: {correlacao['corr_di_wdo']:+.2f} · DI1FUT×WINFUT: {correlacao['corr_di_win']:+.2f} · "
             f"WDOFUT×WINFUT: {correlacao['corr_wdo_win']:+.2f} "
@@ -772,7 +966,7 @@ def construir_hero(m_win: dict, m_wdo: dict, ativo: str, indice_mg: dict | None 
             f"DI acompanha o WDO, é inverso ao WIN, e dólar×índice também é inverso; quanto mais perto disso, mais "
             f"claro o direcionamento. Exceção real: rally de commodities (minério/petróleo) pode subir o índice "
             f"mesmo com juros/dólar em alta, por causa do peso de Vale/Petro. Primeiro palpite, não calibrado.",
-            style={'fontSize': '9px', 'fontFamily': FONTS['display'], 'color': C['text2'],
+            style={'fontSize': '11px', 'fontFamily': FONTS['display'], 'color': C['text2'],
                    'marginTop': '2px', 'width': '100%'},
         ))
         legendas.append(html.Div([
@@ -784,33 +978,75 @@ def construir_hero(m_win: dict, m_wdo: dict, ativo: str, indice_mg: dict | None 
             html.Span('-0.2–0.2 Neutra', style={'color': C['text2'], 'fontWeight': '700'}),
             html.Span(' · ', style={'color': C['text2']}),
             html.Span('≤-0.2 Invertida', style={'color': C['red'], 'fontWeight': '700'}),
-        ], style={'fontSize': '9px', 'fontFamily': FONTS['display'], 'marginTop': '2px', 'width': '100%'}))
-        if cotacoes_correlacionadas:
-            linhas = []
-            for cot in cotacoes_correlacionadas:
-                var = cot['variacao_pct']
-                cor_var = C['green'] if var >= 0 else C['red']
-                seta = '▲' if var >= 0 else '▼'
-                linhas.append(html.Div([
-                    html.Span(cot['label'], style={
-                        'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['display'],
-                    }),
-                    html.Span(f'{seta} {var:+.2f}%', style={
-                        'fontSize': '12px', 'fontWeight': '700', 'color': cor_var,
-                        'fontFamily': FONTS['mono'],
-                    }),
-                ], style={'display': 'flex', 'justifyContent': 'space-between', 'gap': '14px', 'padding': '3px 0'}))
-            gauges.append(html.Div([
-                html.Div('CORRELACIONADOS', style={
-                    'fontSize': '9px', 'color': C['text2'], 'fontFamily': FONTS['display'],
-                    'letterSpacing': '0.08em', 'marginBottom': '4px',
-                }),
-                *linhas,
-            ], style={'minWidth': '140px', 'padding': '2px 16px', 'borderLeft': f'1px solid {C["border"]}'}))
+        ], style={'fontSize': '11px', 'fontFamily': FONTS['display'], 'marginTop': '2px', 'width': '100%'}))
+    return html.Div(legendas)
 
-    filhos = [html.Div(gauges, style={'display': 'flex', 'gap': '8px', 'alignItems': 'center'})]
-    filhos += legendas
-    return html.Div(filhos)
+
+def _painel_correlacionados(cotacoes_correlacionadas: list | None) -> html.Div:
+    """Painel CORRELACIONADOS (variação % dos 3 ativos correlacionados) —
+    extraído de `construir_hero` na Fase 3 pra ficar na MESMA linha flex
+    estática dos gauges (`hero-correlacionados-conteudo`, ver
+    `_construir_hero_gauges_estatico`). Setas `▲`/`▼` viraram `DashIconify`
+    (regra permanente de 2026-08-01, glifo Unicode como ícone)."""
+    if not cotacoes_correlacionadas:
+        return html.Div()
+    linhas = []
+    for cot in cotacoes_correlacionadas:
+        var = cot['variacao_pct']
+        cor_var = C['green'] if var >= 0 else C['red']
+        icone = 'tabler:arrow-up' if var >= 0 else 'tabler:arrow-down'
+        linhas.append(html.Div([
+            html.Span(cot['label'], style={
+                'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['display'],
+            }),
+            html.Span([_icone(icone, tamanho=12), f' {var:+.2f}%'], style={
+                'fontSize': '12px', 'fontWeight': '700', 'color': cor_var,
+                'fontFamily': FONTS['mono'], 'display': 'inline-flex', 'alignItems': 'center', 'gap': '2px',
+            }),
+        ], style={'display': 'flex', 'justifyContent': 'space-between', 'gap': '14px', 'padding': '3px 0'}))
+    return html.Div([
+        html.Div('CORRELACIONADOS', style={
+            'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['display'],
+            'letterSpacing': '0.08em', 'marginBottom': '4px',
+        }),
+        *linhas,
+    ], style={'minWidth': '140px', 'padding': '2px 16px', 'borderLeft': f'1px solid {C["border"]}'})
+
+
+_ORDEM_LEGADO_QUANT_LAB = ['WIN', 'WDO', 'XAUUSD', 'EURUSD']
+
+
+def _ativos_quant_lab_ordenados(ativos: list[str] | None = None) -> list[str]:
+    """Filtro por Carteira (2026-08-18) — substitui os 4 `html.Button`
+    hardcoded (WIN/WDO/XAUUSD/EURUSD) por geração dinâmica a partir de
+    `contas_ativos.ativos_quant_lab()`. Preserva a ordem visual de sempre
+    (`_ORDEM_LEGADO_QUANT_LAB`) pros 4 ativos já conhecidos; qualquer ativo
+    novo que ganhe `tem_pipeline_quant_lab=True` no futuro entra depois,
+    em ordem alfabética — nunca precisa editar este código de novo.
+    `ativos`, se passado, restringe ao subconjunto informado (usado por
+    `atualizar_botoes_ativo_quantlab` quando uma Carteira é selecionada)."""
+    todos = contas_ativos.ativos_quant_lab()
+    if ativos is not None:
+        restricao = set(ativos)
+        todos = [a for a in todos if a in restricao]
+    return sorted(todos, key=lambda a: (
+        _ORDEM_LEGADO_QUANT_LAB.index(a) if a in _ORDEM_LEGADO_QUANT_LAB else len(_ORDEM_LEGADO_QUANT_LAB), a,
+    ))
+
+
+def _botoes_ativo_quantlab(ativos: list[str], ativo_atual: str) -> list:
+    """Gera a lista de `html.Button` com id pattern-matching
+    (`{'type': 'btn-ativo-quantlab', 'index': ativo}`) — substitui os ids
+    fixos `btn-win`/`btn-wdo`/`btn-xauusd`/`btn-eurusd`. Só é chamada na
+    construção do layout estático e por `atualizar_botoes_ativo_quantlab`
+    (troca de Carteira) — NUNCA a partir do clique do próprio botão (ver
+    docstring de `construir_hero`/`selecionar_ativo` sobre o gotcha de
+    `n_clicks` resetando)."""
+    return [
+        html.Button(a, id={'type': 'btn-ativo-quantlab', 'index': a}, n_clicks=0,
+                    className='btn-ativo', style=_estilo_botao_ativo(a, ativo_atual))
+        for a in ativos
+    ]
 
 
 def _estilo_botao_ativo(nome: str, ativo_atual: str) -> dict:
@@ -841,7 +1077,7 @@ def _botao_toggle_sr(id_botao: str) -> html.Button:
                         title='Mostrar/ocultar níveis de S/R no gráfico',
                         style={
                             'position': 'absolute', 'top': '8px', 'right': '8px',
-                            'width': '26px', 'height': '24px', 'fontSize': '13px',
+                            'width': '26px', 'height': '24px', 'fontSize': '14px',
                             'lineHeight': '24px', 'cursor': 'pointer', 'zIndex': '2',
                             'background': C['panel'], 'color': C['text'],
                             'border': f'1px solid {C["border"]}', 'borderRadius': '6px',
@@ -857,7 +1093,7 @@ def _botao_toggle_mme21(id_botao: str) -> html.Button:
                         title='Mostrar/ocultar MME21 no gráfico',
                         style={
                             'position': 'absolute', 'top': '8px', 'right': '38px',
-                            'width': '26px', 'height': '24px', 'fontSize': '13px',
+                            'width': '26px', 'height': '24px', 'fontSize': '14px',
                             'lineHeight': '24px', 'cursor': 'pointer', 'zIndex': '2',
                             'background': C['panel'], 'color': 'var(--mme21)',
                             'border': f'1px solid {C["border"]}', 'borderRadius': '6px',
@@ -872,7 +1108,7 @@ def _botao_reset_zoom(id_botao: str) -> html.Button:
     quiser voltar à visão padrão (fitContent). Puro DOM via classe
     `.btn-reset-zoom` (wireBotaoResetZoom em assets/lwchart.js) — sem
     round-trip Dash, mesma ideia dos botões da barra de Traçados."""
-    return html.Button('⟲', id=id_botao, type='button', n_clicks=0,
+    return html.Button(_icone('tabler:refresh', tamanho=14), id=id_botao, type='button', n_clicks=0,
                         className='btn-reset-zoom',
                         title='Voltar ao zoom padrão',
                         style={
@@ -885,38 +1121,55 @@ def _botao_reset_zoom(id_botao: str) -> html.Button:
                         })
 
 
-def construir_market_view(m: dict) -> html.Div:
-    """Cards de leitura rápida — cada card mostra número, conclusão e janela temporal."""
+# MARKET VIEW — reforma TradeZella (Fase 2, 2026-08-07): a casca visual
+# (5 dmc.Card, ids estáveis) mora estática no layout
+# (`_construir_market_view_estatico`, montada 1x), nunca recriada pelo tick
+# de 1s — só os valores-folha (número/conclusão/detalhe/cor) trocam a cada
+# tick, via `atualizar_market_view_valores` (Output de leaf props, nunca
+# `children` do Card). Isso evita a animação de entrada (`.tz-card`
+# fade-in) reiniciar a cada segundo — ver
+# `C:\Users\jesue\.claude\plans\frolicking-jumping-pascal.md`.
+_MARKET_VIEW_SLUGS = ('qm', 'vol', 'bu', 'dp', 'jan')
+_MARKET_VIEW_TITULOS = {
+    'qm': 'Quem Manda', 'vol': 'Volatilidade', 'bu': 'Build-up',
+    'dp': 'Double Pressure', 'jan': 'Janela',
+}
 
-    def _card_mv(titulo, numero, conclusao, detalhe, cor):
-        """Card com três camadas: número bruto, conclusão interpretada, contexto/janela."""
-        return html.Div([
-            html.Div(titulo, style={
-                'fontSize': '10px', 'color': C['text2'],
-                'textTransform': 'uppercase', 'letterSpacing': '0.08em',
-                'fontFamily': FONTS['display'], 'marginBottom': '6px',
-            }),
-            html.Div(numero, style={
-                'fontSize': '18px', 'fontWeight': '700',
-                'fontFamily': FONTS['mono'], 'color': cor, 'lineHeight': '1.2',
-            }),
-            html.Div(conclusao, style={
-                'fontSize': '12px', 'color': C['text'],
-                'fontFamily': FONTS['display'], 'marginTop': '4px',
-            }),
-            html.Div(detalhe, style={
-                'fontSize': '10px', 'color': C['text2'],
-                'fontFamily': FONTS['display'], 'marginTop': '2px',
-            }),
-        ], style={
-            'background': C['panel'],
-            'border': f'1px solid {C["border"]}',
-            'boxShadow': 'var(--shadow-card)',
-            'borderLeft': f'3px solid {cor}',
-            'borderRadius': '10px', 'padding': '12px 14px',
-            'minWidth': '160px', 'flex': '1',
-        })
 
+def _card_mv_shell(slug: str) -> dmc.Card:
+    """Casca estática de 1 card do Market View — só o título é fixo; número/
+    conclusão/detalhe/cor da borda são preenchidos por
+    `atualizar_market_view_valores` via id estável (`mv-{slug}-*`)."""
+    return dmc.Card([
+        dmc.Text(_MARKET_VIEW_TITULOS[slug], size='xs', c=C['text2'], tt='uppercase',
+                  style={'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '6px'}),
+        dmc.Text('—', id=f'mv-{slug}-numero', fw=700,
+                  style={'fontSize': '20px', 'fontFamily': FONTS['mono'], 'lineHeight': '1.2'}),
+        dmc.Text('', id=f'mv-{slug}-conclusao',
+                  style={'fontSize': '12px', 'fontFamily': FONTS['display'], 'marginTop': '4px'}),
+        dmc.Text('', id=f'mv-{slug}-detalhe', c=C['text2'],
+                  style={'fontSize': '11px', 'fontFamily': FONTS['display'], 'marginTop': '2px'}),
+    ], id=f'mv-card-{slug}', className='tz-card', withBorder=True, radius='md', p='sm',
+       style={'borderLeft': f'3px solid {C["text2"]}', 'minWidth': '160px'})
+
+
+def _construir_market_view_estatico() -> html.Div:
+    """Casca do bloco inteiro — montada 1x no layout (ver `painel-quantlab`),
+    nunca alvo do tick de 1s."""
+    cards = [_card_mv_shell(slug) for slug in _MARKET_VIEW_SLUGS]
+    return html.Div([
+        secao('MARKET VIEW'),
+        html.Div(cards, style={
+            'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(160px, 1fr))', 'gap': '10px',
+        }),
+    ])
+
+
+def calcular_market_view_valores(m: dict) -> dict[str, tuple]:
+    """Só o CÁLCULO do Market View (sem HTML) — retorna
+    `{slug: (numero, conclusao, detalhe, cor)}`, consumido por
+    `atualizar_market_view_valores` pra preencher a casca estática acima.
+    Mesma lógica de sempre, só sem construir árvore de componente."""
     tem_fluxo     = m.get('tem_fluxo', False)
     delta_acum    = m.get('delta_acum')
     razao         = m.get('razao_agressao')
@@ -949,8 +1202,6 @@ def construir_market_view(m: dict) -> html.Div:
         detalhe_qm = 'Fluxo calculado só onde há dado de tick'
         cor_qm = C['text2']
 
-    card_qm = _card_mv('Quem Manda', numero_qm, conclusao_qm, detalhe_qm, cor_qm)
-
     # Card "Tendência" removido do Market View (Modo Aprendizagem.txt,
     # 2026-07-20) — a leitura de tendência agora mora na seção "Rastreador
     # de Tendência" (ver construir_rastreador_tendencia/
@@ -982,8 +1233,6 @@ def construir_market_view(m: dict) -> html.Div:
     else:
         numero_vol, conclusao_vol, detalhe_vol, cor_vol = '—', 'Calculando...', '', C['text2']
 
-    card_vol = _card_mv('Volatilidade', numero_vol, conclusao_vol, detalhe_vol, cor_vol)
-
     # --- CARD 4: BUILD-UP
     if m.get('buildup_ativo'):
         dur = m.get('buildup_duracao', 0)
@@ -997,8 +1246,6 @@ def construir_market_view(m: dict) -> html.Div:
         conclusao_bu = 'Sem compressão detectada'
         detalhe_bu = 'Barras com amplitude normal'
         cor_bu = C['text2']
-
-    card_bu = _card_mv('Build-up', numero_bu, conclusao_bu, detalhe_bu, cor_bu)
 
     # --- CARD 5: DOUBLE PRESSURE
     dp  = m.get('double_pressure', False)
@@ -1022,8 +1269,6 @@ def construir_market_view(m: dict) -> html.Div:
         detalhe_dp = ''
         cor_dp = C['text2']
 
-    card_dp = _card_mv('Double Pressure', numero_dp, conclusao_dp, detalhe_dp, cor_dp)
-
     # --- CARD 6: JANELA DO PREGÃO
     from datetime import time as dtime
     t_atual = datetime.now().time()
@@ -1036,28 +1281,32 @@ def construir_market_view(m: dict) -> html.Div:
         h_i, m_i = map(int, linha['hora_inicio'].split(':'))
         h_f, m_f = map(int, linha['hora_fim'].split(':'))
         if dtime(h_i, m_i) <= t_atual < dtime(h_f, m_f):
-            janela_nome = linha['slug'].upper()
+            # `linha['nome']` (não `linha['slug']`) — já passa pelo override
+            # de `cfg.NOMES_JANELA_DISPLAY` em `listar_janelas` (2026-08-19,
+            # des-vinculação de nomenclatura: "prime" exibe "PÓS-ABERTURA"
+            # aqui, mesmo o slug interno continuando "prime").
+            janela_nome = linha['nome'].upper()
             proxima_janela = f"Vai até {linha['hora_fim']}"
             break
 
     mapa_janela = {
-        'ABERTURA': 'Leilão e spread alto — atenção redobrada',
-        'PRIME':    'Janela de alta atividade — setups mais confiáveis',
-        'ALMOCO':   'Melhor janela histórica do Jesué',
-        'TARDE':    'Volume reduzindo — setups mais seletivos',
-        'FINAL':    'Fechamento de posições — volatilidade errática',
+        'ABERTURA':      'Leilão e spread alto — atenção redobrada',
+        'PÓS-ABERTURA':  'Janela de alta atividade — setups mais confiáveis',
+        'ALMOCO':        'Melhor janela histórica do Jesué',
+        'TARDE':         'Volume reduzindo — setups mais seletivos',
+        'FINAL':         'Fechamento de posições — volatilidade errática',
     }
     conclusao_jan = mapa_janela.get(janela_nome, 'Mercado fechado ou fora do pregão')
     hora_atual = datetime.now().strftime('%H:%M')
+    detalhe_jan = f'{hora_atual} · {proxima_janela}'
 
-    card_jan = _card_mv('Janela', janela_nome, conclusao_jan,
-                         f'{hora_atual} · {proxima_janela}', C['gold'])
-
-    return html.Div([
-        secao('MARKET VIEW'),
-        html.Div([card_qm, card_vol, card_bu, card_dp, card_jan],
-                 style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
-    ])
+    return {
+        'qm':  (numero_qm, conclusao_qm, detalhe_qm, cor_qm),
+        'vol': (numero_vol, conclusao_vol, detalhe_vol, cor_vol),
+        'bu':  (numero_bu, conclusao_bu, detalhe_bu, cor_bu),
+        'dp':  (numero_dp, conclusao_dp, detalhe_dp, cor_dp),
+        'jan': (janela_nome, conclusao_jan, detalhe_jan, C['gold']),
+    }
 
 
 # =============================================================================
@@ -1140,7 +1389,7 @@ def _bloco_scores_html(nivel: dict) -> html.Div:
              ('Aproximação', nivel.get('aproximacao_score')),
              ('Rejeição', nivel.get('rejeicao_score'))]
     spans = [html.Span(f'{nome} {v:.0f}', style={
-        'fontSize': '10px', 'color': C['text2'], 'fontFamily': FONTS['mono'],
+        'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['mono'],
         'border': f'1px solid {C["border"]}', 'borderRadius': '4px',
         'padding': '1px 6px', 'marginRight': '4px',
     }) for nome, v in itens if not pd.isna(v)]
@@ -1157,28 +1406,334 @@ def _acao_html(nivel: dict, eh_resistencia: bool) -> html.Div:
         return html.Div()
     label, cor_bg, cor_texto = _POSTURA_LABEL[postura]
     partes = [html.Span(label, style={
-        'fontSize': '9px', 'fontWeight': '700', 'color': cor_texto,
+        'fontSize': '11px', 'fontWeight': '700', 'color': cor_texto,
         'background': cor_bg, 'borderRadius': '4px', 'padding': '2px 6px',
         'marginRight': '6px', 'letterSpacing': '0.05em',
     })]
     mag = acao.get('magnitude_esperada')
     if mag:
         partes.append(html.Span(f'magnitude {mag}', style={
-            'fontSize': '10px', 'color': C['text2'], 'marginRight': '8px',
+            'fontSize': '11px', 'color': C['text2'], 'marginRight': '8px',
         }))
     alvo = acao.get('alvo_pontos')
     stop = acao.get('stop_pontos')
     if alvo is not None and stop is not None:
         partes.append(html.Span(f'alvo ~{alvo:,.0f}pts · stop ~{stop:,.0f}pts', style={
-            'fontSize': '10px', 'color': C['text2'], 'marginRight': '8px', 'fontFamily': FONTS['mono'],
+            'fontSize': '11px', 'color': C['text2'], 'marginRight': '8px', 'fontFamily': FONTS['mono'],
         }))
     inval = acao.get('invalidacao')
     if inval is not None and not pd.isna(inval):
         direcao_txt = 'acima de' if eh_resistencia else 'abaixo de'
         partes.append(html.Span(f'invalida se romper {direcao_txt} {_fmt(inval, 0)}', style={
-            'fontSize': '10px', 'color': C['text2'],
+            'fontSize': '11px', 'color': C['text2'],
         }))
     return html.Div(partes, style={'marginBottom': '6px'})
+
+
+_ROTULO_SENTIMENTO_NOTICIA = {
+    'medo': ('MEDO', 'red', 'tabler:mood-sad'),
+    'neutro': ('NEUTRO', 'gray', 'tabler:minus'),
+    'ganancia': ('GANÂNCIA', 'green', 'tabler:trending-up'),
+}
+
+
+def _badge_sentimento_noticia(sentimento: dict | None) -> dmc.Badge | html.Div:
+    """Badge de sentimento medo/ganância (Bloco 3, score estruturado que o
+    próprio Mentor de IA devolve numa linha SENTIMENTO_JSON separada — ver
+    `ai_analyst._extrair_sentimento`). `None` quando ainda não gerou hoje
+    ou o modelo não devolveu o formato esperado — nunca inventa nível."""
+    if not sentimento:
+        return html.Div()
+    texto, cor, icone = _ROTULO_SENTIMENTO_NOTICIA[sentimento['nivel']]
+    return dmc.Badge(f"{texto} {sentimento['intensidade']}", leftSection=_icone(icone, tamanho=11),
+                      size='sm', variant='filled', color=cor)
+
+
+def _conteudo_mentor_noticias(cache: dict | None) -> html.Div:
+    """Corpo do bloco Mentor de IA — Notícias do Dia. Mesmo padrão visual
+    de `_conteudo_mentor_ia` (skeleton/texto+rodapé), cache/prompt
+    próprios (`ai_analyst.carregar_analise_noticias`/
+    `gerar_analise_noticias_dia`)."""
+    if not cache or not cache.get('texto'):
+        return html.Div([
+            dmc.Skeleton(height=12, width='90%', mb='xs'),
+            dmc.Skeleton(height=12, width='75%', mb='xs'),
+            dmc.Skeleton(height=12, width='60%'),
+            dmc.Text('Ainda não gerada. Clique em "Gerar leitura de hoje".', size='xs', c='dimmed', mt='sm'),
+        ])
+    gerado_em = cache.get('gerado_em', '')
+    try:
+        horario = datetime.fromisoformat(gerado_em).strftime('%d/%m %H:%M')
+    except ValueError:
+        horario = gerado_em
+    return html.Div([
+        dcc.Markdown(cache['texto'], style={'fontSize': '14px', 'lineHeight': '1.6'}),
+        dmc.Text(f"Gerado em {horario} · {cache.get('modelo_usado', '')} · "
+                 f"{cache.get('tokens_usados', 0)} tokens", size='xs', c='dimmed', mt='sm'),
+    ])
+
+
+def _bloco_mentor_noticias() -> dmc.Card:
+    """Mentor de IA — Notícias do Dia (2026-08-07, pedido do Jesué depois
+    do stop real no payroll de 07/08/2026): leitura consolidada do
+    calendário econômico estruturado (Copom/FOMC/NFP/IPCA/PIB + feed
+    dinâmico do Forex Factory) — NÃO lê o FinancialJuice (widget é um
+    iframe de outra origem, sem como acessar o texto de dentro dele,
+    decisão confirmada com Jesué em 2026-08-07). Mesmo padrão de
+    `_bloco_mentor_ia` (cache diário, botão nunca recriado pela própria
+    callback)."""
+    cache = ai_analyst.carregar_analise_noticias()
+    hoje = date.today().isoformat()
+    ja_gerou_hoje = bool(cache) and cache.get('data') == hoje
+    return dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:news', tamanho=18), color='yellow', variant='light', radius='xl', size='lg'),
+            dmc.Text('Mentor de IA — Notícias do Dia', size='sm', fw=600),
+            html.Div(_badge_sentimento_noticia(cache.get('sentimento') if ja_gerou_hoje else None),
+                     id='mentor-noticias-sentimento-badge'),
+            dmc.Button(
+                'Gerar nova leitura' if ja_gerou_hoje else 'Gerar leitura de hoje',
+                id='btn-gerar-mentor-noticias', n_clicks=0, variant='light', color='gray',
+                size='xs', radius='xl', ml='auto',
+            ),
+        ], mb='md'),
+        dcc.Loading(
+            **ui.PROPS_CARREGAMENTO,
+            id='loading-mentor-noticias', custom_spinner=_marca_mini_carregamento(),
+            children=html.Div(_conteudo_mentor_noticias(cache), id='mentor-noticias-conteudo'),
+        ),
+    ], id='card-mentor-noticias', withBorder=True, shadow='sm', radius='lg', p='lg', className='tz-card',
+       style={'marginBottom': '16px'})
+
+
+_ROTULO_PICO_REACAO = {'panico': ('PICO DE PÂNICO', 'red', 'tabler:alert-triangle'),
+                        'empolgacao': ('PICO DE EMPOLGAÇÃO', 'green', 'tabler:trending-up')}
+
+
+def _conteudo_reacoes_precos(reacoes: list[dict]) -> html.Div:
+    """Corpo do card Reação Real de Preço — 1 linha por evento com janela
+    já fechada hoje: variação real medida (pontos), comparação com o
+    histórico do mesmo tipo (percentil), e badge de pico quando aplicável
+    (ver `calendario_economico.comparar_reacao_historica`)."""
+    if not reacoes:
+        return dmc.Text('Nenhum evento com janela de reação já fechada hoje ainda.', size='xs', c='dimmed')
+    linhas = []
+    for r in reacoes:
+        comp = r['comparacao']
+        cor_var = C['green'] if r['direcao'] == 'alta' else (C['red'] if r['direcao'] == 'baixa' else C['text2'])
+        icone_var = 'tabler:arrow-up' if r['direcao'] == 'alta' else ('tabler:arrow-down' if r['direcao'] == 'baixa' else 'tabler:minus')
+        detalhe_comp = (f"percentil {comp['percentil']:.0f} vs histórico ({comp['n_amostra']} casos)"
+                         if comp['status'] == 'ok' else f"sem base histórica ainda ({comp['n_amostra']}/{cal_eco.MINIMO_AMOSTRA_COMPARACAO} casos)")
+        badges = []
+        if comp.get('pico') and comp['pico'] in _ROTULO_PICO_REACAO:
+            texto_pico, cor_pico, icone_pico = _ROTULO_PICO_REACAO[comp['pico']]
+            badges.append(dmc.Badge(texto_pico, leftSection=_icone(icone_pico, tamanho=11),
+                                     size='sm', variant='filled', color=cor_pico))
+        linhas.append(html.Div([
+            dmc.Group([
+                dmc.Text(f"{r['ativo']} · {r['nome']}", size='xs', fw=600, style={'flex': '1'}),
+                dmc.Text([_icone(icone_var, tamanho=12), f" {r['variacao_pontos']:+.0f} pts"],
+                          size='xs', fw=700, style={'color': cor_var, 'display': 'flex', 'alignItems': 'center', 'gap': '2px'}),
+            ], justify='space-between', wrap='nowrap'),
+            dmc.Group([
+                dmc.Text(f"{r['datetime_evento'].strftime('%d/%m %H:%M')} · {detalhe_comp}", size='xs', c='dimmed'),
+                *badges,
+            ], gap=6, mt=2),
+        ], style={'padding': '6px 0', 'borderBottom': f'1px solid {C["border"]}'}))
+    return html.Div(linhas)
+
+
+def _bloco_reacoes_precos() -> dmc.Card:
+    """Reação Real de Preço (2026-08-07) — Indicador de Sentimento de
+    Notícia, Bloco 1. Mede quanto o WIN/WDO REALMENTE se moveu depois de
+    cada evento relevante já ocorrido hoje, comparando com o histórico do
+    mesmo tipo — bloco SEPARADO da Surpresa Econômica (FRED, Bloco 2) e
+    do Mentor de IA (Bloco 3), pedido explícito do Jesué pra poder
+    comparar/achar incongruência entre eles. Botão de backfill roda
+    `calendario_economico.backfill_reacoes_estaticas` manualmente (fetch
+    real de tick no MT5, pode demorar — nunca automático)."""
+    return dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:chart-candle', tamanho=18), color='blue', variant='light', radius='xl', size='lg'),
+            dmc.Text('Reação Real de Preço', size='sm', fw=600),
+            dmc.Button('Rodar backfill histórico', id='btn-backfill-reacoes', n_clicks=0,
+                       variant='light', color='gray', size='xs', radius='xl', ml='auto'),
+        ], mb='md'),
+        dcc.Loading(
+            **ui.PROPS_CARREGAMENTO,
+            id='loading-reacoes-precos',
+            children=html.Div(_conteudo_reacoes_precos([]), id='reacoes-precos-conteudo'),
+        ),
+    ], id='card-reacoes-precos', withBorder=True, shadow='sm', radius='lg', p='lg', className='tz-card',
+       style={'marginBottom': '16px'})
+
+
+_ROTULO_CLASSIFICACAO_SURPRESA = {
+    'acima_do_esperado': ('ACIMA DO ESPERADO', 'green'),
+    'abaixo_do_esperado': ('ABAIXO DO ESPERADO', 'red'),
+    'dentro_do_esperado': ('DENTRO DO ESPERADO', 'gray'),
+}
+
+
+def _conteudo_surpresa_economica(surpresas: list[dict]) -> html.Div:
+    """Corpo do card Surpresa Econômica — Atual (FRED) vs Previsão (Forex
+    Factory) por evento mapeado. `classificacao='sem_previsao'` mostra o
+    valor Atual mesmo sem poder comparar (nunca esconde dado real só
+    porque falta metade da conta)."""
+    if not surpresas:
+        return dmc.Text('Nenhum evento com valor oficial do FRED disponível ainda hoje.', size='xs', c='dimmed')
+    linhas = []
+    for s in surpresas:
+        if s['classificacao'] == 'sem_previsao':
+            detalhe = f"Atual: {s['valor_atual']:g} (sem previsão pra comparar)"
+            badge = None
+        else:
+            texto_class, cor_class = _ROTULO_CLASSIFICACAO_SURPRESA[s['classificacao']]
+            detalhe = f"Atual: {s['valor_atual']:g} · Previsão: {s['previsao']:g} · Δ {s['diferenca']:+.1f}"
+            badge = dmc.Badge(texto_class, size='sm', variant='filled', color=cor_class)
+        linhas.append(html.Div([
+            dmc.Group([
+                dmc.Text(s['nome'], size='xs', fw=600, style={'flex': '1'}),
+                badge if badge else html.Div(),
+            ], justify='space-between', wrap='nowrap'),
+            dmc.Text(f"{s['datetime_evento'].strftime('%d/%m %H:%M')} · {detalhe} · ref. {s['data_referencia']}",
+                      size='xs', c='dimmed', mt=2),
+        ], style={'padding': '6px 0', 'borderBottom': f'1px solid {C["border"]}'}))
+    return html.Div(linhas)
+
+
+def _bloco_surpresa_economica() -> dmc.Card:
+    """Surpresa Econômica (2026-08-07) — Indicador de Sentimento de
+    Notícia, Bloco 2. Valor Atual oficial (FRED, Federal Reserve Bank of
+    St. Louis) vs Previsão (Forex Factory) — bloco SEPARADO da Reação Real
+    de Preço (Bloco 1) e do Mentor de IA (Bloco 3), pra comparar/achar
+    incongruência (pedido do Jesué). Só cobre os 3 tipos mapeados em
+    `fred_dados._MAPEAMENTO_FRED_POR_TITULO` (NFP/Desemprego/CPI) — outros
+    eventos simplesmente não aparecem aqui, nunca um valor inventado."""
+    return dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:building-bank', tamanho=18), color='grape', variant='light', radius='xl', size='lg'),
+            dmc.Text('Surpresa Econômica (FRED)', size='sm', fw=600),
+        ], mb='md'),
+        html.Div(_conteudo_surpresa_economica([]), id='surpresa-economica-conteudo'),
+    ], id='card-surpresa-economica', withBorder=True, shadow='sm', radius='lg', p='lg', className='tz-card',
+       style={'marginBottom': '16px'})
+
+
+def _bloco_calendario_tradingview() -> dmc.Card:
+    """Calendário econômico (TradingView, widget oficial gratuito) — vive
+    no Hero agora (2026-08-08, pedido do Jesué: "coloque o calendário do
+    trading view na seção hero... junto com os primeiros indicadores"),
+    fora da seção NOTÍCIAS (que ficou só com manchetes/análises). Card
+    TradeZella normal (tz-card) igual a todo o resto do app — antes esse
+    container ficava solto, sem borda/título, quebrando o padrão visual
+    (achado revisando o UX a pedido do Jesué). Conteúdo fica VAZIO aqui —
+    preenchido 100% client-side por `assets/widgets_mercado.js`, igual ao
+    gráfico de Traçados (`lw-chart-tracados`): nenhum Output Python aponta
+    pra esse id, então o tick de 1s nunca o recria."""
+    return dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:calendar-event', tamanho=18), color='cyan', variant='light', radius='xl', size='lg'),
+            dmc.Text('Calendário Econômico', size='sm', fw=600),
+        ], mb='md'),
+        html.Div(id='tradingview-calendar-container', className='tradingview-widget-container'),
+    ], id='card-calendario-tradingview', withBorder=True, shadow='sm', radius='lg', p='lg', className='tz-card',
+       style={'flex': '1', 'minWidth': '380px'})
+
+
+def _bloco_manchetes_financialjuice() -> dmc.Card:
+    """Manchetes em destaque (FinancialJuice, widget oficial, em inglês —
+    tradução não é viável de dentro de um script/iframe de outra origem,
+    decisão confirmada com Jesué em 2026-08-07). Card TradeZella normal
+    (tz-card), mesmo motivo de `_bloco_calendario_tradingview` — antes
+    ficava num `html.Div` solto, sem borda/título. Conteúdo fica VAZIO
+    aqui — preenchido 100% client-side por `assets/widgets_mercado.js`.
+
+    `flex: '1'` (no Card) + `flex: '1'` no container do widget: dentro da
+    coluna direita da grade (ver `_construir_secao_mercado_externo`), esse
+    card estica pra fechar QUALQUER vão vazio até a base da coluna
+    esquerda (mais alta, 4 cards) — pedido do Jesué, 2026-08-12: "estenda
+    o bloco das manchetes para fechar o espaço vazio". O JS mede a altura
+    final já esticada (`getBoundingClientRect`) e manda pro widget do
+    FinancialJuice — a lib deles não aceita '100%', só px fixo."""
+    return dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:speakerphone', tamanho=18), color='orange', variant='light', radius='xl', size='lg'),
+            dmc.Text('Manchetes em Destaque (FinancialJuice)', size='sm', fw=600),
+        ], mb='md'),
+        html.Div(id='financialjuice-news-widget-container', style={'flex': '1', 'minHeight': '400px'}),
+    ], id='card-financialjuice-noticias', withBorder=True, shadow='sm', radius='lg', p='lg', className='tz-card',
+       style={'display': 'flex', 'flexDirection': 'column', 'flex': '1'})
+
+
+def _construir_secao_mercado_externo() -> html.Div:
+    """NOTÍCIAS do dia: News Impact/Próximo Evento, Reação Real de Preço
+    (Bloco 1), Surpresa Econômica/FRED (Bloco 2), Mentor de IA — Notícias
+    (Bloco 3) e manchetes em destaque (FinancialJuice). O calendário do
+    TradingView saiu daqui em 2026-08-08 e foi pro Hero (ver
+    `_bloco_calendario_tradingview`) — essa seção ficou só com
+    manchetes/análises, pedido do Jesué de trazer pra "acima do market
+    view" (antes ficava no fim do Quant Lab, abaixo até de Price Action)."""
+    # News Impact do dia — casca estática (ids fixos), valores vêm de
+    # atualizar_news_impact_dia (interval-slow, 30s — é um agregado do DIA
+    # inteiro, não precisa da cadência de 1s do resto do Quant Lab).
+    # Cabeçalho ícone+título e radius/p 'lg' alinhados aos demais cards da
+    # seção (revisão de formatação, 2026-08-08 — antes usavam 'md' e um
+    # rótulo maiúsculo solto em vez do padrão ícone+título).
+    card_impacto_dia = dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:gauge', tamanho=18), color='red', variant='light', radius='xl', size='lg'),
+            dmc.Text('Impacto do Dia', size='sm', fw=600),
+            dmc.Badge('—', id='news-impact-nivel-badge', size='lg', radius='sm', ml='auto'),
+        ], mb='md'),
+        dmc.Text('Calculando...', id='news-impact-recomendacao', size='sm'),
+        dmc.Group(id='news-impact-dias-especiais', gap=6, mt=10),
+    ], id='news-impact-card', className='tz-card', withBorder=True, shadow='sm', radius='lg', p='lg')
+    card_proximo_evento = dmc.Card([
+        dmc.Group([
+            dmc.ThemeIcon(_icone('tabler:clock', tamanho=18), color='teal', variant='light', radius='xl', size='lg'),
+            dmc.Text('Próximo Evento', size='sm', fw=600),
+            dmc.Badge('—', id='proximo-evento-impacto-badge', size='sm', ml='auto'),
+        ], mb='md'),
+        dmc.Text('—', id='proximo-evento-nome', fw=700, size='sm'),
+        dmc.Text('—', id='proximo-evento-importancia', size='xs', c=C['text2'], mt=2),
+        dmc.Text('—', id='proximo-evento-tempo', size='xs', c=C['text2'], mt=2),
+    ], id='proximo-evento-card', className='tz-card', withBorder=True, shadow='sm', radius='lg', p='lg')
+
+    return html.Div([
+        secao('NOTÍCIAS'),
+        # Grade de 2 colunas de VERDADE (CSS Grid, não 2 flex-rows
+        # empilhadas) — 2026-08-12, pedido do Jesué: as duas linhas
+        # (Impacto/Próximo Evento e Reação-Surpresa-Mentor/Manchetes)
+        # tinham larguras de coluna DIFERENTES entre si (flex:2/flex:1
+        # numa linha, flex:1/maxWidth fixo na outra), então as bordas dos
+        # cards não alinhavam verticalmente. Com um único grid pai (`1fr`
+        # + coluna direita fixa) os dois "grid items" (coluna esquerda e
+        # coluna direita, cada um um `html.Div` empilhando seus cards) usam
+        # exatamente a mesma largura de coluna em toda a seção — alinhado
+        # por construção, não por coincidência de valores.
+        # `alignItems: 'stretch'` (padrão do Grid) faz a coluna direita
+        # esticar até a altura da esquerda (mais alta, 4 cards); dentro
+        # dela, Manchetes (`flex: '1'`, ver `_bloco_manchetes_
+        # financialjuice`) consome todo esse espaço extra em vez de deixar
+        # vão vazio depois do card — fecha o espaço vazio que sobrava
+        # abaixo do widget.
+        html.Div([
+            html.Div([
+                card_impacto_dia,
+                _bloco_reacoes_precos(),
+                _bloco_surpresa_economica(),
+                _bloco_mentor_noticias(),
+            ], style={'display': 'flex', 'flexDirection': 'column', 'gap': '16px'}),
+            html.Div([
+                card_proximo_evento,
+                _bloco_manchetes_financialjuice(),
+            ], style={'display': 'flex', 'flexDirection': 'column', 'gap': '16px'}),
+        ], style={
+            'display': 'grid', 'gridTemplateColumns': 'minmax(0, 1fr) 420px',
+            'gap': '16px',
+        }),
+    ], style={'marginTop': '24px'})
 
 
 def construir_price_action(df: pd.DataFrame, m: dict, expandidos: dict = None) -> html.Div:
@@ -1245,7 +1800,7 @@ def construir_price_action(df: pd.DataFrame, m: dict, expandidos: dict = None) -
                 'fontFamily': FONTS['mono'], 'color': cor,
             }),
             html.Span('  AINDA SEM CONFIRMAÇÃO', style={
-                'fontSize': '10px', 'fontWeight': '700', 'color': C['bg'],
+                'fontSize': '11px', 'fontWeight': '700', 'color': C['bg'],
                 'background': C['yellow'], 'borderRadius': '4px', 'padding': '1px 6px',
                 'letterSpacing': '0.05em', 'marginLeft': '4px',
             }),
@@ -1265,7 +1820,7 @@ def construir_price_action(df: pd.DataFrame, m: dict, expandidos: dict = None) -
     bloco_preco = html.Div([
         html.Div([
             html.Div('PREÇO ATUAL', style={
-                'fontSize': '10px', 'color': C['text2'],
+                'fontSize': '11px', 'color': C['text2'],
                 'fontFamily': FONTS['display'], 'letterSpacing': '0.08em',
                 'marginBottom': '4px',
             }),
@@ -1274,13 +1829,13 @@ def construir_price_action(df: pd.DataFrame, m: dict, expandidos: dict = None) -
                 'fontFamily': FONTS['mono'], 'color': C['text'],
             }),
             html.Div(candle, style={
-                'fontSize': '13px', 'color': cor_candle,
+                'fontSize': '14px', 'color': cor_candle,
                 'fontFamily': FONTS['display'], 'marginTop': '4px',
             }),
         ], style={'flex': '1'}),
         html.Div([
             html.Div('TENDÊNCIA', style={
-                'fontSize': '10px', 'color': C['text2'],
+                'fontSize': '11px', 'color': C['text2'],
                 'fontFamily': FONTS['display'], 'letterSpacing': '0.08em',
                 'marginBottom': '4px',
             }),
@@ -1499,81 +2054,126 @@ _ROTULOS_RASTREADOR = {
     'micro': 'Tendência Micro',
     'atual': 'Tendência Atual (21 candles)',
 }
+_TIERS_RASTREADOR = ('maior', 'media', 'menor', 'micro', 'atual')
 
 
 _COR_TENDENCIA_TIER = {'alta': 'green', 'baixa': 'red', 'lateral': 'text2'}
-_LABEL_TENDENCIA_TIER = {'alta': '▲ ALTA', 'baixa': '▼ BAIXA', 'lateral': '— LATERAL'}
+_ICONE_TENDENCIA_TIER = {'alta': 'tabler:arrow-up', 'baixa': 'tabler:arrow-down', 'lateral': 'tabler:minus'}
+_TEXTO_TENDENCIA_TIER = {'alta': 'ALTA', 'baixa': 'BAIXA', 'lateral': 'LATERAL'}
 
 
-def construir_rastreador_tendencia(analises: dict) -> html.Div:
-    """Rastreador de Tendência (Modo Aprendizagem.txt, 2026-07-20) — MME21
-    é 1 bloco ÚNICO (`_card_mme21`, mesma leitura de sempre: toques/força/
-    prob_bounce, janela própria `cfg.JANELA_RESPEITO_MME21`), ao lado de 5
-    cards leves de tendência por escala (Maior/Média/Menor/Micro/Atual —
-    `_card_tier_tendencia`, só o rótulo alta/baixa/lateral).
+# RASTREADOR DE TENDÊNCIA — reforma TradeZella (Fase 2, 2026-08-07): mesmo
+# padrão casca/valor do Market View acima. Os 5 cards de tier (Maior/Média/
+# Menor/Micro/Atual) são casca estática (`_construir_rastreador_estatico`)
+# com corpo-folha por id (`tier-{nivel}-corpo`); o card da MME21 tem
+# variação estrutural real (sem-dado/lateral/normal, ver `_corpo_mme21`) —
+# fica numa casca (`dmc.Card`) estática própria, só o `children` do corpo
+# INTERNO (`mme21-corpo`) troca a cada tick, nunca o Card em si, então a
+# animação de entrada não repete.
 
-    Corrige achado real de Jesué 2026-07-21: a versão anterior rodava o
-    motor de TOQUES da MME21 em CADA tier (janela=565/226/113/56),
-    produzindo textos do tipo "MME21 testada e respeitada nos últimos 565
-    candles" — uma afirmação sem sentido pra uma média rápida (equivaleria
-    a dizer que ela ficou 5 pregões inteiros sem ser cruzada, o que quase
-    nunca é verdade). A spec original já pedia os dois conceitos
-    SEPARADOS: "Traga a MME21 pra essa seção da MESMA FORMA que já mostra"
-    (1 bloco, como sempre foi) + "Tendência Atual" (mais um rótulo de
-    direção, não outra rodada do motor de toques).
-
-    `analises` vem de `metricas.analisar_rastreador_tendencia` — formato
-    `{'tiers': {nivel: {...}}, 'mme21': {...}}`."""
-    if not analises:
-        return html.Div('Sem dado suficiente pra calcular a MME21 ainda.',
-                         style={'color': C['text2'], 'fontFamily': FONTS['body'], 'padding': '20px'})
-    tiers = analises.get('tiers') or {}
-    mme21 = analises.get('mme21')
-    cards = [
-        _card_tier_tendencia(_ROTULOS_RASTREADOR[nivel], tiers[nivel])
-        for nivel in ('maior', 'media', 'menor', 'micro', 'atual')
-        if nivel in tiers
-    ]
-    return html.Div([
-        html.Div(cards, style={
-            'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(160px, 1fr))', 'gap': '10px',
-            'marginBottom': '12px',
-        }),
-        _card_mme21(mme21),
-    ])
+def _card_tier_shell(nivel: str) -> dmc.Card:
+    """Casca estática de 1 tier — só o rótulo é fixo; `tier-{nivel}-corpo`
+    é preenchido por `atualizar_rastreador_valores`."""
+    return dmc.Card([
+        dmc.Text(_ROTULOS_RASTREADOR[nivel], size='xs', c=C['gold'], tt='uppercase', fw=600,
+                  style={'letterSpacing': '0.06em', 'fontFamily': FONTS['display'], 'marginBottom': '8px'}),
+        html.Div('Sem dado suficiente ainda.', id=f'tier-{nivel}-corpo',
+                  style={'color': C['text2'], 'fontFamily': FONTS['body'], 'fontSize': '12px'}),
+    ], id=f'tier-card-{nivel}', className='tz-card', withBorder=True, radius='md', p='md')
 
 
-def _card_tier_tendencia(rotulo: str, tier: dict) -> html.Div:
-    """1 card leve de tendência (Maior/Média/Menor/Micro/Atual) — SÓ o
-    rótulo alta/baixa/lateral daquela escala (`metricas.
-    _classificar_tendencia_serie`), sem repetir a análise de toques/força
-    da MME21 (isso é `_card_mme21`, único). Ver docstring de
-    `construir_rastreador_tendencia` pro raciocínio completo."""
-    _rotulo_nivel = html.Div(rotulo, style={
-        'fontSize': '11px', 'color': C['gold'], 'fontFamily': FONTS['display'],
-        'fontWeight': '600', 'textTransform': 'uppercase', 'letterSpacing': '0.06em',
-        'marginBottom': '8px',
-    })
+def _corpo_tier_tendencia(tier: dict) -> html.Div | str:
+    """Só o CÁLCULO do corpo de 1 tier (ícone+texto+cor OU fallback) —
+    substitui `_LABEL_TENDENCIA_TIER` (glifos Unicode ▲▼—) por
+    `DashIconify`, regra permanente de 2026-08-01."""
     tend = (tier or {}).get('tendencia')
     if not tend:
-        corpo = html.Div('Sem dado suficiente ainda.', style={'color': C['text2'], 'fontFamily': FONTS['body'], 'fontSize': '12px'})
-    else:
-        corpo = html.Div(_LABEL_TENDENCIA_TIER.get(tend, tend.upper()), style={
-            'fontSize': '15px', 'fontWeight': '700', 'color': C[_COR_TENDENCIA_TIER.get(tend, 'text2')],
-            'letterSpacing': '0.04em',
-        })
-    return html.Div([_rotulo_nivel, corpo], style={
-        'background': C['panel'], 'border': f'1px solid {C["border"]}',
-        'boxShadow': 'var(--shadow-card)', 'borderRadius': '10px', 'padding': '14px',
+        return 'Sem dado suficiente ainda.'
+    return html.Div([
+        _icone(_ICONE_TENDENCIA_TIER.get(tend, 'tabler:minus'), tamanho=14),
+        f' {_TEXTO_TENDENCIA_TIER.get(tend, tend.upper())}',
+    ], style={
+        'fontSize': '16px', 'fontWeight': '700', 'color': C[_COR_TENDENCIA_TIER.get(tend, 'text2')],
+        'letterSpacing': '0.04em', 'display': 'flex', 'alignItems': 'center', 'gap': '4px',
     })
 
 
-def _card_mme21(analise: dict) -> html.Div:
-    """Card ÚNICO da MME21 — toques/força/probabilidade/leitura na sua
-    própria janela natural (`cfg.JANELA_RESPEITO_MME21`), doutrina de
-    sempre (nunca operar em mercado lateral). Igual ao card que existia
-    antes desta seção virar um Rastreador de 5 tiers (2026-07-20) — só
-    voltou a ser 1 bloco, como a spec original pedia."""
+def _construir_rastreador_estatico() -> html.Div:
+    """Casca do bloco RASTREADOR DE TENDÊNCIA (5 tiers + MME21) — montada
+    1x no layout, nunca alvo do tick de 1s. O Alinhamento de Médias NÃO
+    mora mais aqui dentro (ver `_construir_alinhamento_medias_estatico`)
+    — 2026-08-13, pedido do Jesué: "crie uma divisão... precisa ficar
+    claro que são métodos diferentes". Vira uma seção própria (com o
+    mesmo `secao()` de título+linha que separa RASTREADOR DE TENDÊNCIA/
+    PRICE ACTION/ESTUDOS entre si), não mais um card dentro desta."""
+    tiers_grid = html.Div([_card_tier_shell(nivel) for nivel in _TIERS_RASTREADOR], style={
+        'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(160px, 1fr))', 'gap': '10px',
+        'marginBottom': '12px',
+    })
+    # Card externo (`dmc.Card`) é 100% estático, nunca alvo de Output —
+    # só o `html.Div` interno (`mme21-corpo`) troca de `children` a cada
+    # tick, pra garantir (sem depender de como o React reconcilia listas)
+    # que o Card nunca é recriado e a animação de entrada nunca repete.
+    mme21_shell = dmc.Card(
+        html.Div(_corpo_mme21(None), id='mme21-corpo'),
+        className='tz-card', withBorder=True, radius='md', p='md',
+    )
+    return html.Div([tiers_grid, mme21_shell])
+
+
+def _construir_alinhamento_medias_estatico() -> dmc.Card:
+    """Casca do ALINHAMENTO DE MÉDIAS — seção própria, separada de
+    RASTREADOR DE TENDÊNCIA (2026-08-13, ver comentário de
+    `_construir_rastreador_estatico`). Gráfico dedicado
+    (`lw-chart-alinhamento`) — instância PRÓPRIA do Lightweight Charts,
+    separada do Price Action/Traçados (pedido: "merece um gráfico
+    exclusivo pra visualização do setup"), sem ferramenta de desenho, só
+    candles + as 5 médias (ver criarChart/initCharts em
+    assets/lwchart.js)."""
+    return dmc.Card([
+        html.Div([
+            html.Div(id='lw-chart-alinhamento', style={'width': '100%', 'height': '100%'}),
+            _botao_reset_zoom('btn-reset-zoom-alinhamento'),
+        ], style={
+            'height': '320px', 'marginBottom': '12px', 'position': 'relative',
+            'background': C['bg'], 'border': f'1px solid {C["border"]}',
+            'borderRadius': '10px',
+        }),
+        html.Div(_corpo_alinhamento_medias(None, None), id='alinhamento-medias-corpo'),
+    ], className='tz-card', withBorder=True, radius='md', p='md')
+
+
+def calcular_rastreador_valores(analises: dict, padrao_alinhamento: dict | None = None,
+                                 regime_correlacao: dict | None = None,
+                                 pivo_oculto: dict | None = None) -> dict:
+    """Só o CÁLCULO do Rastreador (sem casca) — retorna
+    `{'tiers': {nivel: corpo}, 'mme21': corpo, 'alinhamento_medias': corpo}`,
+    consumido por `atualizar_market_view_rastreador_valores`.
+    `padrao_alinhamento`/`regime_correlacao`/`pivo_oculto` são
+    independentes de `analises` (MME21) de propósito — setups diferentes,
+    calculados por caminhos diferentes."""
+    orientacao = metricas.orientacao_entrada_alinhamento(padrao_alinhamento, regime_correlacao)
+    alinhamento_medias_corpo = _corpo_alinhamento_medias(padrao_alinhamento, orientacao, pivo_oculto)
+    if not analises:
+        vazio = 'Sem dado suficiente pra calcular a MME21 ainda.'
+        return {'tiers': {nivel: vazio for nivel in _TIERS_RASTREADOR}, 'mme21': _corpo_mme21(None),
+                'alinhamento_medias': alinhamento_medias_corpo}
+    tiers = analises.get('tiers') or {}
+    return {
+        'tiers': {nivel: _corpo_tier_tendencia(tiers.get(nivel)) for nivel in _TIERS_RASTREADOR},
+        'mme21': _corpo_mme21(analises.get('mme21')),
+        'alinhamento_medias': alinhamento_medias_corpo,
+    }
+
+
+def _corpo_mme21(analise: dict) -> list:
+    """Corpo (lista de filhos) do card ÚNICO da MME21 — toques/força/
+    probabilidade/leitura na sua própria janela natural (`cfg.
+    JANELA_RESPEITO_MME21`), doutrina de sempre (nunca operar em mercado
+    lateral). Retorna só os FILHOS (não o `dmc.Card` em si — esse é
+    estático, ver `_construir_rastreador_estatico`), porque a estrutura
+    interna varia (sem-dado/lateral/normal) mas o card animado por fora
+    não deve recriar a cada tick."""
     _rotulo = html.Div('MME21 (EMA 21)', style={
         'fontSize': '11px', 'color': C['gold'], 'fontFamily': FONTS['display'],
         'fontWeight': '600', 'textTransform': 'uppercase', 'letterSpacing': '0.06em',
@@ -1581,13 +2181,10 @@ def _card_mme21(analise: dict) -> html.Div:
     })
 
     if not analise or analise.get('linha_atual') is None:
-        return html.Div([_rotulo, html.Div(
+        return [_rotulo, html.Div(
             'Sem dado suficiente pra calcular a MME21 ainda.',
             style={'color': C['text2'], 'fontFamily': FONTS['body']},
-        )], style={
-            'background': C['panel'], 'border': f'1px solid {C["border"]}',
-            'borderRadius': '10px', 'padding': '16px',
-        })
+        )]
 
     linha_atual = analise['linha_atual']
     numero = html.Div(f'{linha_atual:,.0f}', style={
@@ -1596,23 +2193,19 @@ def _card_mme21(analise: dict) -> html.Div:
     })
 
     if not analise.get('operavel', True):
-        return html.Div([
+        return [
             _rotulo, numero,
             html.Div(_texto_com_icone('tabler:alert-triangle', 'MERCADO LATERAL', tamanho=14), style={
-                'fontSize': '13px', 'fontWeight': '700', 'color': C['bg'],
+                'fontSize': '14px', 'fontWeight': '700', 'color': C['bg'],
                 'background': C['yellow'], 'padding': '6px 10px', 'borderRadius': '6px',
                 'marginBottom': '10px', 'letterSpacing': '0.05em', 'display': 'inline-flex',
                 'alignItems': 'center', 'gap': '4px',
             }),
             html.Div(analise.get('mensagem') or 'MME21 não deve ser operada em mercado lateral.', style={
-                'fontSize': '13px', 'color': C['text'], 'fontFamily': FONTS['body'],
+                'fontSize': '14px', 'color': C['text'], 'fontFamily': FONTS['body'],
                 'lineHeight': '1.5',
             }),
-        ], style={
-            'background': C['panel'], 'border': f'1px solid {C["border"]}',
-            'boxShadow': 'var(--shadow-card)',
-            'borderRadius': '10px', 'padding': '16px',
-        })
+        ]
 
     tipo = analise.get('tipo', 'suporte')
     eh_suporte = (tipo == 'suporte')
@@ -1626,13 +2219,13 @@ def _card_mme21(analise: dict) -> html.Div:
     badges = []
     if forte:
         badges.append(html.Span('MME21 FORTE', style={
-            'fontSize': '10px', 'fontWeight': '700', 'color': C['bg'],
+            'fontSize': '11px', 'fontWeight': '700', 'color': C['bg'],
             'background': C['gold'], 'borderRadius': '4px',
             'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
         }))
     if violado:
         badges.append(html.Span('VIOLADA', style={
-            'fontSize': '10px', 'fontWeight': '700', 'color': '#fff',
+            'fontSize': '11px', 'fontWeight': '700', 'color': '#fff',
             'background': C['red'], 'borderRadius': '4px',
             'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
         }))
@@ -1651,7 +2244,7 @@ def _card_mme21(analise: dict) -> html.Div:
         leitura = (f'MME21 tocada {toques}x nos últimos {janela} candles, ainda sem confirmação forte — '
                    f'acompanhar antes de considerar como referência operacional.')
 
-    return html.Div([
+    return [
         _rotulo, numero,
         html.Div(tipo.upper(), style={
             'fontSize': '12px', 'color': cor, 'fontFamily': FONTS['display'],
@@ -1659,21 +2252,160 @@ def _card_mme21(analise: dict) -> html.Div:
         }),
         html.Div(badges, style={'marginBottom': '8px'}) if badges else html.Div(),
         html.Div(f'{toques} toque{"s" if toques != 1 else ""} nos últimos {janela} candles', style={
-            'fontSize': '13px', 'color': C['text2'], 'fontFamily': FONTS['display'], 'marginBottom': '6px',
+            'fontSize': '14px', 'color': C['text2'], 'fontFamily': FONTS['display'], 'marginBottom': '6px',
         }),
         html.Div(f'Probabilidade: {prob:.0f}% bounce · {100-prob:.0f}% rompimento', style={
-            'fontSize': '13px', 'fontWeight': '600', 'color': cor,
+            'fontSize': '14px', 'fontWeight': '600', 'color': cor,
             'fontFamily': FONTS['display'], 'marginBottom': '8px',
         }),
         html.Div(leitura, style={
-            'fontSize': '13px', 'color': C['text'], 'fontFamily': FONTS['body'],
+            'fontSize': '14px', 'color': C['text'], 'fontFamily': FONTS['body'],
             'lineHeight': '1.5', 'borderLeft': f'3px solid {cor}', 'paddingLeft': '10px',
         }),
-    ], style={
-        'background': C['panel'], 'border': f'1px solid {C["border"]}',
-        'boxShadow': 'var(--shadow-card)',
-        'borderRadius': '10px', 'padding': '16px',
+    ]
+
+
+_NOME_MEDIA_ALINHAMENTO_LABEL = {'mme9': 'MME9', 'vwap': 'VWAP', 'mma20': 'MMA20', 'mme9_15m': 'MME9-15m'}
+
+
+def _corpo_pivo_oculto(pivo: dict | None) -> list:
+    """Sub-bloco do PIVÔ OCULTO dentro do card do Alinhamento de Médias —
+    padrão INDEPENDENTE da Confluência 1/2 (médias ALINHADAS, não
+    cruzando, + candle de estrela cadente/martelo lido como CONTINUAÇÃO).
+    Só texto — sem preço/gráfico, mesmo princípio de
+    `_corpo_alinhamento_medias`."""
+    titulo = html.Div('PIVÔ OCULTO', style={
+        'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['display'],
+        'fontWeight': '700', 'textTransform': 'uppercase', 'letterSpacing': '0.06em',
+        'marginTop': '12px', 'marginBottom': '6px', 'borderTop': f'1px solid {C["border"]}', 'paddingTop': '10px',
     })
+    if not pivo or not pivo.get('tem_dado'):
+        return [titulo, html.Div(
+            (pivo or {}).get('mensagem') or 'Sem dado suficiente ainda.',
+            style={'fontSize': '12px', 'color': C['text2'], 'fontFamily': FONTS['body']},
+        )]
+    if not pivo.get('valido'):
+        return [titulo, html.Div(
+            pivo.get('motivo') or 'Sem sinal agora.',
+            style={'fontSize': '12px', 'color': C['text2'], 'fontFamily': FONTS['body']},
+        )]
+    cor = C['green'] if pivo['direcao'] == 'alta' else C['red']
+    stop_str = f"{pivo['stop_pontos']:.0f} pts" if pivo.get('stop_pontos') else '—'
+    return [
+        titulo,
+        html.Span(f"{'COMPRA' if pivo['direcao'] == 'alta' else 'VENDA'} — {pivo['tipo_candle'].replace('_', ' ').upper()}",
+                   style={
+                       'fontSize': '11px', 'fontWeight': '700', 'color': C['bg'], 'background': cor,
+                       'borderRadius': '4px', 'padding': '2px 8px', 'letterSpacing': '0.05em',
+                   }),
+        html.Div(pivo['texto'], style={
+            'fontSize': '14px', 'color': C['text'], 'fontFamily': FONTS['body'],
+            'lineHeight': '1.5', 'borderLeft': f'3px solid {cor}', 'paddingLeft': '10px', 'marginTop': '6px',
+        }),
+        html.Div(f'Preço de entrada: {pivo["preco_entrada"]:,.0f} · Stop fixo: {stop_str}', style={
+            'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['mono'], 'marginTop': '4px',
+        }),
+    ]
+
+
+def _corpo_alinhamento_medias(padrao: dict | None, orientacao: dict | None, pivo_oculto: dict | None = None) -> list:
+    """Corpo do card do ALINHAMENTO DE MÉDIAS (ver
+    metricas.analisar_alinhamento_medias/orientacao_entrada_alinhamento) —
+    3º card do RASTREADOR DE TENDÊNCIA, setup PRÓPRIO e visualmente
+    separado da MME21 acima (pedido explícito do Jesué: "é um setup
+    diferente da MME21 que usamos... deixe tudo bem segmentado"). Mesmo
+    princípio de `_corpo_mme21` — card externo estático (ver
+    `_construir_rastreador_estatico`), só o corpo troca a cada tick."""
+    _rotulo = html.Div('ALINHAMENTO DE MÉDIAS (+ MME9-15m)', style={
+        'fontSize': '11px', 'color': C['gold'], 'fontFamily': FONTS['display'],
+        'fontWeight': '600', 'textTransform': 'uppercase', 'letterSpacing': '0.06em',
+        'marginBottom': '8px',
+    })
+    if not padrao or not padrao.get('tem_dado'):
+        msg = (padrao or {}).get('mensagem') or 'Sem dado suficiente pra calcular o alinhamento de médias ainda.'
+        return [_rotulo, html.Div(msg, style={'color': C['text2'], 'fontFamily': FONTS['body']})]
+
+    direcao = padrao['direcao_candle']
+    cor_direcao = C['green'] if direcao == 'alta' else (C['red'] if direcao == 'baixa' else C['text2'])
+    label_direcao = {'alta': 'CANDLE DE ALTA', 'baixa': 'CANDLE DE BAIXA', 'doji': 'CANDLE NEUTRO'}.get(direcao, '—')
+
+    # Rótulos AUTOEXPLICATIVOS (2026-08-13, pedido do Jesué: "o usuário não
+    # assistiu a aula, o sistema precisa ser auto explicativo") — antes
+    # mostrava "EXEMPLO 1/2/3/4 — VÁLIDO/INVÁLIDO", jargão que só fazia
+    # sentido pra quem tinha o contexto de origem. `exemplo` (1 ou 2, ver
+    # metricas.analisar_alinhamento_medias) continua existindo só
+    # internamente — vira "confluência forte" (4 médias + MMA200 a favor)
+    # vs "confluência parcial" (3 médias) no texto exibido.
+    badges = []
+    if padrao['valido']:
+        rotulo_valido = ('PADRÃO VÁLIDO — CONFLUÊNCIA FORTE (4 médias + MMA200 a favor)' if padrao['exemplo'] == 1
+                          else 'PADRÃO VÁLIDO — CONFLUÊNCIA PARCIAL (3 médias)')
+        badges.append(html.Span(rotulo_valido, style={
+            'fontSize': '11px', 'fontWeight': '700', 'color': C['bg'], 'background': C['green'],
+            'borderRadius': '4px', 'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
+        }))
+    else:
+        badges.append(html.Span('PADRÃO INVÁLIDO — SEM CONFLUÊNCIA DE MÉDIAS', style={
+            'fontSize': '11px', 'fontWeight': '700', 'color': '#fff', 'background': C['red'],
+            'borderRadius': '4px', 'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
+        }))
+    if padrao.get('simetria'):
+        badges.append(html.Span('VENDA — REGRA POR SIMETRIA (não ensinada em detalhe)', style={
+            'fontSize': '11px', 'fontWeight': '700', 'color': C['bg'], 'background': C['yellow'],
+            'borderRadius': '4px', 'padding': '2px 8px', 'letterSpacing': '0.05em',
+        }))
+
+    # Fase 3.7 (2026-08-26): o glifo cru foi trocado por ícone Tabler —
+    # último caso de emoji em string de UI do arquivo. Os demais glifos que
+    # sobraram no código estão todos em COMENTÁRIO/docstring, descrevendo
+    # história ("era um emoji X até 2026-08-03"), e ficam de propósito: são
+    # registro, não interface.
+    legenda_medias = html.Div([
+        'Médias que cruzam o candle-gatilho (',
+        _icone('tabler:check', 11, C['green']),
+        ' passou pelo range do candle):',
+    ], style={
+        'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['body'],
+        'marginBottom': '4px', 'display': 'flex', 'alignItems': 'center', 'gap': '3px',
+    })
+    linhas_medias = html.Div([
+        html.Span([
+            html.Span(f'{_NOME_MEDIA_ALINHAMENTO_LABEL[nome]} ', style={'fontWeight': '700', 'color': C['text']}),
+            _icone('tabler:check' if cruzou else 'tabler:x', tamanho=12),
+        ], style={
+            'display': 'inline-flex', 'alignItems': 'center', 'gap': '2px', 'marginRight': '12px',
+            'color': C['green'] if cruzou else C['text2'], 'fontSize': '12px', 'fontFamily': FONTS['display'],
+        })
+        for nome, cruzou in padrao['cortando'].items()
+    ], style={'marginBottom': '8px'})
+
+    if padrao['valido']:
+        leitura = orientacao['texto'] if orientacao else 'Padrão válido — sem leitura de correlação disponível ainda.'
+        cor_leitura = C['red'] if (orientacao and orientacao['acao'] == 'evitar') else (
+            C['text2'] if (orientacao and orientacao['acao'] == 'sem_entrada') else C['green'])
+    else:
+        leitura = padrao.get('motivo_invalido') or 'Padrão inválido — evitar operar este setup agora.'
+        cor_leitura = C['text2']
+
+    return [
+        _rotulo,
+        html.Div(label_direcao, style={
+            'fontSize': '20px', 'fontWeight': '700', 'color': cor_direcao,
+            'fontFamily': FONTS['mono'], 'marginBottom': '8px',
+        }),
+        html.Div(badges, style={'marginBottom': '8px'}),
+        legenda_medias,
+        linhas_medias,
+        html.Div(leitura, style={
+            'fontSize': '14px', 'color': C['text'], 'fontFamily': FONTS['body'],
+            'lineHeight': '1.5', 'borderLeft': f'3px solid {cor_leitura}', 'paddingLeft': '10px',
+        }),
+        *([html.Div(orientacao['gerenciamento'], style={
+            'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['body'],
+            'lineHeight': '1.4', 'marginTop': '6px', 'fontStyle': 'italic',
+        })] if orientacao and orientacao.get('gerenciamento') else []),
+        *_corpo_pivo_oculto(pivo_oculto),
+    ]
 
 
 def _linha_toque_html(d: dict) -> html.Div:
@@ -1716,16 +2448,12 @@ def _card_estudo_tracado(analise: dict, expandido: bool = False) -> html.Div:
 
     badges = []
     if forte:
-        badges.append(html.Span('FORTE', style={
-            'fontSize': '10px', 'fontWeight': '700', 'color': C['bg'],
-            'background': C['gold'], 'borderRadius': '4px',
-            'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
+        badges.append(dmc.Badge('FORTE', size='sm', radius='sm', mr=6, style={
+            'color': C['bg'], 'background': C['gold'], 'letterSpacing': '0.05em',
         }))
     if violado:
-        badges.append(html.Span('VIOLADO', style={
-            'fontSize': '10px', 'fontWeight': '700', 'color': '#fff',
-            'background': C['red'], 'borderRadius': '4px',
-            'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
+        badges.append(dmc.Badge('VIOLADO', size='sm', radius='sm', mr=6, style={
+            'color': '#fff', 'background': C['red'], 'letterSpacing': '0.05em',
         }))
 
     cruzamento = analise.get('cruzamento_automatico')
@@ -1741,10 +2469,8 @@ def _card_estudo_tracado(analise: dict, expandido: bool = False) -> html.Div:
     # pra um traçado — exigir 'espelho' aqui nunca disparava (bug real,
     # corrigido 2026-07-13).
     if bip:
-        badges.append(html.Span('REVERSÃO DE PAPEL', style={
-            'fontSize': '10px', 'fontWeight': '700', 'color': '#fff',
-            'background': C['blue'], 'borderRadius': '4px',
-            'padding': '2px 8px', 'marginRight': '6px', 'letterSpacing': '0.05em',
+        badges.append(dmc.Badge('REVERSÃO DE PAPEL', size='sm', radius='sm', mr=6, style={
+            'color': '#fff', 'background': C['blue'], 'letterSpacing': '0.05em',
         }))
         papel_antigo = 'resistência' if eh_suporte else 'suporte'
         narrativa_bipolar = (
@@ -1781,21 +2507,23 @@ def _card_estudo_tracado(analise: dict, expandido: bool = False) -> html.Div:
     corpo_timeline = []
     if toques_total:
         corpo_timeline.append(html.Button(
-            f"{'▾' if expandido else '▸'} Ver histórico de toques ({toques_total})",
+            [_icone('tabler:chevron-down' if expandido else 'tabler:chevron-right', tamanho=12),
+             f' Ver histórico de toques ({toques_total})'],
             id={'type': 'timeline-toggle', 'index': analise['id_tracado']}, n_clicks=0,
             style={'background': 'transparent', 'border': 'none', 'color': C['text2'],
-                   'fontSize': '11px', 'cursor': 'pointer', 'padding': '4px 0', 'textAlign': 'left'},
+                   'fontSize': '11px', 'cursor': 'pointer', 'padding': '4px 0', 'textAlign': 'left',
+                   'display': 'inline-flex', 'alignItems': 'center', 'gap': '2px'},
         ))
         if expandido:
             if atual['detalhes']:
                 corpo_timeline.append(html.Div('REGIME ATUAL', style={
-                    'fontSize': '9px', 'fontWeight': '700', 'color': C['text2'],
+                    'fontSize': '11px', 'fontWeight': '700', 'color': C['text2'],
                     'letterSpacing': '0.06em', 'marginTop': '6px',
                 }))
                 corpo_timeline += [_linha_toque_html(d) for d in atual['detalhes']]
             if antigo and antigo['detalhes']:
                 corpo_timeline.append(html.Div('REGIME ANTERIOR', style={
-                    'fontSize': '9px', 'fontWeight': '700', 'color': C['text2'],
+                    'fontSize': '11px', 'fontWeight': '700', 'color': C['text2'],
                     'letterSpacing': '0.06em', 'marginTop': '8px',
                 }))
                 corpo_timeline += [_linha_toque_html(d) for d in antigo['detalhes']]
@@ -1815,15 +2543,15 @@ def _card_estudo_tracado(analise: dict, expandido: bool = False) -> html.Div:
                         n_clicks=0, title='Remover traçado', style={
                             'background': 'transparent', 'border': f'1px solid {C["border"]}',
                             'borderRadius': '6px', 'color': C['text2'], 'cursor': 'pointer',
-                            'padding': '4px 10px', 'fontSize': '13px',
+                            'padding': '4px 10px', 'fontSize': '14px',
                         }),
         ], style={'display': 'flex', 'alignItems': 'flex-start', 'marginBottom': '10px'}),
         html.Div(badges, style={'marginBottom': '8px'}) if badges else html.Div(),
         html.Div(f'{toques_total} toque{"s" if toques_total != 1 else ""} no histórico analisado ({janela} candles)', style={
-            'fontSize': '13px', 'color': C['text2'], 'fontFamily': FONTS['display'], 'marginBottom': '6px',
+            'fontSize': '14px', 'color': C['text2'], 'fontFamily': FONTS['display'], 'marginBottom': '6px',
         }),
         html.Div(f'Probabilidade: {prob:.0f}% bounce · {100-prob:.0f}% rompimento', style={
-            'fontSize': '13px', 'fontWeight': '600', 'color': cor,
+            'fontSize': '14px', 'fontWeight': '600', 'color': cor,
             'fontFamily': FONTS['display'], 'marginBottom': '8px',
         }),
         _bloco_scores_html(analise),
@@ -1832,7 +2560,7 @@ def _card_estudo_tracado(analise: dict, expandido: bool = False) -> html.Div:
             'lineHeight': '1.4', 'marginBottom': '8px',
         }) if narrativa_bipolar else html.Div(),
         html.Div(leitura, style={
-            'fontSize': '13px', 'color': C['text'], 'fontFamily': FONTS['body'],
+            'fontSize': '14px', 'color': C['text'], 'fontFamily': FONTS['body'],
             'lineHeight': '1.5', 'borderLeft': f'3px solid {cor}', 'paddingLeft': '10px',
             'marginBottom': '8px',
         }),
@@ -1854,7 +2582,7 @@ def construir_estudos_tracados(analises: list, expandidos: dict = None) -> html.
         return html.Div(
             'Nenhum traçado ainda — use a ferramenta "Nível S/R" na barra acima '
             'para marcar um nível no gráfico.',
-            style={'padding': '20px', 'textAlign': 'center', 'color': C['text2'], 'fontSize': '13px'},
+            style={'padding': '20px', 'textAlign': 'center', 'color': C['text2'], 'fontSize': '14px'},
         )
     expandidos = expandidos or {}
     return html.Div([_card_estudo_tracado(a, expandidos.get(a['id_tracado'], False)) for a in analises])
@@ -1925,7 +2653,7 @@ def _modal_editar_tracado(id_tracado: str, ativo: str) -> html.Div | None:
 
     conteudo = html.Div([
         html.Div('Editar Traçado', style={
-            'fontSize': '15px', 'fontWeight': '700', 'fontFamily': FONTS['display'],
+            'fontSize': '16px', 'fontWeight': '700', 'fontFamily': FONTS['display'],
             'color': C['text'], 'marginBottom': '16px',
         }),
         _campo('Preço', dcc.Input(
@@ -1947,32 +2675,32 @@ def _modal_editar_tracado(id_tracado: str, ativo: str) -> html.Div | None:
         _campo('Espessura', dcc.Dropdown(
             id='tracado-editar-espessura', options=_OPCOES_ESPESSURA_TRACADO,
             value=int(t['espessura']), clearable=False, searchable=False,
-            style={'fontFamily': FONTS['body'], 'fontSize': '13px'},
+            style={'fontFamily': FONTS['body'], 'fontSize': '14px'},
         )),
         _campo('Tipo de linha', dcc.Dropdown(
             id='tracado-editar-estilo', options=_OPCOES_ESTILO_TRACADO,
             value=t['estilo'], clearable=False, searchable=False,
-            style={'fontFamily': FONTS['body'], 'fontSize': '13px'},
+            style={'fontFamily': FONTS['body'], 'fontSize': '14px'},
         )),
         html.Div([
             html.Button('Excluir', id='btn-tracado-editar-excluir', n_clicks=0, style={
                 'background': 'transparent', 'color': C['red'],
                 'border': f'1px solid {C["red"]}', 'borderRadius': '6px',
                 'padding': '8px 16px', 'cursor': 'pointer', 'fontFamily': FONTS['display'],
-                'fontSize': '13px', 'fontWeight': '600',
+                'fontSize': '14px', 'fontWeight': '600',
             }),
             html.Div(style={'flex': '1'}),
             html.Button('Cancelar', id='btn-tracado-editar-cancelar', n_clicks=0, style={
                 'background': 'transparent', 'color': C['text2'],
                 'border': f'1px solid {C["border"]}', 'borderRadius': '6px',
                 'padding': '8px 16px', 'cursor': 'pointer', 'fontFamily': FONTS['display'],
-                'fontSize': '13px', 'marginRight': '8px',
+                'fontSize': '14px', 'marginRight': '8px',
             }),
             html.Button('Salvar', id='btn-tracado-editar-salvar', n_clicks=0, style={
                 'background': C['gold'], 'color': C['bg'],
                 'border': 'none', 'borderRadius': '6px',
                 'padding': '8px 20px', 'cursor': 'pointer', 'fontFamily': FONTS['display'],
-                'fontSize': '13px', 'fontWeight': '700',
+                'fontSize': '14px', 'fontWeight': '700',
             }),
         ], style={'display': 'flex', 'alignItems': 'center', 'marginTop': '4px'}),
     ], style={
@@ -1996,7 +2724,7 @@ def _modal_editar_tracado(id_tracado: str, ativo: str) -> html.Div | None:
 def _placeholder_aba(nome: str) -> html.Div:
     return html.Div(f'{nome} — em construção.', style={
         'padding': '40px', 'textAlign': 'center', 'color': C['text2'],
-        'fontFamily': FONTS['display'], 'fontSize': '13px',
+        'fontFamily': FONTS['display'], 'fontSize': '14px',
     })
 
 
@@ -2054,6 +2782,97 @@ def _texto_log_recalibracao() -> html.Div:
     return html.Div(partes)
 
 
+def _cobertura_tick_ativo(ativo: str) -> tuple[str | None, str | None]:
+    """(data mais antiga, data mais recente) de tick já persistido pro
+    ativo — derivado direto dos nomes de arquivo em disco
+    (`data/base_processada/ticks/{ativo}/{YYYY-MM-DD}.parquet`), sem
+    metadata própria pra manter sincronizada. (None, None) se não houver
+    nenhum dia salvo ainda."""
+    pasta = cfg.PASTA_BASE_PROCESSADA / "ticks" / ativo
+    if not pasta.exists():
+        return None, None
+    dias = sorted(p.stem for p in pasta.glob('*.parquet'))
+    if not dias:
+        return None, None
+    return dias[0], dias[-1]
+
+
+def _texto_cobertura_tick() -> html.Div:
+    """1 linha por ativo com pipeline de tick — WIN/WDO (MT5) e
+    XAUUSD/EURUSD (cTrader, via `ProtoOAGetTickDataReq`, validado
+    empiricamente 2026-08-12). Ambas as fontes têm captura ao vivo
+    (`merge_fontes.atualizar_incremental`/`ctrader_sync_worker._drenar_ticks`,
+    processo separado desde 2026-08-18) E backfill histórico manual
+    (botão abaixo)."""
+    linhas = []
+    for ativo in contas_ativos.ativos_com_tick_persistencia():
+        de, ate = _cobertura_tick_ativo(ativo)
+        texto = f"tick de {de} a {ate} (captura ao vivo ligada)" if de else "sem tick ainda"
+        linhas.append(html.Div(f"{ativo}: {texto}", style={
+            'fontSize': '12px', 'color': C['text'] if de else C['text2'], 'fontFamily': FONTS['mono'],
+        }))
+    return html.Div(linhas, style={'marginBottom': '10px'})
+
+
+def _texto_status_backfill_tick() -> str:
+    with lock:
+        return estado['tick_backfill_status'] or ''
+
+
+def _rodar_backfill_tick_background():
+    """Corpo da thread disparada pelo botão "Buscar tick histórico" —
+    substitui `python run_backtest.py --backfill-ticks[-ctrader]` rodado
+    no terminal (pedido explícito do Jesué: baixar dado não deveria ser
+    um comando de terminal).
+
+    WIN/WDO rodam DIRETO nesta thread (mesmo processo) — `mt5_loader` não
+    tem estado de conexão de vida longa que colida com o resto do
+    dashboard. cTrader é DIFERENTE: `ctrader_openapi_loader.
+    backfill_tick_ctrader` precisa do seu próprio `reactor.run()` do
+    Twisted — mesmo que este processo não tenha mais uma conexão
+    persistente própria desde 2026-08-18 (ela mora em `ctrader_sync_
+    worker.py` agora), `reactor.run()` continua só podendo ser chamado
+    1x por processo pra sempre, então SUBPROCESSO (`run_backtest.py
+    --backfill-ticks-ctrader`, processo novo, reactor próprio) continua
+    sendo o jeito seguro de repetir isso a cada clique do botão — mesma
+    razão pela qual `--setup-ctrader`/`--atualizar-ctrader` sempre foram
+    scripts de linha de comando separados, nunca chamados de dentro do
+    dashboard."""
+    with lock:
+        estado['tick_backfill_rodando'] = True
+        estado['tick_backfill_status'] = 'Rodando backfill de tick (WIN/WDO)... isso pode levar alguns minutos.'
+    try:
+        run_backtest.rodar_backfill_ticks(dias=90)
+    except Exception as e:
+        with lock:
+            estado['tick_backfill_rodando'] = False
+            estado['tick_backfill_status'] = f'Falhou (WIN/WDO): {e}'
+        log_sync_posicoes.exception('Falha no backfill de tick manual WIN/WDO (Configurações)')
+        return
+
+    with lock:
+        estado['tick_backfill_status'] = 'Rodando backfill de tick (XAUUSD/EURUSD)... isso pode levar alguns minutos.'
+    try:
+        resultado = subprocess.run(
+            [sys.executable, 'run_backtest.py', '--backfill-ticks-ctrader', '--dias', '90'],
+            cwd=str(Path(__file__).parent), capture_output=True, text=True, timeout=1800,
+        )
+        if resultado.returncode != 0:
+            raise RuntimeError((resultado.stderr or resultado.stdout or 'sem saída')[-500:])
+        with lock:
+            estado['tick_backfill_status'] = (
+                f"Concluído às {datetime.now().strftime('%H:%M:%S')} — "
+                f"cobertura atualizada abaixo."
+            )
+    except Exception as e:
+        with lock:
+            estado['tick_backfill_status'] = f'WIN/WDO ok, mas cTrader falhou: {e}'
+        log_sync_posicoes.exception('Falha no backfill de tick manual cTrader (Configurações)')
+    finally:
+        with lock:
+            estado['tick_backfill_rodando'] = False
+
+
 def _painel_sugestoes_estruturais() -> html.Div:
     """Lista de sugestões estruturais pendentes (Fase 3.4) — painel só de
     leitura, sem botão de ação (implementação real é manual, numa sessão
@@ -2068,14 +2887,14 @@ def _painel_sugestoes_estruturais() -> html.Div:
     for _, row in df.iterrows():
         cards.append(html.Div([
             html.Div(row['titulo'], style={
-                'fontSize': '13px', 'fontWeight': '700', 'color': C['text'],
+                'fontSize': '14px', 'fontWeight': '700', 'color': C['text'],
                 'fontFamily': FONTS['display'], 'marginBottom': '4px',
             }),
             html.Div(row['detalhe'], style={
                 'fontSize': '12px', 'color': C['text2'], 'fontFamily': FONTS['body'], 'lineHeight': '1.5',
             }),
             html.Div(f"registrada em {pd.Timestamp(row['criado_em']).strftime('%Y-%m-%d %H:%M')} · origem: {row['origem']}", style={
-                'fontSize': '10px', 'color': C['text2'], 'fontFamily': FONTS['mono'], 'marginTop': '6px',
+                'fontSize': '11px', 'color': C['text2'], 'fontFamily': FONTS['mono'], 'marginTop': '6px',
             }),
         ], style={
             'borderLeft': f'3px solid {C["gold"]}', 'paddingLeft': '10px', 'marginBottom': '14px',
@@ -2129,6 +2948,17 @@ _GRUPOS_MENU = [
      [('bem_estar', 'Bem-Estar', 'tabler:heart'), ('padroes', 'Padrões', 'tabler:chart-dots')]),
     ('lab', 'Quant Lab', 'tabler:flask', None),
     ('back', 'Backtesting', 'tabler:player-track-prev', None),
+    # Simulador de Performance Monte Carlo (Item 8 da priorização de gaps
+    # vs. KTrader, 2026-08-22) — ferramenta isolada e estática, mesmo
+    # padrão de `config` (não depende de `estado`/dado de mercado, não
+    # entra em `_ABAS_DIARIO_FILHO`).
+    ('simulacao_mc', 'Simulador MC', 'tabler:dice-5', None),
+    # Contas & Carteiras (Fase 8, 2026-08-14) — infraestrutura de conexão
+    # (Contas/Carteiras/Ativos) é conceito diferente de metodologia de
+    # trade (Estratégias/Sessões/Janelas), merece item próprio no menu em
+    # vez de virar mais uma sub-aba de Estratégias (decisão confirmada
+    # com o Jesué na Fase 1).
+    ('contas_carteiras', 'Contas & Carteiras', 'tabler:building-bank', None),
     ('config', 'Configurações', 'tabler:settings', None),
 ]
 _GRUPOS_CHAVES = [g for g, _, _, _ in _GRUPOS_MENU]
@@ -2148,7 +2978,21 @@ _SUBITENS_TODOS = [s for g, _, _, sub in _GRUPOS_MENU if sub for s, _, _ in sub]
 # dentro (mesmo princípio já usado pra tema, `assets/tema.js`). "Novo
 # Trade" NÃO entra mais aqui — virou pop-up interno do Diário, nunca é
 # `store-aba-ativa` (ver comentário de `_GRUPOS_MENU`).
-_ABAS_DIARIO_FILHO = ['historico', 'estrategias', 'posicao', 'padroes', 'bem_estar']
+_ABAS_DIARIO_FILHO = ['historico', 'estrategias', 'posicao', 'padroes', 'bem_estar', 'contas_carteiras']
+
+# Título do painel do Diário na barra do PAI (2026-08-11, pedido do Jesué:
+# "Troque DIÁRIO DE TRADE por POSIÇÕES") — o painel é 1 só (iframe único),
+# a seção real troca por dentro via postMessage (`assets/secao_diario.js`),
+# então o título precisa acompanhar `store-aba-ativa` em vez de ficar
+# estático. `historico` mantém o nome histórico do módulo inteiro.
+_TITULOS_DIARIO_FILHO = {
+    'historico': 'DIÁRIO DE TRADE',
+    'estrategias': 'ESTRATÉGIAS',
+    'posicao': 'POSIÇÕES',
+    'padroes': 'PADRÕES COMPORTAMENTAIS',
+    'bem_estar': 'BEM-ESTAR',
+    'contas_carteiras': 'CONTAS & CARTEIRAS',
+}
 
 
 def _estilo_item_menu(ativo: bool) -> dict:
@@ -2236,7 +3080,7 @@ def _bloco_sessao_usuario() -> html.Div:
                        className='sq-menu-icone'),
             html.Div([
                 html.Div(_NOME_USUARIO, style={
-                    'fontSize': '13px', 'fontWeight': '700', 'color': C['text'], 'whiteSpace': 'nowrap',
+                    'fontSize': '14px', 'fontWeight': '700', 'color': C['text'], 'whiteSpace': 'nowrap',
                 }),
                 html.Div(_EMAIL_USUARIO, style={
                     'fontSize': '11px', 'color': C['text2'], 'whiteSpace': 'nowrap',
@@ -2319,7 +3163,9 @@ def _tz_estilo_card(extra: dict | None = None) -> dict:
     return base
 
 
-def _bloco_tradezella(titulo, children) -> dmc.Card:
+def _bloco_tradezella(titulo, children, icone: str | None = None,
+                       tom: str = 'neutro', ajuda: str | None = None,
+                       badge=None) -> dmc.Card:
     """Equivalente a `_bloco_diario`, só que `dmc.Card` real (item F, Fase
     2.6 — não mais `html.Div` com sombra pintada à mão) usado em TODA a
     aba Estatísticas (rollout progressivo: só aqui por enquanto, decisão
@@ -2334,13 +3180,13 @@ def _bloco_tradezella(titulo, children) -> dmc.Card:
     dentro de um `dmc.SimpleGrid` (não `display:flex` cru) pra cada card
     ocupar sua célula por igual — ver `_bloco_analise_estrategia`."""
     return dmc.Card([
-        dmc.Text(titulo, size='sm', fw=600, mb='md'),
+        ui.cabecalho_card(titulo, icone_tabler=icone, tom=tom, ajuda=ajuda, badge=badge),
         children,
     ], withBorder=True, shadow='sm', radius='lg', p='lg', mb='md', className='tz-card', w='100%')
 
 
 def _card_header_tradezella(titulo: str, valor_str, cor_valor=None, componente=None,
-                              animar_numero: bool = False) -> dmc.Card:
+                              animar_numero: bool = False, tom: str = 'neutro') -> dmc.Card:
     """Card estilo TradeZella (item F, Fase 2.6 — `dmc.Card` real, não
     `html.Div` com sombra pintada à mão): elevação nativa (`shadow`/
     `withBorder`), cantos arredondados via `radius`, hover embutido do
@@ -2357,13 +3203,20 @@ def _card_header_tradezella(titulo: str, valor_str, cor_valor=None, componente=N
     # `None` vira JSON `null`, e `typeof null === 'object'` em JS — o
     # parser só aceita string ou `undefined`) — só passa `c` quando há
     # cor de verdade, mesmo cuidado em `_card_estatistica` logo abaixo.
-    kwargs_valor = {'c': cor_valor} if cor_valor else {}
-    if animar_numero:
-        kwargs_valor['className'] = 'tz-numero-animado'
-    texto = html.Div([
-        dmc.Text(titulo, size='sm', c='dimmed'),
-        dmc.Text(valor_str, size='xl', fw=700, **kwargs_valor),
-    ])
+    # 2026-08-27 — reforma de hierarquia. Antes: rotulo `size='sm'` (14px)
+    # + valor `size='xl'` (20px). Um degrau de 6px entre o que descreve e o
+    # que importa; num painel onde tudo ja e pequeno, o numero nao se
+    # destacava de nada e a tela lia como "chapada".
+    #
+    # Agora: sobrancelha em maiusculas de 11px + numero heroi de 32px na
+    # fonte de display, com `tabular-nums`. O degrau virou 21px.
+    if isinstance(valor_str, str):
+        corpo_valor = ui.valor_heroi(valor_str, tom, animar=animar_numero)
+    else:
+        # Call-site que ja monta o proprio conteudo (valor + delta, ex.
+        # Saldo Liquido) — respeitado como veio.
+        corpo_valor = valor_str
+    texto = html.Div([ui.rotulo_kpi(titulo), corpo_valor])
     # Gráfico ao LADO do número, não embaixo (2026-07-31, feedback do
     # Jesué: "não gosto desses espaços vazios") — um `dmc.RingProgress` de
     # 70px embaixo de um texto de ~30px deixava um vão vazio à direita
@@ -2384,17 +3237,64 @@ def _card_header_tradezella(titulo: str, valor_str, cor_valor=None, componente=N
     return dmc.Card(conteudo, withBorder=True, shadow='sm', radius='lg', p='lg',
                      className='tz-card',
                      style={'flex': '1', 'minWidth': '190px', 'height': '100%',
-                            'display': 'flex', 'flexDirection': 'column', 'justifyContent': 'center'})
+                            'display': 'flex', 'flexDirection': 'column', 'justifyContent': 'center',
+                            **ui.barra_acento(tom)})
 
 
-def _cards_header_tradezella(stats: dict, tema: str) -> dmc.SimpleGrid:
+def _cards_header_tradezella(stats: dict, tema: str, ativo: list[str] | None = None,
+                               ano: int | None = None, mes: int | None = None,
+                               is_simulated: bool = False) -> html.Div:
     """5 cards ao estilo TradeZella (item F): Net P&L / Trade Win% / Avg
     Win-Loss / Profit Factor / Current Streak — `dmc.SimpleGrid` real (não
     `html.Div` com `display:flex` manual) pra responsividade nativa.
-    Current Streak é deliberadamente ALL-TIME (`dt.sequencia_atual()` sem
-    filtro): um streak "atual" cortado no limite do mês selecionado não
-    faz sentido conceitual (um streak real de 3 trades pode atravessar a
-    virada do mês)."""
+    Current Streak é deliberadamente ALL-TIME EM RELAÇÃO A PERÍODO
+    (`dt.sequencia_atual()` nunca corta por mês/ano — um streak real de 3
+    trades pode atravessar a virada do mês), mas RESPEITA o filtro de
+    ativo (bug real corrigido 2026-08-06, achado pelo Jesué: filtrar
+    "Ativo" pra um subconjunto e ver "Sequência Atual" mostrando o streak
+    GLOBAL — incluindo ativos nem selecionados — contradizia o resto da
+    tela filtrada).
+
+    Sempre que o resultado principal está consolidado em BRL E existe
+    trade USD-nativo no período (`stats['moeda']=='BRL' and stats
+    ['tem_usd_nativo']` — cobre tanto "Todos os Ativos" quanto qualquer
+    combinação mista no multi-select, ex: WIN+XAUUSD juntos, 2026-08-06,
+    pedido do Jesué), aparece uma quebra extra: saldo nativo em US$, saldo
+    nativo em R$ (WIN/WDO/BIT) lado a lado, e o câmbio de referência de
+    HOJE (não o travado por trade) com uma projeção de saque em R$.
+    Deliberadamente NÃO persistido em lugar nenhum (calculado toda vez que
+    a página renderiza, a partir do WDO mais recente) e claramente
+    rotulado como estimativa — ver a conversa com o Jesué 2026-08-06: o
+    saldo por trade fica travado no câmbio daquele momento (correto pra
+    performance), mas ele não saca diariamente, então só uma cotação AO
+    VIVO responde "quanto isso vale se eu sacar hoje" — sem incluir spread
+    do banco/corretora nem IOF, que o sistema não tem como prever. Quando
+    a seleção é só ativos USD (ex: XAUUSD+EURUSD), `moeda` já vira 'USD' e
+    este bloco não aparece — o número principal já está na moeda nativa.
+
+    BUG REAL corrigido 2026-08-06 (achado pelo Jesué, screenshot com
+    "espaço vazio" nos outros 4 cards): a quebra acima morava DENTRO do
+    card Saldo Líquido, que ficava mais alto que os irmãos — como
+    `_card_header_tradezella` centraliza verticalmente pela altura da
+    LINHA (a mais alta manda), os outros 4 cards sobravam com um vão vazio
+    embaixo. Fix: a quebra vira uma faixa PRÓPRIA, full-width, ABAIXO do
+    `dmc.SimpleGrid` de 5 colunas — os 5 cards voltam a ter a mesma altura
+    entre si sempre.
+
+    2026-08-06, 2ª rodada de feedback: "Sequência Atual" não tinha
+    utilidade clara pro Jesué ("não consigo ver utilidade nele") —
+    REMOVIDA (streak deixou de ser calculado nesta função), substituída
+    nesse MESMO card (5ª posição do grid) pelo ranking de nível da conta
+    (`dt.nivel_conta`, Starter/Pro/Black/Platinum) + duas réguas mini
+    (`_regua_score_mini`) de Anticovardia Score e Discipline Score, fonte
+    pequena ("coloque o meu ranking dentro de uma escala visual... em
+    fonte menor o meu nível de anticovardia"). CORREÇÃO 2026-08-06 (1ª
+    tentativa errada: tirei a seta ▼% do Saldo Líquido por engano — o
+    Jesué quer ELA MANTIDA lá, sempre foi "Sequência Atual" o alvo da
+    troca). A seta de variação % nova do card "Fator de Lucro" (que não
+    tinha nenhum indicador de tendência) segue como pedido — série
+    expansiva própria via `evolucao_metricas_expandida(...)
+    ['profit_factor']`."""
     p = PALETA_GAUGE.get(tema, PALETA_GAUGE['light'])
 
     saldo_total = stats['saldo_total']
@@ -2409,22 +3309,20 @@ def _cards_header_tradezella(stats: dict, tema: str) -> dmc.SimpleGrid:
     evolucao_saldo = stats['evolucao_saldo_acumulado']
     pct_saldo, direcao_saldo = _variacao_percentual(evolucao_saldo)
     cor_seta_saldo = 'green' if direcao_saldo == 'up' else ('red' if direcao_saldo == 'down' else 'gray')
-    seta_saldo = '▲' if direcao_saldo == 'up' else ('▼' if direcao_saldo == 'down' else '—')
-    texto_variacao_saldo = f"{seta_saldo} {abs(pct_saldo):.1f}%" if pct_saldo is not None else seta_saldo
     componente_saldo = None
     if len([v for v in evolucao_saldo if v is not None]) >= 2:
         componente_saldo = dcc.Graph(
             figure=_grafico_sparkline(evolucao_saldo, tema, direcao_saldo),
             config={'displayModeBar': False}, style={'width': '70px', 'height': '48px'})
     moeda = stats.get('moeda', 'BRL')
+    tom_saldo = 'positivo' if saldo_total > 0 else ('negativo' if saldo_total < 0 else 'neutro')
     card_net_pnl = _card_header_tradezella(
         'Saldo Líquido',
         html.Div([
-            dmc.Text(metricas.formatar_moeda(saldo_total, moeda), size='xl', fw=700, className='tz-numero-animado',
-                      **({'c': 'green' if saldo_total > 0 else 'red'} if saldo_total != 0 else {})),
-            dmc.Text(texto_variacao_saldo, size='xs', fw=600, c=cor_seta_saldo, mt=2),
+            ui.valor_heroi(metricas.formatar_moeda(saldo_total, moeda), tom_saldo, animar=True),
+            ui.delta(pct_saldo, direcao_saldo),
         ]),
-        componente=componente_saldo,
+        componente=componente_saldo, tom=tom_saldo,
     )
 
     # Anel de 3 seções (Win/Loss/Breakeven), não só um arco verde de % —
@@ -2435,7 +3333,7 @@ def _cards_header_tradezella(stats: dict, tema: str) -> dmc.SimpleGrid:
     card_win_pct = _card_header_tradezella(
         'Taxa de Acerto',
         html.Div([
-            dmc.Text(f"{win_pct:.1f}%", size='xl', fw=700, className='tz-numero-animado'),
+            ui.valor_heroi(f"{win_pct:.1f}%", 'positivo' if win_pct >= 50 else 'negativo', animar=True),
             dmc.Group([
                 dmc.Text(str(stats['n_loss']), size='xs', c='red', fw=700),
                 dmc.Text(str(stats['n_breakeven']), size='xs', c='dimmed', fw=700),
@@ -2472,49 +3370,125 @@ def _cards_header_tradezella(stats: dict, tema: str) -> dmc.SimpleGrid:
     card_avg_win_loss = _card_header_tradezella(
         'Ganho/Perda Médio', f"{payoff:.2f}" if payoff is not None else '—',
         componente=barra_avg_win_loss,
+        tom='positivo' if (payoff or 0) >= 1 else 'negativo',
     )
 
     profit_factor = stats['profit_factor']
     pf_normalizado = min(profit_factor or 0, 3.0) / 3.0 * 100
+    # Seta de variação % — movida do Saldo Líquido pra cá (ver docstring da
+    # função). Série expansiva própria (`evolucao_metricas_expandida
+    # (...)['profit_factor']`, adicionada 2026-08-06 especificamente pra
+    # isso — antes só existia payoff/fator_recuperacao/expectativa ali).
+    evolucao_pf = dt.evolucao_metricas_expandida(ano=ano, mes=mes, ativos=ativo,
+                                                   is_simulated=is_simulated)['profit_factor']
+    pct_pf, direcao_pf = _variacao_percentual(evolucao_pf)
+    cor_seta_pf = 'green' if direcao_pf == 'up' else ('red' if direcao_pf == 'down' else 'gray')
     card_profit_factor = _card_header_tradezella(
-        'Fator de Lucro', f"{profit_factor:.2f}" if profit_factor is not None else '—',
+        'Fator de Lucro',
+        html.Div([
+            ui.valor_heroi(f"{profit_factor:.2f}" if profit_factor is not None else '—',
+                            'positivo' if (profit_factor or 0) >= 1 else 'negativo'),
+            ui.delta(pct_pf, direcao_pf),
+        ]),
         componente=dmc.RingProgress(
             size=70, thickness=7, roundCaps=True,
             sections=[{'value': pf_normalizado, 'color': 'green' if (profit_factor or 0) >= 1 else 'red'}],
         ),
     )
 
-    streak = dt.sequencia_atual()
-    if streak['tipo'] is None:
-        streak_str, cor_streak = '—', None
-        badge_streak = None
-    else:
-        cor_streak = 'green' if streak['tipo'] == 'win' else 'red'
-        rotulo_trades = 'trade' if streak['trades'] == 1 else 'trades'
-        rotulo_dias = 'dia' if streak['dias'] == 1 else 'dias'
-        streak_str = f"{streak['trades']} {rotulo_trades} ({streak['dias']} {rotulo_dias})"
-        badge_streak = dmc.ThemeIcon(_icone('tabler:flame' if streak['tipo'] == 'win' else 'tabler:snowflake', tamanho=18),
-                                       color=cor_streak, variant='light', radius='xl', size='lg')
-    card_streak = _card_header_tradezella(
-        'Sequência Atual',
-        html.Div([badge_streak, html.Span(streak_str, style={'marginLeft': '8px'})],
-                  style={'display': 'flex', 'alignItems': 'center'}) if badge_streak else streak_str,
-        cor_valor=cor_streak,
+    # Ranking (nível da conta) + réguas mini de Anticovardia/Discipline
+    # Score — no lugar de "Sequência Atual" (ver docstring da função pro
+    # histórico da troca). `dt.nivel_conta` é a MESMA fonte já usada no
+    # rodapé do menu (`_bloco_sessao_usuario`) — "capricho visual" sem
+    # sistema de login real, não recalcula nada novo.
+    score_anticovardia = dt.calcular_anticovardia_score().get('score')
+    score_disciplina = dt.calcular_discipline_score().get('score')
+    n_trades_ranking = dt.calcular_estatisticas().get('num_operacoes', 0)
+    dias_de_uso = 0
+    try:
+        primeiro_uso = config_operacional.garantir_primeiro_uso()
+        dias_de_uso = max((date.today() - date.fromisoformat(primeiro_uso)).days, 0)
+    except Exception:
+        pass
+    tier = dt.nivel_conta(dias_de_uso, n_trades_ranking)
+    card_anticovardia = _card_header_tradezella(
+        'Anticovardia',
+        html.Div([
+            dmc.Group([
+                DashIconify(icon='tabler:crown', width=17, color=C['gold']),
+                html.Div(tier['rotulo'], style={
+                    'fontSize': dtok.ESCALA_TIPO['xl'], 'fontWeight': '700',
+                    'fontFamily': FONTS['display'], 'color': C['gold'],
+                    'lineHeight': '1.1', 'letterSpacing': '-0.01em',
+                }),
+            ], gap=6),
+            html.Div([
+                _regua_score_mini('Score', score_anticovardia, tema),
+                _regua_score_mini('Disciplina', score_disciplina, tema),
+            ], style={'marginTop': '8px'}),
+        ]),
+        tom='destaque',
     )
 
-    return dmc.SimpleGrid(
-        [card_net_pnl, card_win_pct, card_avg_win_loss, card_profit_factor, card_streak],
+    grade_cards = dmc.SimpleGrid(
+        [card_net_pnl, card_win_pct, card_avg_win_loss, card_profit_factor, card_anticovardia],
         cols={'base': 1, 'sm': 2, 'lg': 5}, spacing='md', mb='md',
     )
+
+    # Quebra USD/BRL nativa + câmbio/saque ao vivo — faixa PRÓPRIA fora do
+    # grid de 5 colunas (ver docstring da função pro bug de espaço vazio
+    # que essa separação corrige).
+    if moeda == 'BRL' and stats.get('tem_usd_nativo'):
+        cambio_hoje = dt.taxa_wdo_proxima(pd.Timestamp.now())
+        itens_faixa = [
+            dmc.Text('Saldo nativo:', size='xs', c='dimmed'),
+            dmc.Text(metricas.formatar_moeda(stats['saldo_usd_nativo'], 'USD'), size='xs', fw=700),
+            dmc.Text(metricas.formatar_moeda(stats['saldo_brl_nativo'], 'BRL'), size='xs', fw=700),
+        ]
+        if cambio_hoje is not None:
+            saque_estimado = stats['saldo_usd_nativo'] * cambio_hoje
+            itens_faixa += [
+                dmc.Text('·', size='xs', c='dimmed'),
+                dmc.Text(
+                    f"Câmbio hoje: R$ {cambio_hoje:.2f} · Saque estimado: "
+                    f"{metricas.formatar_moeda(saque_estimado, 'BRL')} (sem taxas/impostos)",
+                    size='xs', c='dimmed',
+                ),
+            ]
+        faixa_moeda = dmc.Paper(
+            dmc.Group(itens_faixa, gap=8, wrap='wrap'),
+            radius='md', p='xs', withBorder=True, mb='md',
+        )
+        return html.Div([grade_cards, faixa_moeda])
+    return html.Div([grade_cards])
 
 
 def _card_estatistica(titulo: str, valor: str, cor=None) -> dmc.Paper:
     """Card de detalhe (grupos Quantidade/Taxas/Valores) — `dmc.Paper`
     real (item F, Fase 2.6) em vez de `html.Div` com fundo pintado."""
+    # 2026-08-27 — mesma reforma de hierarquia do topo do painel, aplicada
+    # aqui. Antes: rotulo 12px + valor 16px, um degrau de 4px. Estes sao os
+    # ~15 tiles de Quantidade/Taxas/Valores, ou seja a MAIOR area de texto
+    # da tela, e era justamente a parte que continuava lendo como "chapada"
+    # depois que so os 5 KPIs do topo foram refeitos.
+    #
+    # `cor` continua aceitando o valor antigo (`C['green']`/`C['red']`) pra
+    # nao quebrar os ~20 call-sites; quando vem, tinge tambem o fundo, que
+    # e o que da leitura semantica de relance.
+    estilo = {'minWidth': '120px', 'flex': '1'}
+    if cor:
+        tom = 'positivo' if cor == C['green'] else ('negativo' if cor == C['red'] else 'destaque')
+        estilo['background'] = ui._tinta(tom, 0.07)
+        estilo['borderColor'] = ui._tinta(tom, 0.30)
     return dmc.Paper([
-        dmc.Text(titulo, size='xs', c='dimmed'),
-        dmc.Text(valor, size='md', fw=700, **({'c': cor} if cor else {})),
-    ], radius='md', p='sm', withBorder=True, style={'minWidth': '120px', 'flex': '1'})
+        ui.rotulo_kpi(titulo),
+        html.Div(valor, style={
+            'fontSize': dtok.ESCALA_TIPO['xl'], 'fontWeight': '700',
+            'fontFamily': FONTS['display'], 'lineHeight': '1.15',
+            'fontVariantNumeric': 'tabular-nums',
+            **({'color': cor} if cor else {'color': C['text']}),
+        }),
+    ], radius='md', p='md', withBorder=True, style=estilo)
 
 
 def _variacao_percentual(valores: list) -> tuple:
@@ -2551,6 +3525,9 @@ def _grafico_sparkline(valores: list, tema: str, direcao: str) -> go.Figure:
         fill='tozeroy', fillcolor=_hex_para_rgba(cor, 0.15),
     ))
     fig.update_layout(
+        # Template unico do sistema (Fase 2.4, 2026-08-26) — antes cada figura
+        # herdava a Open Sans do Plotly e desenhava grade com cor propria.
+        template=dtok.template_plotly(tema),
         paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
         margin=dict(l=0, r=0, t=4, b=4),
         xaxis=dict(visible=False, fixedrange=True), yaxis=dict(visible=False, fixedrange=True),
@@ -2572,14 +3549,13 @@ def _card_com_sparkline(titulo: str, valor_str: str, valores_serie: list, tema: 
     e só 2 filhos deixava um vão enorme quando esticada pra `w='100%'`)."""
     pct, direcao = _variacao_percentual(valores_serie)
     cor_seta = 'green' if direcao == 'up' else ('red' if direcao == 'down' else 'gray')
-    seta = '▲' if direcao == 'up' else ('▼' if direcao == 'down' else '—')
-    texto_variacao = f"{seta} {abs(pct):.1f}%" if pct is not None else seta
+
     tem_grafico = len([v for v in valores_serie if v is not None]) >= 2
 
     texto = html.Div([
         dmc.Text(titulo, size='xs', c='dimmed'),
         dmc.Text(valor_str, size='md', fw=700, **({'c': cor_valor} if cor_valor else {})),
-        dmc.Text(texto_variacao, size='xs', fw=600, c=cor_seta, mt=2),
+        ui.delta(pct, direcao),
     ])
     if tem_grafico:
         grafico = dcc.Graph(
@@ -2618,8 +3594,7 @@ def _card_expectativa_destaque(serie_expectativa: list, tema: str, moeda: str = 
     validos = [v for v in serie_expectativa if v is not None]
     pct, direcao = _variacao_percentual(serie_expectativa)
     cor_seta = 'green' if direcao == 'up' else ('red' if direcao == 'down' else 'gray')
-    seta = '▲' if direcao == 'up' else ('▼' if direcao == 'down' else '—')
-    texto_variacao = f"{seta} {abs(pct):.1f}%" if pct is not None else seta
+
 
     if not validos:
         return dmc.Paper('Sem trades reais suficientes pra calcular a Expectativa ainda.',
@@ -2640,7 +3615,7 @@ def _card_expectativa_destaque(serie_expectativa: list, tema: str, moeda: str = 
             dmc.Text('Expectativa Matemática', size='sm', c='dimmed'),
             dmc.Text(metricas.formatar_moeda(atual, moeda), size='xl', fw=700,
                       **({'c': cor_atual} if cor_atual else {})),
-            dmc.Text(texto_variacao, size='xs', fw=600, c=cor_seta, mt=2),
+            ui.delta(pct, direcao),
         ]),
         _mini_stat_expectativa('Melhor Desempenho', melhor, tema, moeda),
         _mini_stat_expectativa('Pior Desempenho', pior, tema, moeda),
@@ -2655,6 +3630,100 @@ def _card_expectativa_destaque(serie_expectativa: list, tema: str, moeda: str = 
         dt.feedback_expectativa(serie_expectativa, moeda))
 
     return dmc.Paper([linha, feedback], radius='md', p='lg', withBorder=True, style={'width': '100%'})
+
+
+def _grade_risco_retorno_html(grade: dict, tema: str = 'light') -> html.Div:
+    """Grade visual Risco×Retorno×Taxa de Acerto (2026-08-21) — 2ª
+    versão, bem mais sutil que a 1ª (feedback do Jesué: "muito poluído",
+    "eu imaginei algo parecido com o progress tracker"): quadrados
+    pequenos SEM texto (mesmo padrão de `_bloco_progress_tracker` —
+    células de 12px, heatmap estilo GitHub), em tom claro/transparente
+    (`_hex_para_rgba` sobre `PALETA_GAUGE`, mesma técnica do Progress
+    Tracker — cores do dict `C` são `var(--x)`, não dá pra baixar opacidade
+    delas direto). SÓ a célula que é a posição real do operador agora
+    (linha × coluna reais, ambas `destaque`) fica na cor cheia/viva — o
+    resto do grid inteiro fica esmaecido, a única cor viva já é o
+    destaque, sem precisar de anel/borda por cima. Legenda (LOSS/0x0/
+    GAIN) logo abaixo, mesmo padrão "Menos...Mais" do Progress Tracker."""
+    p = PALETA_GAUGE.get(tema, PALETA_GAUGE['light'])
+    cor_hex_estado = {'gain': p['green'], 'loss': p['red'], '0x0': p['blue']}
+    n_cols = len(grade['colunas'])
+    filhos = [html.Div()]  # canto vazio, acima dos rótulos de linha
+    for col in grade['colunas']:
+        filhos.append(html.Div(col['label'], style={
+            'fontSize': '11px', 'fontWeight': '700', 'textAlign': 'center', 'fontFamily': FONTS['mono'],
+            'color': C['gold'] if col['destaque'] else C['text2'],
+            'paddingBottom': '4px',
+            'borderBottom': f"2px solid {C['gold'] if col['destaque'] else 'transparent'}",
+        }))
+    for linha in grade['linhas']:
+        filhos.append(html.Div(linha['label'], style={
+            'fontSize': '11px', 'fontWeight': '700', 'textAlign': 'right', 'fontFamily': FONTS['mono'],
+            'color': C['gold'] if linha['destaque'] else C['text2'],
+            'paddingRight': '8px', 'display': 'flex', 'alignItems': 'center', 'justifyContent': 'flex-end',
+            'borderRight': f"2px solid {C['gold'] if linha['destaque'] else 'transparent'}",
+        }))
+        for cel in linha['celulas']:
+            hex_cor = cor_hex_estado[cel['estado']]
+            cor_fundo = hex_cor if cel['destaque'] else _hex_para_rgba(hex_cor, 0.18)
+            filhos.append(html.Div(style={
+                'width': '12px', 'height': '12px', 'borderRadius': '3px', 'background': cor_fundo,
+                'justifySelf': 'center', 'alignSelf': 'center', 'margin': '2px 0',
+            }))
+    grade_html = html.Div(filhos, style={
+        'display': 'grid', 'gridTemplateColumns': f"64px repeat({n_cols}, 1fr)",
+        'overflowX': 'auto', 'marginTop': '10px', 'alignItems': 'center',
+    })
+    legenda = html.Div([
+        html.Div([
+            html.Div(style={'width': '11px', 'height': '11px', 'borderRadius': '2px',
+                             'background': cor_hex_estado[estado], 'marginRight': '5px', 'flexShrink': '0'}),
+            html.Span(rotulo, style={'fontSize': '11px', 'color': C['text2']}),
+        ], style={'display': 'flex', 'alignItems': 'center'})
+        for estado, rotulo in (('loss', 'LOSS — abaixo do equilíbrio'),
+                                ('0x0', '0x0 — equilíbrio exato'),
+                                ('gain', 'GAIN — acima do equilíbrio'))
+    ], style={'display': 'flex', 'gap': '16px', 'flexWrap': 'wrap', 'marginTop': '10px', 'marginBottom': '4px'})
+    return html.Div([grade_html, legenda])
+
+
+def _card_expectativa_risco_retorno(taxa_acerto: float | None, payoff: float | None,
+                                      tema: str = 'light') -> dmc.Paper:
+    """Card "Expectativa: Risco × Retorno" (fórmula clássica de equilíbrio
+    R:R, 2026-08-13/21) — mostra a GRADE completa (`_grade_risco_retorno_
+    html`), não mais mini-stats de texto: a 1ª versão repetia Taxa de
+    Acerto/Payoff que já têm card próprio no Dashboard (feedback do
+    Jesué: "você acabou repetindo alguns indicadores que já existiam... eu
+    esperava uma representação gráfica, parecida com essa tabela que o
+    professor mostrou"). Mesma moldura visual de `_card_expectativa_
+    destaque` (Paper + `_bloco_o_que_fazer`)."""
+    resultado = dt.avaliar_expectativa_risco_retorno(taxa_acerto, payoff)
+    if not resultado.get('tem_dado'):
+        return dmc.Paper(resultado.get('mensagem', 'Sem dado suficiente ainda.'),
+                          radius='md', p='lg', withBorder=True, style={'width': '100%', 'fontSize': '12px'})
+
+    cor_zona = resultado['cor_acao']
+    label_zona = {'positiva': 'Faixa Positiva', 'negativa': 'Faixa Negativa', 'neutra': 'Equilíbrio'}[resultado['zona']]
+    grade = dt.montar_grade_risco_retorno(taxa_acerto, payoff)
+
+    cabecalho = html.Div([
+        dmc.Text('Expectativa: Risco × Retorno', size='sm', c='dimmed'),
+        dmc.Group([
+            dmc.Text(f"{resultado['expectativa_r']:+.2f}R", size='xl', fw=700, c=cor_zona),
+            dmc.Badge(label_zona, size='xs', color=cor_zona, variant='light'),
+        ], gap='xs', align='center'),
+    ])
+
+    feedback = _bloco_o_que_fazer(
+        'Compara sua taxa de acerto e seu payoff reais (ganho médio ÷ perda média) contra a fronteira de '
+        'equilíbrio matemático de Risco×Retorno×Taxa de Acerto: pra cada combinação de risco:retorno existe '
+        'uma taxa de acerto mínima abaixo da qual a expectativa vira negativa, não importa quão disciplinado '
+        'seja o resto do gerenciamento. Linha e coluna douradas na grade abaixo são o SEU payoff e a SUA taxa '
+        'de acerto reais — a célula onde elas se cruzam é sua posição agora.',
+        resultado)
+
+    return dmc.Paper([cabecalho, _grade_risco_retorno_html(grade, tema), feedback],
+                      radius='md', p='lg', withBorder=True, style={'width': '100%'})
 
 
 def _bloco_breakdown_diario(titulo: str, dados: dict) -> html.Div:
@@ -2725,6 +3794,24 @@ def _texto_com_icone(nome_tabler: str, texto: str, cor: str | None = None, taman
     return [_icone(nome_tabler, tamanho=tamanho, cor=cor), f' {texto}']
 
 
+def _marca_mini_carregamento(tamanho: str = 'mini') -> html.Div:
+    """Versão compacta da marca Anticovardia (mesmas camadas/animação do
+    splash de `assets/preloader.css`, só menor) — usada como
+    `custom_spinner` de todo `dcc.Loading` do sistema, no lugar do spinner
+    genérico `type='dot'` de antes. `tamanho`: 'mini' (~40px, dentro de
+    card) ou 'media' (~76px, overlay de troca de painel/ativo)."""
+    classe_tam = 'sq-pre-marca--mini' if tamanho == 'mini' else 'sq-pre-marca--media'
+    return html.Div(className=f'sq-pre-marca {classe_tam}', children=[
+        html.Div(className='sq-pre-halo'),
+        html.Div(className='sq-pre-anel sq-pre-anel--1'),
+        html.Div(className='sq-pre-anel sq-pre-anel--2'),
+        html.Div(className='sq-pre-logo-wrap', children=[
+            html.Img(className='sq-pre-logo-img', src='/assets/anticovardia_av.png'),
+            html.Div(className='sq-pre-sheen'),
+        ]),
+    ])
+
+
 def _card_estrategia_destaque(titulo: str, icone_tabler: str, info: dict | None, cor_dmc: str) -> dmc.Card:
     """Estratégia Vencedora/Perdedora, destacada de forma ilustrada (pedido
     explícito do docx: "coloque em destaque de forma ilustrativa — por
@@ -2773,7 +3860,7 @@ def _conteudo_mentor_ia(cache: dict | None) -> html.Div:
     except ValueError:
         horario = gerado_em
     return html.Div([
-        dcc.Markdown(cache['texto'], style={'fontSize': '13px', 'lineHeight': '1.6'}),
+        dcc.Markdown(cache['texto'], style={'fontSize': '14px', 'lineHeight': '1.6'}),
         dmc.Text(f"Gerado em {horario} · {cache.get('modelo_usado', '')} · "
                  f"{cache.get('tokens_usados', 0)} tokens", size='xs', c='dimmed', mt='sm'),
     ])
@@ -2805,7 +3892,8 @@ def _bloco_mentor_ia() -> dmc.Card:
             ),
         ], mb='md'),
         dcc.Loading(
-            id='loading-mentor-ia', type='dot', color=C['gold'],
+            **ui.PROPS_CARREGAMENTO,
+            id='loading-mentor-ia', custom_spinner=_marca_mini_carregamento(),
             children=html.Div(_conteudo_mentor_ia(cache), id='diario-mentor-ia-conteudo'),
         ),
     ], withBorder=True, shadow='sm', radius='lg', p='lg', mt='md', className='tz-card')
@@ -2849,6 +3937,9 @@ def _grafico_radar_anticovardia(eixos: dict, tema: str) -> go.Figure:
         showlegend=False,
     ))
     fig.update_layout(
+        # Template unico do sistema (Fase 2.4, 2026-08-26) — antes cada figura
+        # herdava a Open Sans do Plotly e desenhava grade com cor propria.
+        template=dtok.template_plotly(tema),
         # Mesmo cuidado de `_radar_roda_vida`: `autorange=False` + `tickvals`
         # explícitos, senão o Plotly quebra a escala com variância baixa.
         # `gridshape='linear'` (feedback: "deixe o gráfico quadrado/
@@ -2866,6 +3957,38 @@ def _grafico_radar_anticovardia(eixos: dict, tema: str) -> go.Figure:
         height=280, autosize=True,
     )
     return fig
+
+
+def _regua_score_mini(rotulo: str, score: float | None, tema: str = 'light') -> html.Div:
+    """Versão MINI (uma linha, fonte pequena) da régua degradê de
+    `_barra_anticovardia_score` — sem eixo 0-100, sem espaço reservado pro
+    gráfico Plotly. Usada no card Saldo Líquido no lugar da seta de
+    variação % (2026-08-06, pedido do Jesué: "no lugar, coloque o meu
+    ranking dentro de uma escala visual... em fonte menor o meu nível de
+    anticovardia (score e disciplina)") — chamada 2x ali, uma pro
+    Anticovardia Score, uma pro Discipline Score."""
+    p = PALETA_GAUGE.get(tema, PALETA_GAUGE['light'])
+    if score is None:
+        return html.Div([
+            dmc.Text(rotulo, size='10px', c='dimmed', style={'whiteSpace': 'nowrap'}),
+            dmc.Text('—', size='10px', c='dimmed'),
+        ], style={'display': 'flex', 'justifyContent': 'space-between', 'marginTop': '3px'})
+    pct = max(0.0, min(score, 100.0))
+    cor_marcador = p['red'] if score < 33 else (p['yellow'] if score < 66 else p['green'])
+    barra = html.Div(html.Div(style={
+        'position': 'absolute', 'left': f'calc({pct}% - 4px)', 'top': '-2px',
+        'width': '8px', 'height': '8px', 'borderRadius': '50%',
+        'background': cor_marcador, 'border': f"1.5px solid {p['panel']}",
+    }), style={
+        'position': 'relative', 'height': '4px', 'borderRadius': '2px', 'flex': '1',
+        'background': f"linear-gradient(to right, {p['red']}, {p['yellow']}, {p['green']})",
+        'margin': '0 6px', 'minWidth': '36px',
+    })
+    return html.Div([
+        dmc.Text(rotulo, size='10px', c='dimmed', style={'whiteSpace': 'nowrap'}),
+        barra,
+        dmc.Text(f"{score:.0f}", size='10px', fw=700),
+    ], style={'display': 'flex', 'alignItems': 'center', 'marginTop': '3px'})
 
 
 def _barra_anticovardia_score(score: float, tema: str = 'light') -> html.Div:
@@ -2891,7 +4014,7 @@ def _barra_anticovardia_score(score: float, tema: str = 'light') -> html.Div:
             'background': f"linear-gradient(to right, {p['red']}, {p['yellow']}, {p['green']})",
         }),
         html.Div([
-            html.Span(str(v), style={'fontSize': '10px', 'color': p['text2'], 'fontFamily': FONTS['body']})
+            html.Span(str(v), style={'fontSize': '11px', 'color': p['text2'], 'fontFamily': FONTS['body']})
             for v in (0, 20, 40, 60, 80, 100)
         ], style={'display': 'flex', 'justifyContent': 'space-between', 'marginTop': '6px'}),
     ], style={'width': '100%', 'padding': '8px 4px 0 4px'})
@@ -3031,6 +4154,9 @@ def _grafico_duracao_performance(tema: str = 'light') -> go.Figure:
         ))
         fig.add_hline(y=0, line_width=1, line_color=p['border'])
     fig.update_layout(
+        # Template unico do sistema (Fase 2.4, 2026-08-26) — antes cada figura
+        # herdava a Open Sans do Plotly e desenhava grade com cor propria.
+        template=dtok.template_plotly(tema),
         paper_bgcolor=p['panel'], plot_bgcolor=p['panel'],
         font=dict(family=FONTS['body'], color=p['text2'], size=10),
         margin=dict(l=45, r=10, t=10, b=35), height=260,
@@ -3183,6 +4309,9 @@ def _grafico_evolucao_saldo(stats: dict, tema: str = 'light', moeda: str = 'BRL'
             ))
         fig.add_hline(y=0, line_width=1, line_color=p['border'])
     fig.update_layout(
+        # Template unico do sistema (Fase 2.4, 2026-08-26) — antes cada figura
+        # herdava a Open Sans do Plotly e desenhava grade com cor propria.
+        template=dtok.template_plotly(tema),
         paper_bgcolor=p['panel'], plot_bgcolor=p['panel'],
         font=dict(family=FONTS['body'], color=p['text2'], size=10),
         margin=dict(l=45, r=10, t=10, b=30), height=200,
@@ -3236,10 +4365,10 @@ def _grade_calendario(por_dia: dict, detalhe_dias: dict, ano: int, mes: int,
     semanas = cal.monthdayscalendar(ano, mes)
 
     cabecalho = html.Div([
-        html.Div(d, style={'flex': '1', 'textAlign': 'center', 'fontSize': '10px',
+        html.Div(d, style={'flex': '1', 'textAlign': 'center', 'fontSize': '11px',
                             'color': C['text2'], 'fontFamily': FONTS['body']})
         for d in _DIAS_SEMANA
-    ] + [html.Div('Semana', style={'width': '90px', 'textAlign': 'center', 'fontSize': '10px',
+    ] + [html.Div('Semana', style={'width': '90px', 'textAlign': 'center', 'fontSize': '11px',
                                      'color': C['text2'], 'fontFamily': FONTS['body']})],
         style={'display': 'flex', 'marginBottom': '4px'})
 
@@ -3277,9 +4406,9 @@ def _grade_calendario(por_dia: dict, detalhe_dias: dict, ano: int, mes: int,
             conteudo = [html.Div(str(dia), style={'fontSize': '11px'})]
             if info is not None and 'daily_pl' in stats_visiveis:
                 conteudo.append(html.Div(metricas.formatar_moeda(info['saldo'], moeda, casas=0),
-                                          style={'fontSize': '10px', 'fontFamily': FONTS['body'], 'fontWeight': '700'}))
+                                          style={'fontSize': '11px', 'fontFamily': FONTS['body'], 'fontWeight': '700'}))
             if info is not None and detalhe is not None:
-                estilo_extra = {'fontSize': '9px', 'fontFamily': FONTS['body'], 'opacity': '0.85'}
+                estilo_extra = {'fontSize': '11px', 'fontFamily': FONTS['body'], 'opacity': '0.85'}
                 if 'n_trades' in stats_visiveis:
                     conteudo.append(html.Div(f"{detalhe['n']} trade(s)", style=estilo_extra))
                 # R-Multiple e Day Winrate ficam NA MESMA LINHA (conferido em
@@ -3292,8 +4421,14 @@ def _grade_calendario(por_dia: dict, detalhe_dias: dict, ano: int, mes: int,
                     partes_linha.append(f"{detalhe['taxa_acerto'] * 100:.1f}%")
                 if partes_linha:
                     conteudo.append(html.Div(', '.join(partes_linha), style=estilo_extra))
-                if 'pontos' in stats_visiveis:
-                    conteudo.append(html.Div(f"{detalhe['pontos_total']:+.0f}pts", style=estilo_extra))
+                if 'pontos' in stats_visiveis and detalhe.get('pontos_dia'):
+                    # Bug real 2026-08-06 (2ª rodada): nem entre unidades
+                    # diferentes (pontos × pips) nem entre ativos da MESMA
+                    # unidade (10pts WDO != 10pts WIN) faz sentido somar —
+                    # `pontos_dia` só existe quando o dia inteiro é 1 único
+                    # ativo (ver docstring de `dt.detalhe_dias_calendario`).
+                    info_pontos = detalhe['pontos_dia']
+                    conteudo.append(html.Div(f"{info_pontos['total']:+.0f}{info_pontos['unidade']}", style=estilo_extra))
             if info is not None:
                 # Clicável só quando há operação no dia — navega pro
                 # Histórico já filtrado (ver `clicar_dia_calendario`).
@@ -3306,7 +4441,7 @@ def _grade_calendario(por_dia: dict, detalhe_dias: dict, ano: int, mes: int,
             html.Div(metricas.formatar_moeda(saldo_semana, moeda, casas=0),
                       style={'fontSize': '11px', 'fontWeight': '700',
                              'fontFamily': FONTS['body'], 'color': cor_semana}),
-            html.Div(f"{dias_operados_semana} dia(s)", style={'fontSize': '9px', 'color': C['text2']}),
+            html.Div(f"{dias_operados_semana} dia(s)", style={'fontSize': '11px', 'color': C['text2']}),
         ], style={'width': '90px', 'minHeight': '40px', 'margin': '2px', 'padding': '4px',
                   'textAlign': 'center', 'background': C['panel'], 'borderRadius': TZ_RAIO_CELULA,
                   'boxShadow': TZ_SOMBRA_CARD}))
@@ -3359,8 +4494,8 @@ def _grade_calendario_anual(por_mes: dict, ano: int, tema: str = 'light', moeda:
             celulas.append(html.Div([
                 html.Div(_NOMES_MES[mes_num][:3], style={'fontSize': '11px', 'fontWeight': '700'}),
                 html.Div(metricas.formatar_moeda(info['saldo'], moeda, casas=0) if info else '—',
-                          style={'fontSize': '10px', 'fontFamily': FONTS['body']}),
-                html.Div(f"{info['n']} op." if info else '', style={'fontSize': '9px'}),
+                          style={'fontSize': '11px', 'fontFamily': FONTS['body']}),
+                html.Div(f"{info['n']} op." if info else '', style={'fontSize': '11px'}),
             ], style={'background': bg, 'borderRadius': TZ_RAIO_CELULA,
                        'flex': '1', 'minHeight': '52px', 'margin': '2px', 'padding': '6px',
                        'color': cor_texto, 'textAlign': 'center'}))
@@ -3433,16 +4568,17 @@ def _grupo_cards_estatistica(titulo: str, cards: list, crescer: bool = False) ->
     `flex: 1` em `_card_estatistica`) se espalham por essa largura extra
     em vez de ficarem colados à esquerda."""
     return html.Div([
-        html.Div(titulo, style={'fontSize': '12px', 'color': C['text2'], 'fontFamily': FONTS['body'],
-                                 'fontWeight': '600', 'marginBottom': '10px'}),
+        ui.rotulo_kpi(titulo),
         html.Div(cards, style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
-    ], style={'padding': '12px', 'borderRadius': TZ_RAIO_CARD, 'background': 'rgba(128,128,128,0.05)',
+    ], style={'padding': '14px', 'borderRadius': TZ_RAIO_CARD,
+              'background': ui._tinta('neutro', 0.05), 'border': f'1px solid {C["border"]}',
               **({'flex': '1', 'minWidth': '240px'} if crescer else {})})
 
 
 def _cards_detalhe_estatisticas(stats: dict, tema: str = 'light',
                                   ano: int | None = None, mes: int | None = None,
-                                  ativo: str | None = None) -> html.Div:
+                                  ativo: list[str] | None = None,
+                                  is_simulated: bool = False, id_carteira: int | None = None) -> html.Div:
     """Grupos Quantidade/Taxas/Valores (nome antigo: `_cards_estatisticas`) —
     demovidos pra bloco secundário "Detalhes" quando o header estilo
     TradeZella (`_cards_header_tradezella`) entrou (item F, fase 2,
@@ -3455,7 +4591,8 @@ def _cards_detalhe_estatisticas(stats: dict, tema: str = 'light',
     `dt.evolucao_metricas_expandida` pra sparkline e número grande sempre
     falarem do mesmo período."""
     moeda = stats.get('moeda', 'BRL')
-    evolucao = dt.evolucao_metricas_expandida(ano=ano, mes=mes, ativo=ativo)
+    evolucao = dt.evolucao_metricas_expandida(ano=ano, mes=mes, ativos=ativo, is_simulated=is_simulated,
+                                               id_carteira=id_carteira)
     payoff_str = f"{stats['payoff']:.2f}" if stats['payoff'] is not None else '—'
     grupo_quantidade = _grupo_cards_estatistica('Quantidade', [
         _card_estatistica('Operações', str(stats['num_operacoes'])),
@@ -3495,11 +4632,71 @@ def _cards_detalhe_estatisticas(stats: dict, tema: str = 'light',
                            cor=C['red'] if stats['drawdown_maximo_reais'] < 0 else None),
     ], crescer=True)
     card_expectativa = _card_expectativa_destaque(evolucao['expectativa'], tema, moeda)
+    card_risco_retorno = _card_expectativa_risco_retorno(stats.get('taxa_acerto'), stats.get('payoff'), tema)
+
+    # Item C do pacote de vitórias rápidas vs. KTrader (2026-08-21) — R
+    # EXECUTADO (RR Win/RR Loss, calculado por trade) vs. R PLANEJADO (meta
+    # cadastrada na carteira). Rótulo "Risco (R:R)" de propósito DIFERENTE
+    # de "Expectativa: Risco × Retorno" (`card_risco_retorno` acima) —
+    # aquele é a grade teórica de equilíbrio taxa-de-acerto×payoff, este é
+    # o R real por trade, métrica distinta.
+    _fmt_rr = lambda v: f"1:{abs(v):.2f}" if v is not None else '—'
+    grupo_risco_retorno = _grupo_cards_estatistica('Risco (R:R)', [
+        _card_estatistica('RR Win', _fmt_rr(stats.get('media_r_win')), cor=C['green']),
+        _card_estatistica('RR Loss', _fmt_rr(stats.get('media_r_loss')), cor=C['red']),
+        _card_estatistica('RR Planejado', _fmt_rr(stats.get('risco_retorno_minimo'))),
+    ], crescer=True)
+
+    # Item G da Fase 2 vs. KTrader (2026-08-24) — "Abortou o Plano": saída
+    # manual (não bateu stop/alvo, não foi breakeven), medida por RESULTADO
+    # real (`tipo_saida=='manual'`), distinta do Discipline Score (checklist
+    # de processo, sem ler resultado nenhum).
+    _fmt_pct = lambda v: f"{v:.0%}" if v is not None else '—'
+    grupo_saida_antecipada = _grupo_cards_estatistica('Saídas Antecipadas', [
+        _card_estatistica('Nº Saídas', str(stats.get('n_saida_antecipada', 0))),
+        _card_estatistica('% do Total', _fmt_pct(stats.get('pct_saida_antecipada'))),
+        _card_estatistica('Alvo Médio Capturado', _fmt_pct(stats.get('media_pct_alvo_capturado')), cor=C['green']),
+    ], crescer=True)
+
+    filhos_extra = []
+    # Itens H+I da Fase 2 vs. KTrader (2026-08-24) — Status da Carteira e
+    # Limites de Prop Firm só fazem sentido com 1 Carteira específica
+    # selecionada (não numa visão consolidada de "todas"). `stats` já foi
+    # calculado pelo chamador com `ativos=carteira.ativos` quando
+    # `id_carteira` está setado (ver `atualizar_periodo_estatisticas`) —
+    # reaproveitado direto como `stats_carteira`, sem 2ª chamada.
+    if id_carteira is not None:
+        carteiras_df = contas_ativos.listar_carteiras(somente_ativas=False)
+        linha_carteira = carteiras_df[carteiras_df['id'] == id_carteira]
+        if not linha_carteira.empty:
+            carteira = linha_carteira.iloc[0].to_dict()
+            filhos_extra.append(
+                _bloco_tradezella('Status da Carteira', _bloco_status_carteira(carteira, stats),
+                                   icone='tabler:wallet', tom='destaque',
+                                   ajuda='Saldo, meta e saldo inicial desta carteira, na moeda dela.'))
+            alerta_conta = dt.avaliar_alerta_conta(int(carteira['conta_id']))
+            bloco_alerta = _bloco_alerta_prop_firm(alerta_conta)
+            if bloco_alerta is not None:
+                filhos_extra.append(_bloco_tradezella(
+                    'Limites da Conta (Prop Firm)', bloco_alerta,
+                    icone='tabler:alert-triangle', tom='atencao',
+                    ajuda='Drawdown, perda diaria e consistencia contra os limites cadastrados na conta.'))
+
+    # Fase 3.3 (2026-08-26): so aparece quando ha um mes selecionado — ver
+    # a docstring de `_bloco_vs_periodo_anterior`.
+    bloco_comparativo = _bloco_vs_periodo_anterior(stats, ano, mes, ativo, is_simulated, id_carteira)
+    if bloco_comparativo is not None:
+        filhos_extra.append(bloco_comparativo)
+
     return html.Div([
         card_expectativa,
+        html.Div(card_risco_retorno, style={'marginTop': '12px'}),
         html.Div([grupo_quantidade, grupo_taxas],
                   style={'display': 'flex', 'gap': '12px', 'flexWrap': 'wrap', 'marginTop': '12px'}),
         html.Div([grupo_valores], style={'display': 'flex', 'gap': '12px', 'flexWrap': 'wrap', 'marginTop': '12px'}),
+        html.Div([grupo_risco_retorno, grupo_saida_antecipada],
+                  style={'display': 'flex', 'gap': '12px', 'flexWrap': 'wrap', 'marginTop': '12px'}),
+        *filhos_extra,
     ], style={'marginBottom': '16px'})
 
 
@@ -3513,6 +4710,68 @@ _TOGGLE_BOLINHA = 18
 
 
 _TOGGLE_MARGEM = 2
+
+
+def _bloco_vs_periodo_anterior(stats: dict, ano: int | None, mes: int | None,
+                                ativo: list[str] | None, is_simulated: bool,
+                                id_carteira: int | None) -> html.Div | None:
+    """Comparação com o período imediatamente anterior (Fase 3.3, 2026-08-26).
+
+    O gap que isto fecha: até aqui só Saldo Líquido e Fator de Lucro tinham
+    seta de tendência. Todo o resto do painel mostrava número absoluto —
+    e um número absoluto sozinho não responde a pergunta que importa depois
+    de fechar o mês. 54% de acerto é a melhor marca do ano ou uma queda?
+
+    Só faz sentido com um mês selecionado (`ano` e `mes` presentes): em
+    "Ano Inteiro" ou sem recorte não existe "período anterior" óbvio, então
+    devolve `None` e o bloco simplesmente não aparece — nada de card vazio.
+
+    Custo: uma chamada extra de `calcular_estatisticas` (~28 ms medidos
+    sobre 287 trades reais) com exatamente os mesmos filtros, só que no mês
+    anterior.
+    """
+    if not ano or not mes:
+        return None
+
+    mes_ant = 12 if mes == 1 else mes - 1
+    ano_ant = ano - 1 if mes == 1 else ano
+    try:
+        ant = dt.calcular_estatisticas(ano=ano_ant, mes=mes_ant, ativos=ativo,
+                                        is_simulated=is_simulated, id_carteira=id_carteira)
+    except Exception:
+        # Comparacao e um extra: se o periodo anterior falhar por qualquer
+        # motivo, o painel inteiro NAO pode cair junto.
+        return None
+
+    # Sem operacoes nos dois lados nao ha o que comparar.
+    if not stats.get('num_operacoes') and not ant.get('num_operacoes'):
+        return None
+
+    moeda = stats.get('moeda', 'BRL')
+    mes_nome = _NOMES_MES[mes_ant]
+
+    barras = [
+        ui.barra_comparativa(
+            'Saldo do período', stats.get('saldo_total') or 0, ant.get('saldo_total') or 0,
+            formatar=lambda v: metricas.formatar_moeda(v, moeda)),
+        ui.barra_comparativa(
+            'Taxa de acerto', stats.get('taxa_acerto') or 0, ant.get('taxa_acerto') or 0,
+            formatar=lambda v: f'{v:.0%}'),
+        ui.barra_comparativa(
+            'Operações', stats.get('num_operacoes') or 0, ant.get('num_operacoes') or 0,
+            formatar=lambda v: f'{v:.0f}'),
+    ]
+    return _bloco_tradezella(
+        'Comparação com o Período Anterior',
+        html.Div([
+            dmc.Text(f'Contra {mes_nome}/{ano_ant}.', size='xs', c='dimmed',
+                      style={'marginBottom': '12px'}),
+            html.Div(barras, style={'display': 'grid',
+                                     'gridTemplateColumns': 'repeat(auto-fit, minmax(220px, 1fr))',
+                                     'gap': '20px'}),
+        ]),
+        icone='tabler:arrows-diff', tom='info',
+        ajuda='Mesmos filtros do periodo selecionado, aplicados ao mes anterior.')
 
 
 def _estilo_toggle_trilho(ativo: bool) -> dict:
@@ -3543,7 +4802,8 @@ def _estilo_toggle_bolinha(ativo: bool) -> dict:
 
 def _cards_ou_vazio_estatisticas(stats: dict, tema: str = 'light',
                                    ano: int | None = None, mes: int | None = None,
-                                   ativo: str | None = None) -> html.Div:
+                                   ativo: list[str] | None = None,
+                                   is_simulated: bool = False, id_carteira: int | None = None) -> html.Div:
     """2026-08-02, correção do Jesué: um período real sem trades (ex: mês
     corrente ainda em andamento) mostrava só a frase "Nenhum trade real
     neste período" no lugar dos cards — "acredito que os blocos tenham
@@ -3557,12 +4817,38 @@ def _cards_ou_vazio_estatisticas(stats: dict, tema: str = 'light',
     lugar deles (ver `atualizar_periodo_estatisticas`, que já emite esse
     aviso separadamente via `Output('...', 'children')` do título)."""
     return html.Div([
-        _cards_header_tradezella(stats, tema),
-        _bloco_tradezella('Detalhes', _cards_detalhe_estatisticas(stats, tema, ano=ano, mes=mes, ativo=ativo)),
+        _cards_header_tradezella(stats, tema, ativo=ativo, ano=ano, mes=mes, is_simulated=is_simulated),
+        _bloco_tradezella('Detalhes', _cards_detalhe_estatisticas(stats, tema, ano=ano, mes=mes, ativo=ativo,
+                                                                    is_simulated=is_simulated, id_carteira=id_carteira), icone='tabler:list-details', tom='neutro'),
     ])
 
 
-def _resto_periodo_estatisticas(stats: dict, tema: str = 'light') -> html.Div:
+def _bloco_pontuacao_por_ativo(dados: dict) -> html.Div:
+    """Pontos/pips por ativo no MESMO período filtrado do resto do painel
+    de Estatísticas (mês/ano/ativo selecionado) — pedido do Jesué
+    2026-08-06, na sequência direta do bug de `dt.detalhe_dias_calendario`
+    (calendário nunca soma pts com pips, nem entre ativos diferentes da
+    MESMA unidade — 10pts WDO != 10pts WIN): "mostre a pontuação de cada
+    ativo em um novo bloco". Cada linha é 1 ativo, nunca combinado com
+    outro — ver `dt.pontuacao_por_ativo` pro raciocínio completo."""
+    linhas = [
+        html.Div([
+            html.Span(ativo, style={'flex': '1', 'fontSize': '12px', 'fontWeight': '600'}),
+            html.Span(str(v['n']), style={'width': '34px', 'textAlign': 'right', 'fontSize': '12px',
+                                           'fontFamily': FONTS['body']}),
+            html.Span(f"{v['total']:+.0f}{v['unidade']}", style={
+                'width': '90px', 'textAlign': 'right', 'fontSize': '12px', 'fontFamily': FONTS['body'],
+                'color': C['green'] if v['total'] > 0 else (C['red'] if v['total'] < 0 else C['text2']),
+            }),
+        ], style={'display': 'flex', 'padding': '4px 0', 'borderBottom': f'1px solid {C["border"]}'})
+        for ativo, v in sorted(dados.items(), key=lambda kv: -kv[1]['total'])
+    ] or [html.Div('Sem dados.', style={'fontSize': '12px', 'color': C['text2']})]
+    return _bloco_tradezella('Pontuação por Ativo', html.Div(linhas),
+                             icone='tabler:target-arrow', tom='info',
+                             ajuda='Resultado em pontos/pips por ativo. Escalas nao sao comparaveis entre ativos diferentes.')
+
+
+def _resto_periodo_estatisticas(stats: dict, tema: str = 'light', pontuacao_ativo: dict | None = None) -> html.Div:
     """Evolução de saldo do período — a parte do painel de Estatísticas que
     pode ser livremente recriada a cada troca de mês/ano (nenhum desses
     componentes guarda estado de clique). O calendário em si (grade +
@@ -3575,14 +4861,178 @@ def _resto_periodo_estatisticas(stats: dict, tema: str = 'light') -> html.Div:
     (`_bloco_analise_estrategia`), junto de "Confiabilidade por Estratégia".
     Antes eram sensíveis ao período (mês/ano selecionado); agora são
     ALL-TIME, consistentes com o resto daquele painel — só a Evolução de
-    Saldo continua reagindo ao seletor de período."""
+    Saldo (e, a partir de 2026-08-06, Pontuação por Ativo) continuam
+    reagindo ao seletor de período."""
     return html.Div([
         _bloco_tradezella('Evolução de Saldo', dcc.Graph(
             figure=_grafico_evolucao_saldo(stats, tema, stats.get('moeda', 'BRL')),
             config={'displayModeBar': False, 'responsive': True},
             style={'width': '100%'},
-        )),
+        ), icone='tabler:chart-line', tom='info'),
+        _bloco_pontuacao_por_ativo(pontuacao_ativo or {}),
     ])
+
+
+def _bloco_tags_emocionais(analise: dict) -> html.Div:
+    """Sentimento agregado — taxa de acerto por tag emocional (Item B do
+    pacote de vitórias rápidas vs. KTrader, 2026-08-21). Grid de mini-cards,
+    1 por tag, mesmo espírito visual de `_card_estatistica`."""
+    if not analise:
+        return ui.estado_vazio(
+            'tabler:mood-search', 'Nenhum sentimento com amostra suficiente',
+            'Marque como você estava se sentindo ao abrir cada trade (campo '
+            '"Sentimento" no Novo Trade ou no Editar Operação). A partir de 3 '
+            'trades com a mesma emoção, o acerto por estado emocional aparece aqui.')
+    ordenado = sorted(analise.values(), key=lambda item: item['taxa_acerto'], reverse=True)
+    return ui.subtiles([{
+        'rotulo': item['nome'],
+        'valor': f"{item['taxa_acerto']:.0%}",
+        'tom': 'positivo' if item['taxa_acerto'] >= 0.5 else 'negativo',
+        'legenda': f"{item['n']} ops · {metricas.formatar_moeda(item['saldo_total'], 'BRL')}",
+    } for item in ordenado])
+
+
+def _bloco_pos_breakeven(dado: dict) -> html.Div:
+    """Card Pós-Breakeven (Item D do pacote de vitórias rápidas vs.
+    KTrader, 2026-08-21) — Total BE / BE→SL / BE→TP + veredito. Na KTrader
+    isso é replay manual do usuário; aqui vem automático via
+    `replay_tick.avaliar_pos_breakeven_carteira` (tick real quando
+    disponível — só WIN/WDO hoje —, fallback manual pro resto)."""
+    if not dado or not dado.get('total_be'):
+        return ui.estado_vazio(
+            'tabler:git-branch', 'Nenhum trade em breakeven ainda',
+            'Quando você fecha uma operação no zero a zero, o sistema replica o '
+            'tick a partir da saída pra descobrir se ela teria batido o stop '
+            '(decisão certa) ou o alvo (saiu cedo demais).')
+    filhos = [ui.subtiles([
+        {'rotulo': 'Total BE', 'valor': str(dado['total_be']), 'tom': 'neutro'},
+        {'rotulo': 'BE para SL', 'valor': str(dado['n_be_sl']), 'tom': 'positivo',
+         'legenda': 'teria batido o stop'},
+        {'rotulo': 'BE para TP', 'valor': str(dado['n_be_tp']), 'tom': 'negativo',
+         'legenda': 'teria batido o alvo'},
+    ])]
+    if dado.get('n_indefinido'):
+        filhos.append(dmc.Text(
+            f"{dado['n_indefinido']} sem tick disponível pra avaliar automaticamente — "
+            'dá pra classificar à mão no Editar Operação.',
+            size='xs', c='dimmed', mt='sm'))
+    return html.Div(filhos)
+
+
+def _bloco_sessoes_mercado(analise: dict) -> html.Div:
+    """Sessões de mercado (Ásia/Londres/NY/etc — Item E da Fase 2 vs.
+    KTrader, 2026-08-24). Catálogo `Sessão` fica vazio até o Jesué cadastrar
+    (aba Estratégias) — não é a este código inventar horário por ele. Sem
+    sessão cadastrada, orienta em vez de mostrar bloco vazio."""
+    if not analise:
+        return ui.estado_vazio(
+            'tabler:clock-hour-4', 'Nenhuma sessão cadastrada',
+            'Cadastre suas sessões de mercado (Ásia, Londres, Nova York, B3) em '
+            'Estratégias → Sessões. O sistema não inventa os horários por você — '
+            'você opera B3, forex e futuros americanos, e cada um tem o seu.')
+    ordenado = sorted(analise.values(), key=lambda item: item['taxa_acerto'], reverse=True)
+    return ui.subtiles([{
+        'rotulo': item['nome'],
+        'valor': f"{item['taxa_acerto']:.0%}",
+        'tom': 'positivo' if item['taxa_acerto'] >= 0.5 else 'negativo',
+        'legenda': f"{item['n']} ops · {metricas.formatar_moeda(item['saldo_total'], 'BRL')}",
+    } for item in ordenado])
+
+
+def _bloco_tags_erros(analise: dict) -> html.Div:
+    """Erros Técnicos — ranking por frequência (Item F da Fase 2 vs.
+    KTrader, 2026-08-24). Reaproveita o catálogo Setup/Erro existente,
+    filtrado a `tipo` in ('erro','ambos') — ver `dt.analise_tags_erros`.
+    Lista (não grid), ordenada por nº de ocorrências — o mais recorrente é
+    o que vale revisar primeiro."""
+    if not analise:
+        return ui.estado_vazio(
+            'tabler:shield-check', 'Nenhum erro técnico recorrente',
+            'Marque o que deu errado na execução (tag de Erro no trade) e o '
+            'ranking do que mais se repete — e do quanto custou — aparece aqui.')
+    linhas = [
+        html.Div([
+            html.Span(item['nome'], style={'flex': '1', 'fontSize': '12px', 'fontWeight': '600'}),
+            html.Span(f"{item['n']}x", style={'width': '40px', 'textAlign': 'right', 'fontSize': '12px',
+                                                'fontFamily': FONTS['body']}),
+            html.Span(metricas.formatar_moeda(item['saldo_total'], 'BRL'), style={
+                'width': '100px', 'textAlign': 'right', 'fontSize': '12px', 'fontFamily': FONTS['body'],
+                'color': C['green'] if item['saldo_total'] > 0 else (C['red'] if item['saldo_total'] < 0 else C['text2']),
+            }),
+        ], style={'display': 'flex', 'padding': '4px 0', 'borderBottom': f'1px solid {C["border"]}'})
+        for item in analise.values()
+    ]
+    return html.Div(linhas)
+
+
+def _barra_alerta_prop_firm(label: str, pct: float | None, valor_atual: str, limite: str) -> html.Div:
+    """Barra de progresso genérica pros 3 limites de mesa proprietária
+    (Item I da Fase 2 vs. KTrader, 2026-08-24) — `pct` = valor_atual/limite
+    (>=1.0 estourou), mesma convenção nos 3 usos. `pct=None` = regra não
+    cadastrada nesta conta (barra cinza, "não cadastrado")."""
+    if pct is None:
+        cor, pct_exibido, legenda = 'gray', 0, 'não cadastrado'
+    else:
+        pct_exibido = min(pct * 100, 100)
+        cor = 'red' if pct >= 1.0 else ('yellow' if pct >= 0.7 else 'green')
+        legenda = f"{valor_atual} / {limite}"
+    return html.Div([
+        html.Div([
+            dmc.Text(label, size='sm', fw=600),
+            dmc.Text(legenda, size='xs', c='dimmed'),
+        ], style={'display': 'flex', 'justifyContent': 'space-between', 'marginBottom': '4px'}),
+        dmc.Progress(value=pct_exibido, color=cor, size='md', radius='sm'),
+    ], style={'marginBottom': '10px'})
+
+
+def _bloco_alerta_prop_firm(dado: dict | None) -> html.Div | None:
+    """Limites da conta de mesa proprietária (Item I da Fase 2 vs. KTrader,
+    2026-08-24) — `contas_ativos.regras_prop_firm` era só cadastro até
+    aqui, sem nenhum motor consumindo. `None` quando a conta não tem regras
+    cadastradas — chamador não renderiza bloco nenhum nesse caso."""
+    if dado is None:
+        return None
+    moeda = dado.get('moeda', 'BRL')
+    return html.Div([
+        _barra_alerta_prop_firm(
+            'Drawdown Máximo', dado['drawdown_pct'],
+            metricas.formatar_moeda(abs(dado['drawdown_maximo_reais']), moeda),
+            metricas.formatar_moeda(dado['valor_drawdown_maximo'], moeda) if dado['valor_drawdown_maximo'] else '—'),
+        _barra_alerta_prop_firm(
+            'Perda Diária', dado['daily_loss_pct'],
+            metricas.formatar_moeda(dado['saldo_hoje'], moeda),
+            metricas.formatar_moeda(dado['limite_perda_diaria'], moeda) if dado['limite_perda_diaria'] else '—'),
+        _barra_alerta_prop_firm(
+            'Consistência (maior dia vs. limite)', dado['consistencia_pct'],
+            '', f"{dado['percentual_consistencia']:.0f}%" if dado['percentual_consistencia'] else '—'),
+    ])
+
+
+def _bloco_status_carteira(carteira: dict, stats_carteira: dict) -> html.Div:
+    """Status da Carteira como pote de capital (Item H da Fase 2 vs.
+    KTrader, 2026-08-24) — saldo/meta NA MOEDA DA CARTEIRA, via
+    `calcular_estatisticas(ativos=carteira.ativos, id_carteira=...)`, que
+    já resolve moeda sozinha pelos ativos filtrados. Só chamado quando 1
+    Carteira específica está selecionada no filtro."""
+    moeda = carteira.get('moeda') or 'BRL'
+    saldo_atual = stats_carteira.get('saldo_total', 0.0)
+    meta_lucro = carteira.get('meta_lucro')
+    saldo_inicial = carteira.get('saldo_inicial')
+    filhos = [
+        dmc.Group([
+            _card_estatistica('Saldo Atual', metricas.formatar_moeda(saldo_atual, moeda),
+                               cor=C['green'] if saldo_atual > 0 else (C['red'] if saldo_atual < 0 else None)),
+            _card_estatistica('Saldo Inicial', metricas.formatar_moeda(saldo_inicial, moeda) if saldo_inicial else '—'),
+            _card_estatistica('Meta de Lucro', metricas.formatar_moeda(meta_lucro, moeda) if meta_lucro else '—'),
+        ], gap='sm', wrap='wrap'),
+    ]
+    if meta_lucro:
+        pct = saldo_atual / float(meta_lucro)
+        cor = 'green' if pct >= 1.0 else 'yellow'
+        filhos.append(html.Div([
+            dmc.Progress(value=min(max(pct, 0) * 100, 100), color=cor, size='md', radius='sm'),
+        ], style={'marginTop': '8px'}))
+    return html.Div(filhos)
 
 
 def _bloco_status_badges() -> html.Div:
@@ -3685,16 +5135,16 @@ def _bloco_progress_tracker(por_dia: dict, tema: str = 'light') -> dmc.Card:
         colunas_semana.append(html.Div(celulas, style={'display': 'flex', 'flexDirection': 'column', 'gap': '2px'}))
 
     linha_meses = html.Div([
-        html.Div(rotulo, style={'width': '11px', 'fontSize': '9px', 'color': p['text2'], 'flexShrink': '0'})
+        html.Div(rotulo, style={'width': '11px', 'fontSize': '11px', 'color': p['text2'], 'flexShrink': '0'})
         for rotulo in rotulos_mes
     ], style={'display': 'flex', 'gap': '2px', 'marginBottom': '4px'})
 
     legenda = html.Div([
-        html.Span('Menos', style={'fontSize': '10px', 'color': p['text2'], 'marginRight': '6px'}),
+        html.Span('Menos', style={'fontSize': '11px', 'color': p['text2'], 'marginRight': '6px'}),
         *[html.Div(style={'width': '11px', 'height': '11px', 'borderRadius': '2px', 'marginRight': '3px',
                            'background': (_hex_para_rgba(p['green'], op) if op > 0 else 'rgba(128,128,128,0.08)')})
           for op in (0.0, 0.25, 0.5, 0.75, 1.0)],
-        html.Span('Mais', style={'fontSize': '10px', 'color': p['text2'], 'marginLeft': '3px'}),
+        html.Span('Mais', style={'fontSize': '11px', 'color': p['text2'], 'marginLeft': '3px'}),
     ], style={'display': 'flex', 'alignItems': 'center', 'marginTop': '8px'})
 
     return dmc.Card([
@@ -3707,6 +5157,77 @@ def _bloco_progress_tracker(por_dia: dict, tema: str = 'light') -> dmc.Card:
             'Últimas 52 semanas até hoje.',
             dt.feedback_progress_tracker(por_dia)),
     ], withBorder=True, shadow='sm', radius='lg', p='lg', mb='md', className='tz-card', w='100%')
+
+
+def _linha_personalizar(slug: str, nome: str) -> html.Div:
+    """Uma linha do painel Personalizar: [olho] Nome ........ [sobe] [desce].
+
+    Os 3 botoes sao ESTATICOS — criados uma vez no layout e nunca recriados
+    por callback nenhuma. Isso nao e estilo, e a armadilha nº1 deste
+    projeto: recriar um componente clicavel dentro da callback que ele mesmo
+    dispara reseta `n_clicks` no cliente e produz o "estado fantasma"
+    revertido no tick seguinte (ver CLAUDE.md).
+
+    Como entao a linha muda de posicao quando o Jesue reordena? Pela
+    propriedade CSS `order` do flexbox — a callback so escreve `style`, o
+    elemento nunca sai do DOM. Foi o que permitiu ter reordenacao sem
+    recriar nada e sem dependencia nova de drag-and-drop (que, alem de nao
+    existir no dmc 2.8, nao e alcancavel por teclado)."""
+    return html.Div([
+        dmc.ActionIcon(DashIconify(icon='tabler:eye', width=16),
+                        id={'type': 'personalizar-olho', 'slug': slug}, n_clicks=0,
+                        variant='subtle', color='gray', radius='xl', size='md'),
+        dmc.Text(nome, id={'type': 'personalizar-nome', 'slug': slug},
+                  size='sm', style={'flex': '1'}),
+        html.Span(id={'type': 'personalizar-chip', 'slug': slug}),
+        dmc.ActionIcon(DashIconify(icon='tabler:chevron-up', width=15),
+                        id={'type': 'personalizar-sobe', 'slug': slug}, n_clicks=0,
+                        variant='subtle', color='gray', radius='xl', size='sm'),
+        dmc.ActionIcon(DashIconify(icon='tabler:chevron-down', width=15),
+                        id={'type': 'personalizar-desce', 'slug': slug}, n_clicks=0,
+                        variant='subtle', color='gray', radius='xl', size='sm'),
+    ], id={'type': 'personalizar-linha', 'slug': slug}, className='tz-clicavel', style={
+        'display': 'flex', 'alignItems': 'center', 'gap': '8px',
+        'padding': '6px 10px', 'borderRadius': '8px',
+        'border': f'1px solid {C["border"]}', 'marginBottom': '6px',
+    })
+
+
+def _painel_personalizar() -> html.Div:
+    """O painel Personalizar inteiro. Sempre montado, escondido via
+    `display:none` — nunca condicional na arvore (mesmo motivo dos paineis
+    principais: id ausente derruba callback inteira em silencio)."""
+    return html.Div([
+        _bloco_tradezella(
+            'Personalizar Dashboard',
+            html.Div([
+                dmc.Text('Esconda o que nao usa e coloque na ordem que voce le. '
+                          'Vale so para os blocos de analise — os cards de saldo, '
+                          'o calendario e o header ficam sempre visiveis.',
+                          size='xs', c='dimmed', style={'marginBottom': '12px'}),
+                html.Div([_linha_personalizar(slug, nome)
+                          for slug, nome in _BLOCOS_PERSONALIZAVEIS],
+                          id='personalizar-lista',
+                          style={'display': 'flex', 'flexDirection': 'column'}),
+                html.Div([
+                    dmc.Button('Salvar configuracoes', id='btn-personalizar-salvar',
+                                n_clicks=0, size='xs',
+                                leftSection=DashIconify(icon='tabler:device-floppy', width=14)),
+                    dmc.Button('Restaurar padrao', id='btn-personalizar-restaurar',
+                                n_clicks=0, size='xs', variant='subtle', color='gray',
+                                leftSection=DashIconify(icon='tabler:rotate', width=14)),
+                    # Nao e mais o "span discreto de 11px" que passa
+                    # despercebido — mesmo problema que a Fase 4.1 atacou
+                    # com toasts no resto do sistema.
+                    html.Span(id='personalizar-status', style={
+                        'fontSize': '12px', 'fontWeight': '600', 'color': C['gold'],
+                        'marginLeft': 'auto', 'alignSelf': 'center'}),
+                ], style={'display': 'flex', 'gap': '8px', 'marginTop': '12px',
+                          'alignItems': 'center'}),
+            ]),
+            icone='tabler:adjustments', tom='destaque',
+            ajuda='A ordem e a visibilidade valem so para os blocos de analise, e ficam salvas entre sessoes.'),
+    ], id='painel-personalizar', style={'display': 'none'})
 
 
 def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 'light') -> html.Div:
@@ -3740,25 +5261,88 @@ def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 
     return html.Div([
         dcc.Store(id='diario-calendario-mes', data=mes_inicial),
         dcc.Store(id='diario-modo-ano', data=False),
+        # Personalizar Dashboard (Fase 5, 2026-08-26). O store nasce com o
+        # que esta salvo em `config_operacional` — server-side de proposito:
+        # e preferencia de layout, tem que sobreviver a limpeza de navegador
+        # e valer pros 2 processos, nao estado de sessao.
+        # `data=None` de proposito: NAO ler a config aqui. Este bloco roda no
+        # `app.layout` estatico, uma vez no boot — ver `_layout_efetivo`.
+        dcc.Store(id='store-dashboard-layout', data=None),
+        # Assinatura do ultimo render dos blocos ALL-TIME, POR CLIENTE.
+        # Nasceu como variavel de modulo (2026-08-26) e isso foi um bug
+        # real: estado de render de UM cliente guardado no servidor fazia
+        # TODA aba nova receber `no_update` e ficar com os 3 containers
+        # VAZIOS — o Jesue viu como "removeu blocos do dashboard". Um
+        # `dcc.Store` e por-aba, que e o escopo certo desta comparacao.
+        dcc.Store(id='store-blocos-assinatura', data=None),
+        html.Div(
+            dmc.Button('Personalizar', id='btn-personalizar-abrir', n_clicks=0,
+                        size='xs', variant='subtle', color='gray',
+                        leftSection=DashIconify(icon='tabler:adjustments', width=14)),
+            style={'display': 'flex', 'justifyContent': 'flex-end', 'marginBottom': '8px'}),
+        _painel_personalizar(),
         # Stats configuráveis por dia no calendário (item F, fase 4) —
         # persiste entre sessões (mesmo padrão de `store-tema`), já que é
         # preferência de exibição, não estado de navegação.
         dcc.Store(id='store-calendario-stats-visiveis', data=_STATS_CALENDARIO_PADRAO, storage_type='local'),
 
-        # Seletor de ativo (Fase 4 da integração cTrader, 2026-08-06):
-        # "Todos" (value='', default) preserva o consolidado de sempre —
-        # sempre BRL, homogêneo entre ativos (ver `converter_usd_para_
-        # reais`). Selecionar um ativo forex (XAUUSD/EURUSD, nativo em USD)
-        # troca TODA a página (cards, calendário, evolução de saldo) pra
-        # US$ — ver `atualizar_periodo_estatisticas`/`calcular_estatisticas
-        # (ativo=...)`. Value vazia, não `None`, porque `dmc.Select` some
-        # com o placeholder se `value=None` inicial não bate com nenhuma
-        # opção — `''` é a opção real "Todos os Ativos" abaixo.
-        dmc.Select(
-            id='diario-estat-ativo', label='Ativo', value='', clearable=False, w=200, mb='md',
-            data=[{'label': 'Todos os Ativos', 'value': ''}] +
-                 [{'label': a, 'value': a} for a in cfg.ATIVOS_DIARIO],
-        ),
+        # Seletor de ativo (Fase 4 da integração cTrader, 2026-08-04;
+        # multi-select com checkbox 2026-08-06, pedido do Jesué: "eu quero
+        # poder selecionar os ativos que quero em checkbox. Por exemplo WIN
+        # e WDO"). Lista vazia (default) = "Todos os Ativos", o consolidado
+        # de sempre. Selecionar 1+ ativos do MESMO lado de moeda (ex:
+        # WIN+WDO, ou XAUUSD+EURUSD) agrega direto na moeda nativa deles;
+        # misturar os dois lados (ex: WIN+XAUUSD) cai de volta no
+        # consolidado em BRL — ver `calcular_estatisticas(ativos=...)` pro
+        # raciocínio completo de qual moeda cada combinação usa.
+        # `w=560` (não 280): largo o bastante pra caber os 5 ativos
+        # selecionados numa linha só sem quebrar em 2 — bug real
+        # 2026-08-06 (screenshot do Jesué, box amarelo): com largura
+        # estreita e 4 pills selecionadas, o campo quebrava em 2 linhas e
+        # ficava mais alto, expondo um retângulo vazio enorme ao lado (o
+        # resto da linha do layout, sem nada pra preencher). Largura maior
+        # evita a quebra pro caso comum (poucos ativos), então não sobra
+        # vão nenhum ao lado.
+        dmc.Group([
+            # Filtro por Carteira (2026-08-18) — ADITIVO ao MultiSelect de
+            # Ativo abaixo, nunca o substitui: selecionar uma Carteira só
+            # RESTRINGE as opções do MultiSelect aos ativos dela (ver
+            # `atualizar_opcoes_ativo_por_carteira`); sem Carteira
+            # selecionada, todas as opções de sempre continuam disponíveis
+            # (regressão zero). Se o Ativo ficar vazio ("Todos") com uma
+            # Carteira selecionada, `atualizar_periodo_estatisticas` usa os
+            # ativos da própria Carteira em vez do consolidado geral.
+            dmc.Select(
+                id='diario-estat-carteira', label='Carteira', placeholder='Todas',
+                value=None, clearable=True, w=200,
+                data=contas_ativos.opcoes_carteira(),
+            ),
+            # 2026-08-26: `w=560` fixo virou `flex: 1 1 260px` + teto de
+            # 560px. A intenção original (ver comentário acima) continua
+            # valendo — em tela larga o campo abre até 560 e as pills não
+            # quebram em 2 linhas. O que muda é que agora ele ENCOLHE
+            # quando não há 560px disponíveis, em vez de estourar a largura
+            # do painel. Largura fixa num filtro de topo é justamente o tipo
+            # de coisa que só aparece como problema em janela estreita.
+            dmc.MultiSelect(
+                id='diario-estat-ativo', label='Ativo', placeholder='Todos os Ativos',
+                value=[], clearable=True,
+                style={'flex': '1 1 260px', 'maxWidth': '560px', 'minWidth': '0'},
+                data=[{'label': a, 'value': a} for a in contas_ativos.ativos_diario()],
+            ),
+            # Modo Simulador (2026-08-13) — mesmo toggle/comportamento do
+            # Histórico do Diário (`diario-hist-simulados` em
+            # `diario_app_classico.py`): desligado (padrão) mostra só
+            # estatísticas de trades reais; ligado troca pra mostrar SÓ os
+            # simulados (NinjaTrader/Sim101 + legado XLSM) — nunca mistura
+            # os dois no mesmo número. Threading completo até
+            # `dt.calcular_estatisticas`/`evolucao_metricas_expandida`/
+            # `detalhe_dias_calendario`/`pontuacao_por_ativo` via
+            # `atualizar_periodo_estatisticas`.
+            dmc.Switch(id='diario-estat-simulados', label='Modo Simulador',
+                       checked=False, size='sm', color='orange',
+                       styles={'label': {'fontSize': '12px', 'color': C['text2']}}),
+        ], align='flex-end', gap='20px', mb='md'),
 
         html.Div(id='diario-cards-conteudo'),
 
@@ -3786,9 +5370,14 @@ def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 
         dmc.Grid([
             dmc.GridCol([
                 html.Div(id='diario-resto-periodo-conteudo'),
-                _bloco_anticovardia_score(tema),
-                _bloco_discipline_score(tema),
-                _bloco_duracao_performance(tema),
+                # Container reconstruível (2026-08-25, Fase 1.5): antes
+                # estes 3 blocos eram construídos AQUI, no layout estático,
+                # recebendo `tema` no import. Como nenhuma callback os
+                # tocava, o dado ficava congelado no instante em que o
+                # processo subiu E as figuras Plotly nunca trocavam de cor
+                # no toggle claro/escuro. Agora quem preenche é
+                # `atualizar_blocos_alltime`.
+                html.Div(id='diario-blocos-coluna-esq'),
             ], span={'base': 12, 'md': 5}),
             dmc.GridCol(
                 html.Div([_bloco_tradezella('Calendário', html.Div([
@@ -3837,7 +5426,7 @@ def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 
                     }),
                     html.Div(id='diario-cal-config-conteudo'),
                     html.Div(id='diario-calendario-grid'),
-                ])),
+                ]), icone='tabler:calendar-month', tom='destaque'),
                 # Trades Recentes (item F, 2026-07-31 — "você não está
                 # mostrando o bloco de trades recentes no dashboard, como
                 # é no TradeZella") + Progress Tracker (item F, fase 7)
@@ -3850,8 +5439,8 @@ def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 
                 # `getBoundingClientRect`: as duas fecham a 31px uma da
                 # outra nesta combinação, contra ~586px quando os dois
                 # ficavam juntos na esquerda.
-                _bloco_trades_recentes(tema),
-                _bloco_progress_tracker(stats_geral['por_dia'], tema),
+                # Mesmo motivo do container da coluna esquerda acima.
+                html.Div(id='diario-blocos-coluna-dir'),
                 ]), span={'base': 12, 'md': 7},
             ),
         ], gutter='md', mb='md', align='flex-start'),
@@ -3863,26 +5452,245 @@ def _construir_diario_estatisticas(stats_geral: dict, scores: dict, tema: str = 
         # "Análise de Estratégia" (2026-07-30) fica ACIMA de "Confiabilidade
         # por Estratégia", pedido explícito do docx — os dois são ALL-TIME,
         # mesmo recorte (stats_geral/scores computados 1x na entrada da aba).
-        _bloco_tradezella('Análise de Estratégia', _bloco_analise_estrategia(stats_geral, tema)),
-        _bloco_tradezella('Confiabilidade por Estratégia',
-                          _ranking_confiabilidade_compacto(scores, stats_geral['por_estrategia'])),
-
-        _bloco_status_badges(),
+        # Container reconstruível (2026-08-25, Fase 1.5) — os 7 blocos
+        # ALL-TIME (Análise de Estratégia, Confiabilidade, Sentimento,
+        # Pós-Breakeven, Sessões, Erros Técnicos, Status) eram montados
+        # aqui no layout estático e nunca mais atualizados. Ver
+        # `atualizar_blocos_alltime`.
+        html.Div(id='diario-blocos-alltime'),
     ])
 
 
+# Blocos que o Jesué pode esconder/reordenar (Fase 5, 2026-08-26). A ordem
+# aqui é a ORDEM NATURAL — a que vale quando não há preferência salva, e a
+# que um bloco novo herda ao ser criado.
+#
+# Só entram blocos ALL-TIME, de leitura/análise. Deliberadamente FORA:
+# o header de KPIs, o calendário e os cards de período — são o núcleo
+# operacional da tela, e deixar o usuário esconder o saldo do dia por
+# acidente é um pé na porta que não vale o ganho.
+_BLOCOS_PERSONALIZAVEIS = [
+    ('analise_estrategia', 'Análise de Estratégia'),
+    ('confiabilidade', 'Confiabilidade por Estratégia'),
+    ('sentimento', 'Sentimento por Emoção'),
+    ('pos_breakeven', 'Pós-Breakeven'),
+    ('sessoes', 'Sessões de Mercado'),
+    ('erros_tecnicos', 'Erros Técnicos'),
+    ('status_badges', 'Status'),
+]
+_SLUGS_PERSONALIZAVEIS = [slug for slug, _ in _BLOCOS_PERSONALIZAVEIS]
+_NOME_BLOCO = dict(_BLOCOS_PERSONALIZAVEIS)
+
+
+def _layout_efetivo(layout: dict | None) -> dict:
+    """Resolve a preferencia de layout que vale AGORA.
+
+    `None` significa "o usuario nao mexeu em nada nesta sessao" — e nesse
+    caso a verdade esta no disco, nao no store.
+
+    Isto existe por causa de um bug real (2026-08-26): o
+    `dcc.Store(data=config_operacional.dashboard_layout())` era avaliado
+    dentro do `app.layout` ESTATICO, ou seja UMA vez, no start do processo.
+    Salvar um layout e recarregar a pagina trazia de volta o valor capturado
+    no boot — a preferencia ia pro disco corretamente e a tela ignorava.
+    Mesma classe exata do bug dos 8 blocos congelados corrigido na Fase 1.5:
+    ler estado mutavel no momento do import.
+
+    Com o store nascendo `None` e todo leitor passando por aqui, a config
+    e lida a cada render; o store so assume quando ha edicao pendente."""
+    if layout is None:
+        return config_operacional.dashboard_layout()
+    return layout
+
+
+def _ordenar_blocos(slugs_disponiveis: list[str], ordem_salva: list[str],
+                     ocultos: list[str]) -> list[str]:
+    """Aplica a preferência salva sobre a lista real de blocos do código.
+
+    A regra que evita o pior modo de falha desta feature: a `ordem` salva é
+    uma DICA, nunca a lista mestra. Slug salvo que não existe mais é
+    ignorado; bloco NOVO que ainda não está em nenhuma config salva vai pro
+    FIM e VISÍVEL. Sem isso, criar um card novo depois que o Jesué salvou um
+    layout faria o card nascer invisível — e ele nunca saberia que existe."""
+    conhecidos = [s for s in ordem_salva if s in slugs_disponiveis]
+    novos = [s for s in slugs_disponiveis if s not in conhecidos]
+    return [s for s in conhecidos + novos if s not in set(ocultos)]
+
+
+def _blocos_alltime(tema: str = 'light', layout: dict | None = None) -> tuple[html.Div, html.Div, html.Div]:
+    """Os blocos ALL-TIME do painel-dashboard, recalculados sob demanda.
+
+    Existe porque até 2026-08-25 todos eles eram construídos UMA vez dentro
+    de `_construir_diario_estatisticas` (que só roda no `app.layout`
+    estático) e ficavam como IRMÃOS de `diario-resto-periodo-conteudo`, não
+    filhos — logo nenhuma callback os alcançava. Dois sintomas visíveis:
+    (1) o dado congelava no instante do start do processo e (2) o `tema`
+    capturado no import fazia as figuras Plotly nunca trocarem de cor no
+    toggle claro/escuro.
+
+    Devolve os 3 grupos na MESMA ordem/posição visual de antes: coluna
+    esquerda, coluna direita e a faixa ALL-TIME de largura cheia.
+
+    Custo medido (287 trades reais, 2026-08-25): ~305 ms no total — depois
+    de corrigir `analise_por_sessao`, que sozinha custava 2.000 ms por
+    reler os catálogos de Sessão/Janela do disco a cada trade."""
+    stats_geral = dt.calcular_estatisticas()
+    scores = dt.calcular_score_confiabilidade()
+
+    esquerda = html.Div([
+        _bloco_anticovardia_score(tema),
+        _bloco_discipline_score(tema),
+        _bloco_duracao_performance(tema),
+    ])
+    direita = html.Div([
+        _bloco_trades_recentes(tema),
+        _bloco_progress_tracker(stats_geral['por_dia'], tema),
+    ])
+    # Cada bloco vira uma FUNCAO sem argumento (lazy): assim um bloco
+    # escondido nao paga o custo de calcular o que nao vai aparecer —
+    # `avaliar_pos_breakeven_carteira`/`analise_por_sessao` leem trade e
+    # tick, nao sao de graca.
+    construtores = {
+        'analise_estrategia': lambda: _bloco_tradezella(
+            'Análise de Estratégia', _bloco_analise_estrategia(stats_geral, tema),
+            icone='tabler:puzzle', tom='destaque',
+            ajuda='Melhor e pior estrategia, com recortes por horario, direcao, ativo e janela. Sempre ALL-TIME.'),
+        'confiabilidade': lambda: _bloco_tradezella(
+            'Confiabilidade por Estratégia',
+            _ranking_confiabilidade_compacto(scores, stats_geral['por_estrategia']),
+            icone='tabler:shield-check', tom='positivo',
+            ajuda='Nota de confiabilidade por estrategia, combinando acerto, payoff e tamanho da amostra.'),
+        'sentimento': lambda: _bloco_tradezella(
+            'Sentimento por Emoção', _bloco_tags_emocionais(dt.analise_tags_emocionais()),
+            icone='tabler:mood-smile', tom='info',
+            ajuda='Taxa de acerto por estado emocional marcado no trade. Minimo de 3 trades por emocao.'),
+        'pos_breakeven': lambda: _bloco_tradezella(
+            'Pós-Breakeven', _bloco_pos_breakeven(replay_tick.avaliar_pos_breakeven_carteira()),
+            icone='tabler:git-branch', tom='atencao',
+            ajuda='Dos trades fechados no zero a zero, quantos teriam batido o stop (decisao certa) e quantos teriam batido o alvo (saiu cedo).'),
+        'sessoes': lambda: _bloco_tradezella(
+            'Sessões de Mercado', _bloco_sessoes_mercado(dt.analise_por_sessao()),
+            icone='tabler:clock-hour-4', tom='info',
+            ajuda='Acerto e resultado por sessao internacional (Asia/Londres/NY/B3), pelo horario de entrada.'),
+        'erros_tecnicos': lambda: _bloco_tradezella(
+            'Erros Técnicos', _bloco_tags_erros(dt.analise_tags_erros()),
+            icone='tabler:alert-hexagon', tom='negativo',
+            ajuda='Erros de execucao mais recorrentes e o custo acumulado de cada um. Ordenado por frequencia.'),
+        'status_badges': _bloco_status_badges,
+    }
+    cfg = _layout_efetivo(layout)
+    visiveis = _ordenar_blocos(_SLUGS_PERSONALIZAVEIS,
+                                list(cfg.get('ordem') or []),
+                                list(cfg.get('ocultos') or []))
+    alltime = html.Div([construtores[slug]() for slug in visiveis if slug in construtores])
+    return esquerda, direita, alltime
+
+
+# `compress=True` (2026-08-25, Fase 1.1 do upgrade de UX/performance): o
+# default do Dash é False — mesmo com `flask-compress` instalado, ele NÃO
+# liga sozinho (`get_combined_config("compress", compress, False)`). Sem
+# isto o servidor entregava ~10,1 MB por load sem gzip nenhum (medido ao
+# vivo). Só `plotly.min.js` são 4.731 KB que viram 1.453 KB comprimidos
+# (-69%); `dash_ag_grid.min.js` 1.276 -> 354 KB (-72%).
 app = dash.Dash(
     __name__,
     title='Super Quant — Anticovardia',
     update_title=None,
     suppress_callback_exceptions=True,
+    compress=True,
 )
 
-app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorScheme='light', children=html.Div([
+# Splash de carregamento (marca Anticovardia) — precisa viver no index_string,
+# não em app.layout: o layout Python já é a página, então só o HTML bruto
+# servido antes do Dash/React hidratar tem como cobrir esse intervalo. O
+# script inline no <head> (não em assets/, que só carrega no rodapé do body)
+# lê o tema salvo em localStorage e aplica `data-theme` ANTES do primeiro
+# paint — sem isso o splash nasceria sempre claro e trocaria de cor na cara
+# do usuário assim que assets/tema.js rodasse. Estilo/animação ficam em
+# assets/preloader.css (deriva tudo de --bg/--gold já existentes) e
+# assets/preloader.js remove o splash quando o layout real monta.
+app.index_string = '''<!DOCTYPE html>
+<html>
+    <head>
+        {%metas%}
+        <title>{%title%}</title>
+        {%favicon%}
+        <!-- Google Fonts no <head>, NÃO em app.layout (Fase 1.2 do upgrade
+             de UX/performance, 2026-08-25). Antes o <link> era um html.Link
+             dentro do layout: a requisição da fonte só começava DEPOIS do
+             React hidratar ~3,7 MB de JS, garantindo FOUT + reflow. O
+             preconnect abre a conexão com o gstatic antes de o CSS ser
+             parseado. Pesos: Inter ganhou 600/700 — o código usa fw 600/700
+             em ~100 lugares e só 400/500 eram baixados, então o navegador
+             vinha sintetizando o negrito (fake bold). -->
+        <link rel="preconnect" href="https://fonts.googleapis.com">
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&family=JetBrains+Mono:wght@400;700&family=Inter:wght@400;500;600;700&display=swap">
+        {%css%}
+        <script>
+          (function () {
+            try {
+              var bruto = localStorage.getItem('store-tema');
+              var tema = bruto ? JSON.parse(bruto) : 'light';
+              document.documentElement.setAttribute('data-theme', tema === 'dark' ? 'dark' : 'light');
+            } catch (e) {
+              document.documentElement.setAttribute('data-theme', 'light');
+            }
+          })();
+        </script>
+    </head>
+    <body>
+        <div id="sq-preloader">
+          <svg class="sq-pre-grain" width="100%" height="100%">
+            <filter id="sq-pre-ruido">
+              <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch" />
+              <feColorMatrix type="saturate" values="0" />
+            </filter>
+            <rect width="100%" height="100%" filter="url(#sq-pre-ruido)" />
+          </svg>
+          <div class="sq-pre-stage">
+            <div class="sq-pre-marca">
+              <div class="sq-pre-halo"></div>
+              <div class="sq-pre-anel sq-pre-anel--1"></div>
+              <div class="sq-pre-anel sq-pre-anel--2"></div>
+              <div class="sq-pre-logo-wrap">
+                <img class="sq-pre-logo-img" src="/assets/anticovardia_av.png" alt="Anticovardia" />
+                <div class="sq-pre-sheen"></div>
+              </div>
+            </div>
+            <div class="sq-pre-rotulo">Anticovardia</div>
+            <div class="sq-pre-trilha"></div>
+          </div>
+        </div>
+        {%app_entry%}
+        <footer>
+            {%config%}
+            {%scripts%}
+            {%renderer%}
+        </footer>
+    </body>
+</html>'''
 
-    # Google Fonts
-    html.Link(rel='stylesheet',
-              href='https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&family=JetBrains+Mono:wght@400;700&family=Inter:wght@400;500&display=swap'),
+# Tokens de tema injetados no <head> a partir de design_tokens.py (Fase 2.1,
+# 2026-08-26). Ficam aqui, e nao em assets/style.css, por 3 motivos: chegam
+# antes de qualquer folha de estilo (nenhum frame com a cor errada); nao
+# dependem da ordem alfabetica com que o Dash serve o assets/; e deixam
+# explicito que a origem e o Python — o bloco `:root` foi REMOVIDO de
+# style.css pra nao existirem duas declaracoes brigando.
+app.index_string = app.index_string.replace(
+    '</head>', '<style>' + dtok.css_tokens() + '</style></head>')
+
+
+app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorScheme='light',
+                                 theme=dtok.tema_mantine(), children=html.Div([
+
+    # Toasts (Fase 4.1, 2026-08-26) — ver componentes_ui.container_toasts.
+    ui.container_toasts(),
+
+
+    # (Google Fonts saiu daqui pro <head> do index_string em 2026-08-25 —
+    # ver comentário lá. Dentro do layout, o download da fonte ficava preso
+    # atrás da hidratação do React.)
 
     # Store para mensagem pendente (para preloader)
     dcc.Store(id='store-mensagem-pendente', data=None),
@@ -3924,6 +5732,14 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
     dcc.Store(id='store-mme21-serie', data={'ativo': None, 'serie': []}),
     dcc.Store(id='store-mme21-live', data={'ativo': None, 'ponto': None}),
     dcc.Store(id='store-mme21-visivel', data=True),
+
+    # Alinhamento de Médias (2026-08-12) — 5 médias do gráfico dedicado
+    # (`lw-chart-alinhamento`, ver `_construir_rastreador_estatico`). Só
+    # histórico (setData, 30s/troca de ativo) — sem ponto vivo (1s): as
+    # médias (EMA/VWAP/SMA) não mudam candle a candle o suficiente pra
+    # justificar recalcular a cada tick, só o candle em formação em si
+    # "respira" (reaproveita store-candle-grafico-live).
+    dcc.Store(id='store-alinhamento-medias-serie', data={'ativo': None, 'medias': {}}),
 
     # Traçados manuais (aba "Traçados", ver tracados.py) — 2 direções, pra
     # nunca a mão do usuário competir com um redraw do servidor no meio de
@@ -3972,6 +5788,14 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
     dcc.Store(id='store-tema', data='light', storage_type='local'),
     dcc.Store(id='store-tema-dummy'),
 
+    # Overlay de transição da marca (2026-08-06, pedido do Jesué: clique no
+    # menu/troca de ativo "dá impressão de travamento") — dois dummies
+    # Output porque são dois clientside_callback INDEPENDENTES (menu e
+    # ativo disparam em momentos diferentes), ambos escrevendo no mesmo
+    # #overlay-troca-conteudo via id direto, não via Output declarado.
+    dcc.Store(id='overlay-troca-painel-dummy'),
+    dcc.Store(id='overlay-troca-ativo-dummy'),
+
     # Dummy Output da ponte de seção pro iframe do Diário (rollout
     # TradeZella, 2026-07-31) — ver clientside_callback perto de
     # `atualizar_painel_principal` e `assets/secao_diario.js`.
@@ -3997,6 +5821,16 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
     # (feedback diário.txt, 2026-07-11: deixou de ser aba manual). Ver
     # `_reconciliar_background`/`resumo_reconciliacao`.
     dcc.Interval(id='interval-reconciliacao', interval=300_000, n_intervals=0),
+    # Sync ao vivo cTrader (Fase 3, 2026-08-11) — mesma cadência do MT5,
+    # mas thread/flag PRÓPRIAS (ver `sincronizar_ctrader`). Sempre presente
+    # no layout mesmo com `ctrader_sync_ativo()` desligado — o callback
+    # em si é quem checa a flag antes de fazer qualquer coisa.
+    dcc.Interval(id='interval-ctrader-sync', interval=3_000, n_intervals=0),
+    # Sync ao vivo NinjaTrader (treino Apex, 2026-08-12) — mesma cadência do
+    # MT5/cTrader, thread/flag PRÓPRIAS (ver `sincronizar_ninjatrader`).
+    # Sempre presente no layout mesmo com `ninjatrader_sync_ativo()`
+    # desligado.
+    dcc.Interval(id='interval-ninjatrader-sync', interval=3_000, n_intervals=0),
 
     # =========================================================================
     # MENU LATERAL (fusão trilha+painel, 2026-08-04 — correção do Jesué
@@ -4018,7 +5852,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         dmc.AppShellHeader(
             html.Div([
                 html.Span('SUPER QUANT', style={
-                    'fontSize': '15px', 'fontWeight': '700',
+                    'fontSize': '16px', 'fontWeight': '700',
                     'fontFamily': FONTS['display'], 'color': C['gold'],
                     'letterSpacing': '0.1em',
                 }),
@@ -4061,7 +5895,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                     ),
                     dmc.PopoverDropdown(html.Div(id='conteudo-notificacoes', children=[
                         dmc.Text('Notificações', size='sm', fw=700, mb='xs'),
-                        dmc.Text('Nenhuma notificação do Quant Lab ainda.', size='xs', c=C['text2']),
+                        dmc.Text('Nenhuma pendência agora.', size='xs', c=C['text2']),
                     ], style={'minWidth': '240px'})),
                 ], position='right-start', withArrow=True),
                 # Rodapé — sessão de usuário logado (visual, sem login real
@@ -4078,6 +5912,20 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
     # CONTEÚDO PRINCIPAL
     # =========================================================================
     html.Div(id='conteudo-principal', children=[
+
+      # Overlay de transição (2026-08-06) — cobre só o conteúdo (nunca o
+      # menu lateral), mostrado por 2 clientside_callback independentes:
+      # um no clique do menu (junto do realce instantâneo da linha
+      # clicada — ver `_marcar_e_mostrar_overlay_painel` mais abaixo) e
+      # outro na troca de ativo. Duração fixa por temporizador (não há
+      # como o clientside saber com certeza QUANDO o callback pesado
+      # correspondente terminou sem replumbing invasivo — ver comentário
+      # completo nos clientside_callback) — calibrada generosa o
+      # suficiente pra cobrir o pior caso medido ao vivo, nunca some cedo
+      # demais.
+      html.Div(id='overlay-troca-conteudo', className='sq-pre-overlay', children=[
+          _marca_mini_carregamento('media'),
+      ]),
 
       # DASHBOARD (ex-Estatísticas do Diário) — nova página inicial
       # (rollout TradeZella, 2026-07-31: "Tire a aba Estatísticas de dentro
@@ -4102,13 +5950,22 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         # selecionado`) — ver docstring de `construir_hero`.
         html.Div([
             html.Div([
-                html.Button('WIN', id='btn-win', n_clicks=0,
-                            className='btn-ativo',
-                            style=_estilo_botao_ativo('WIN', 'WIN')),
-                html.Button('WDO', id='btn-wdo', n_clicks=0,
-                            className='btn-ativo',
-                            style=_estilo_botao_ativo('WDO', 'WIN')),
-            ], style={'display': 'flex', 'gap': '6px', 'marginBottom': '6px'}),
+                # Filtro por Carteira (2026-08-18) — dropdown opcional que
+                # restringe quais botões aparecem (ver
+                # `atualizar_botoes_ativo_quantlab`); sem seleção, mostra
+                # todo `_ativos_quant_lab_ordenados()` (comportamento de
+                # sempre). `w=140` mesmo padrão de largura já usado nos
+                # outros dropdowns de Carteira (Estatísticas/Histórico).
+                dmc.Select(
+                    id='quantlab-carteira', placeholder='Carteira', clearable=True, w=140,
+                    value=None, data=contas_ativos.opcoes_carteira(),
+                    style={'marginRight': '4px'},
+                ),
+                html.Div(id='botoes-ativo-quantlab', children=_botoes_ativo_quantlab(
+                    _ativos_quant_lab_ordenados(), 'WIN',
+                ), style={'display': 'flex', 'gap': '6px', 'flexWrap': 'wrap'}),
+            ], style={'display': 'flex', 'gap': '6px', 'marginBottom': '6px', 'flexWrap': 'wrap',
+                       'alignItems': 'center'}),
             html.Span(id='status-conexao', children='Inicializando...',
                       style={'fontSize': '11px', 'color': C['text2'],
                              'fontFamily': FONTS['display']}),
@@ -4118,48 +5975,83 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                              'color': C['gold']}),
             html.Br(),
             html.Span(id='status-atualizacao', children='',
-                      style={'fontSize': '10px', 'color': C['text2'],
+                      style={'fontSize': '11px', 'color': C['text2'],
                              'fontFamily': FONTS['display']}),
             html.Br(),
             # Janela de notícia (Copom/FOMC/NFP) — calendario_economico.py.
             # Registrado em 2026-07-02: não opera notícia, mas esses
             # horários distorcem a leitura de S/R (ver CHANGELOG.md).
             html.Span(id='status-calendario', children='',
-                      style={'fontSize': '10px', 'fontFamily': FONTS['display']}),
+                      style={'fontSize': '11px', 'fontFamily': FONTS['display']}),
         ], style={'marginBottom': '16px'}),
 
-        # HERO
+        # HERO — gauges + calendário econômico lado a lado (2026-08-08,
+        # pedido do Jesué: "coloque o calendário do trading view na seção
+        # hero... junto com os primeiros indicadores"). O calendário
+        # (`_bloco_calendario_tradingview`) é um card TradeZella normal
+        # (tz-card) ao lado da caixa-gradiente do Hero — não dentro dela,
+        # pra não misturar o tratamento visual especial do Hero (gradiente)
+        # com o chrome padrão de card usado no resto do app.
         html.Div([
             html.Div([
-                # Velocímetros — dinâmico, reconstruído a cada 1s
-                html.Div(id='hero-conteudo', children=[
-                    html.Div('Carregando base de dados...', style={
-                        'color': C['text2'], 'fontFamily': FONTS['body'],
-                        'fontSize': '14px', 'padding': '20px',
-                    })
-                ]),
+                html.Div([
+                    # Gauges — casca estática (reforma TradeZella Fase 3), nunca
+                    # recriada pelo tick de 1s (ver _construir_hero_gauges_estatico/
+                    # atualizar_hero_gauges_valores) — só assim o dmc.RingProgress
+                    # transiciona suave em vez de "piscar" a cada segundo.
+                    _construir_hero_gauges_estatico(),
+                    # Legendas — dinâmico, reconstruído a cada 1s (texto puro,
+                    # sem animação, reconstruir é inofensivo).
+                    html.Div(id='hero-conteudo', children=[
+                        html.Div('Carregando base de dados...', style={
+                            'color': C['text2'], 'fontFamily': FONTS['body'],
+                            'fontSize': '14px', 'padding': '20px',
+                        })
+                    ]),
+                ], style={
+                    'display': 'flex', 'alignItems': 'center',
+                    'gap': '16px', 'flexWrap': 'wrap',
+                }),
+                # Balão explicativo — estático (fora de hero-conteudo, nunca
+                # recriado pelo tick de 1s), só muda via clique num gauge
+                # (assets/hero_gauges.js + store-gauge-selecionado).
+                html.Div(_balao_explicacao_gauge('forca'), id='balao-gauge-explicacao'),
             ], style={
-                'display': 'flex', 'alignItems': 'center',
-                'gap': '16px', 'flexWrap': 'wrap',
+                # #0E0E18 era hardcoded (não fazia parte do dicionário C) — nunca
+                # acompanhava o tema, ficando escuro até no modo claro
+                # (2026-07-17, achado real no screenshot de verificação).
+                # var(--bg) é semanticamente equivalente (quase-preto no escuro,
+                # cinza claro no claro) e já theme-aware de graça.
+                'background': f'linear-gradient(135deg, {C["panel"]} 0%, {C["bg"]} 100%)',
+                'border': f'1px solid {C["border"]}',
+                'borderRadius': '14px', 'padding': '24px',
+                # 'justifyContent': 'center' — o calendário ao lado (card
+                # à parte, mais alto por natureza — tabela de eventos)
+                # deixa essa caixa mais baixa que a linha inteira; com
+                # `alignItems: 'stretch'` no pai (linha do Hero) essa caixa
+                # estica até a altura do calendário, e centralizar o
+                # conteúdo verticalmente evita sobrar um vão vazio só
+                # embaixo (revisão de UX, 2026-08-08 — testado primeiro
+                # sem centralizar, sobrava espaço vazio visível).
+                'display': 'flex', 'flexDirection': 'column', 'justifyContent': 'center',
+                'flex': '2', 'minWidth': '480px',
             }),
-            # Balão explicativo — estático (fora de hero-conteudo, nunca
-            # recriado pelo tick de 1s), só muda via clique num gauge
-            # (assets/hero_gauges.js + store-gauge-selecionado).
-            html.Div(_balao_explicacao_gauge('forca'), id='balao-gauge-explicacao'),
-        ], style={
-            # #0E0E18 era hardcoded (não fazia parte do dicionário C) — nunca
-            # acompanhava o tema, ficando escuro até no modo claro
-            # (2026-07-17, achado real no screenshot de verificação).
-            # var(--bg) é semanticamente equivalente (quase-preto no escuro,
-            # cinza claro no claro) e já theme-aware de graça.
-            'background': f'linear-gradient(135deg, {C["panel"]} 0%, {C["bg"]} 100%)',
-            'border': f'1px solid {C["border"]}',
-            'borderRadius': '14px', 'padding': '24px',
-            'marginBottom': '24px',
-        }),
+            _bloco_calendario_tradingview(),
+        ], style={'display': 'flex', 'gap': '20px', 'flexWrap': 'wrap', 'alignItems': 'stretch', 'marginBottom': '24px'}),
 
-        # MARKET VIEW
-        html.Div(id='market-view-conteudo'),
+        # NOTÍCIAS — News Impact/Próximo Evento, Reação Real de Preço,
+        # Surpresa Econômica (FRED), Mentor de IA e manchetes em destaque
+        # (FinancialJuice). Movida pra logo abaixo do Hero (2026-08-08,
+        # pedido do Jesué: "acima do market view") — antes ficava no fim
+        # do Quant Lab, abaixo até de Price Action, enterrando o alerta de
+        # risco que motivou o módulo inteiro (ver
+        # _construir_secao_mercado_externo).
+        _construir_secao_mercado_externo(),
+
+        # MARKET VIEW — casca estática (reforma TradeZella Fase 2), valores
+        # preenchidos por `atualizar_market_view_valores` via id (ver
+        # `_construir_market_view_estatico`/`calcular_market_view_valores`).
+        _construir_market_view_estatico(),
 
         # RASTREADOR DE TENDÊNCIA — 4 leituras da MME21 (Maior/Média/Menor/
         # Micro) + Tendência Atual (Modo Aprendizagem.txt, 2026-07-20; ver
@@ -4169,7 +6061,17 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         # isso fica em seção própria, logo abaixo de Market View.
         html.Div([
             secao('RASTREADOR DE TENDÊNCIA'),
-            html.Div(id='rastreador-conteudo'),
+            _construir_rastreador_estatico(),
+        ], style={'marginTop': '24px'}),
+
+        # ALINHAMENTO DE MÉDIAS — seção própria (2026-08-13, pedido do
+        # Jesué: "crie uma divisão... precisa ficar claro que são métodos
+        # diferentes"). Mesmo `secao()` que separa as outras seções do
+        # Quant Lab entre si — não é mais um card dentro de Rastreador de
+        # Tendência.
+        html.Div([
+            secao('ALINHAMENTO DE MÉDIAS'),
+            _construir_alinhamento_medias_estatico(),
         ], style={'marginTop': '24px'}),
 
         # PRICE ACTION + TRAÇADOS — uma seção só (Modo Aprendizagem.txt,
@@ -4190,12 +6092,15 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                 html.Button([_icone('tabler:pointer', tamanho=13), ' Cursor'], id='btn-tracado-cursor',
                             className='tracado-tool-btn tracado-tool-ativa',
                             **{'data-tracado-tool': 'cursor'}),
-                html.Button('— Nível S/R', id='btn-tracado-horizontal',
+                html.Button([_icone('tabler:minus', tamanho=13), ' Nível S/R'], id='btn-tracado-horizontal',
                             className='tracado-tool-btn',
                             **{'data-tracado-tool': 'horizontal'}),
-                html.Button('↗ LTA/LTB', disabled=True, title='Em breve', className='tracado-tool-btn'),
-                html.Button('▱ Canal', disabled=True, title='Em breve', className='tracado-tool-btn'),
-                html.Button('△ Figura', disabled=True, title='Em breve', className='tracado-tool-btn'),
+                html.Button([_icone('tabler:trending-up', tamanho=13), ' LTA/LTB'],
+                            disabled=True, title='Em breve', className='tracado-tool-btn'),
+                html.Button([_icone('tabler:route', tamanho=13), ' Canal'],
+                            disabled=True, title='Em breve', className='tracado-tool-btn'),
+                html.Button([_icone('tabler:triangle', tamanho=13), ' Figura'],
+                            disabled=True, title='Em breve', className='tracado-tool-btn'),
                 # Criar linha digitando o preço direto — sem precisar
                 # clicar no gráfico (Modo Aprendizagem.txt, 2026-07-20:
                 # "adicione um campo para... inserir a linha digitando o
@@ -4207,13 +6112,14 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                     step='any', style={
                         'width': '110px', 'background': C['bg'], 'border': f'1px solid {C["border"]}',
                         'borderRadius': '6px', 'padding': '6px 10px', 'color': C['text'],
-                        'fontFamily': FONTS['mono'], 'fontSize': '13px', 'marginLeft': '8px',
+                        'fontFamily': FONTS['mono'], 'fontSize': '14px', 'marginLeft': '8px',
                     },
                 ),
-                html.Button('+ Criar linha', id='btn-tracado-criar-preco', style={
+                dmc.Button([_icone('tabler:plus', tamanho=13), ' Criar linha'],
+                           id='btn-tracado-criar-preco', n_clicks=0, style={
                     'background': C['gold'], 'color': C['bg'], 'border': 'none',
                     'borderRadius': '6px', 'padding': '6px 12px', 'cursor': 'pointer',
-                    'fontSize': '12px', 'fontWeight': '700',
+                    'fontSize': '12px', 'fontWeight': '700', 'height': 'auto',
                 }),
                 html.Span(id='tracado-criar-preco-status', style={
                     'fontSize': '11px', 'color': C['text2'], 'marginLeft': '8px', 'alignSelf': 'center',
@@ -4241,7 +6147,8 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                 # store-tracado-mover, ver atualizar_estudos) e mostra o
                 # spinner por cima até o novo conteúdo chegar.
                 dcc.Loading(
-                    id='loading-estudos', type='dot', color=C['gold'],
+                    **ui.PROPS_CARREGAMENTO,
+                    id='loading-estudos', custom_spinner=_marca_mini_carregamento(),
                     children=html.Div(id='estudos-conteudo'),
                 ),
             ], style={'marginTop': '20px'}),
@@ -4257,7 +6164,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
       # pesado o Diário fique (ver
       # `C:\Users\jesue\.claude\plans\t-tulo-super-quant-eager-knuth.md`).
       html.Div(id='painel-diario', style={'display': 'none'}, children=[
-          secao('DIÁRIO DE TRADE'),
+          secao('DIÁRIO DE TRADE', id='painel-diario-titulo-texto'),
           html.Iframe(
               src='http://127.0.0.1:8053/',
               style={'width': '100%', 'height': '80vh', 'border': 'none'},
@@ -4272,7 +6179,8 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
       html.Div(id='painel-back', style={'display': 'none'}, children=[
           secao('BACKTESTING TICK A TICK'),
           dcc.Loading(
-              id='loading-backtest', type='dot', color=C['gold'],
+              **ui.PROPS_CARREGAMENTO,
+              id='loading-backtest', custom_spinner=_marca_mini_carregamento('media'),
               children=html.Div(id='backtest-conteudo'),
           ),
           dmc.Drawer(
@@ -4287,7 +6195,8 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
               transitionProps={'duration': 220, 'transition': 'slide-left'},
               overlayProps={'opacity': 0.15, 'blur': 2},
               children=dcc.Loading(
-                  id='loading-backtest-drawer', type='dot', color=C['gold'],
+                  **ui.PROPS_CARREGAMENTO,
+                  id='loading-backtest-drawer', custom_spinner=_marca_mini_carregamento(),
                   children=html.Div(id='drawer-detalhe-backtest-conteudo'),
               ),
           ),
@@ -4299,7 +6208,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           secao('CONFIGURAÇÕES'),
           html.Div([
               html.Div('Tema', style={
-                  'fontSize': '10px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
                   'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
               }),
               html.Div([
@@ -4321,7 +6230,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           # .tracado-tool-btn/.diario-estrela, ver assets/style.css).
           html.Div([
               html.Div('Modo Aprendizagem', style={
-                  'fontSize': '10px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
                   'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
               }),
               html.Div([
@@ -4351,7 +6260,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           # side de verdade, lido pelos 2 processos), não `localStorage`.
           html.Div([
               html.Div('Notificações', style={
-                  'fontSize': '10px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
                   'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
               }),
               html.Div([
@@ -4363,6 +6272,8 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                              checked=config_operacional.notificacoes_config()['pendencia_coaching'], size='sm'),
                   dmc.Switch(id='switch-notif-sinal_quantlab', label='Sinal do Quant Lab',
                              checked=config_operacional.notificacoes_config()['sinal_quantlab'], size='sm'),
+                  dmc.Switch(id='switch-notif-aviso_noticia', label='Aviso de notícia (calendário econômico)',
+                             checked=config_operacional.notificacoes_config()['aviso_noticia'], size='sm'),
               ], style={'display': 'flex', 'flexDirection': 'column', 'gap': '10px'}),
           ], style={
               'background': C['panel'], 'border': f'1px solid {C["border"]}',
@@ -4376,7 +6287,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           # constante nenhuma — só calcula e mostra o que sugeriria.
           html.Div([
               html.Div('Recalibração (ajuste fino)', style={
-                  'fontSize': '10px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
                   'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
               }),
               html.Button('Rodar recalibração', id='btn-rodar-recalibracao', n_clicks=0, style={
@@ -4391,6 +6302,39 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
               'borderRadius': '10px', 'padding': '16px 20px', 'maxWidth': '420px',
               'marginBottom': '16px',
           }),
+          # Tick histórico (Fase 2 do Replay, 2026-08-11) — substitui
+          # `python run_backtest.py --backfill-ticks[-ctrader]` rodado no
+          # terminal. WIN/WDO/XAUUSD/EURUSD já capturam tick ao vivo
+          # sozinhos (ver merge_fontes.atualizar_incremental/
+          # ctrader_sync_worker._drenar_ticks) — este botão só cobre
+          # catch-up de dias ANTIGOS (de antes dessa captura existir, ou
+          # gaps além do que o incremental já resolve sozinho). Status
+          # assíncrono (`estado['tick_backfill_status']`), lido a cada
+          # `interval-slow` — pode levar minutos, não bloqueia o resto da
+          # UI. WIN/WDO roda direto nesta thread; XAUUSD/EURUSD roda via
+          # subprocesso (`_rodar_backfill_tick_background`) — o cTrader
+          # Open API já mantém um reactor Twisted persistente rodando
+          # neste processo (sync ao vivo), que não pode ser reiniciado.
+          html.Div([
+              html.Div('Tick Histórico', style={
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
+              }),
+              html.Div(id='tick-cobertura-conteudo', children=_texto_cobertura_tick()),
+              html.Button('Buscar tick histórico', id='btn-backfill-tick-historico', n_clicks=0, style={
+                  'background': C['panel'], 'color': C['text'], 'border': f'1px solid {C["border"]}',
+                  'borderRadius': '6px', 'padding': '6px 14px', 'cursor': 'pointer', 'fontSize': '12px',
+                  'marginBottom': '10px',
+              }),
+              html.Div(id='tick-backfill-status', style={
+                  'fontSize': '12px', 'color': C['text2'], 'fontFamily': FONTS['body'],
+              }),
+          ], style={
+              'background': C['panel'], 'border': f'1px solid {C["border"]}',
+              'boxShadow': 'var(--shadow-card)',
+              'borderRadius': '10px', 'padding': '16px 20px', 'maxWidth': '480px',
+              'marginBottom': '16px',
+          }),
           # Sugestões estruturais (Fase 3.4, 2026-07-21) — painel SÓ DE
           # LEITURA (sem botão/edição nesta entrega): achados que não são
           # "mover um número dentro de limite" (ver aprendizagem.
@@ -4398,7 +6342,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           # comigo (Claude Code) numa sessão futura, nunca automática.
           html.Div([
               html.Div('Sugestões Estruturais Pendentes', style={
-                  'fontSize': '10px', 'color': C['text2'], 'textTransform': 'uppercase',
+                  'fontSize': '11px', 'color': C['text2'], 'textTransform': 'uppercase',
                   'letterSpacing': '0.08em', 'fontFamily': FONTS['display'], 'marginBottom': '10px',
               }),
               html.Div(id='sugestoes-estruturais-conteudo', children=_painel_sugestoes_estruturais()),
@@ -4409,8 +6353,60 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
           }),
       ]),
 
+      # Simulador de Performance Monte Carlo (Item 8 da priorização de gaps
+      # vs. KTrader, 2026-08-22) — ferramenta isolada: parâmetros
+      # hipotéticos digitados pelo usuário, nenhum dado real de trade
+      # entra aqui. Mesmo padrão estrutural de `painel-config` (estático,
+      # sem `estado`/lock).
+      html.Div(id='painel-simulacao-mc', style={'display': 'none'}, children=[
+          secao('SIMULADOR DE PERFORMANCE (MONTE CARLO)'),
+          html.Div([
+              html.Div(
+                  'Projeta o resultado provável de uma sequência de operações, rodando '
+                  f'{smc.N_SIMULACOES_PADRAO} cenários aleatórios com a taxa de acerto e o '
+                  'risco:retorno informados. A média de todos os cenários é a expectativa '
+                  'real — não uma previsão única.',
+                  style={'fontSize': '12px', 'color': C['text2'], 'marginBottom': '6px', 'maxWidth': '600px'},
+              ),
+              html.Div(
+                  'Por que "Monte Carlo"? É o nome padrão (finanças e estatística) para esse '
+                  'método: em vez de calcular um único número exato, ele repete o evento '
+                  'aleatório milhares de vezes — aqui, cada simulação é uma sequência inteira '
+                  'de operações sorteadas com a sua taxa de acerto — e observa a distribuição '
+                  'real dos resultados. O nome vem do cassino de Monte Carlo, referência usada '
+                  'pelos cientistas que criaram a técnica nos anos 1940: é como girar a roleta '
+                  'muitas vezes e ver a frequência dos resultados, em vez de prever um giro só.',
+                  style={'fontSize': '11px', 'color': C['text2'], 'marginBottom': '16px', 'maxWidth': '600px', 'fontStyle': 'italic'},
+              ),
+              html.Div([
+                  dmc.NumberInput(id='mc-taxa-vitoria', label='Taxa de Vitórias (%)', value=40,
+                                    min=0, max=100, decimalScale=1, hideControls=True, style={'width': '160px'}),
+                  dmc.NumberInput(id='mc-risco-retorno', label='Risco : Retorno (1:X)', value=3,
+                                    min=0.1, decimalScale=2, step=0.5, hideControls=True, style={'width': '160px'}),
+                  dmc.NumberInput(id='mc-risco-operacao', label='Risco por Operação (%)', value=2,
+                                    min=0.1, max=99, decimalScale=1, step=0.5, hideControls=True, style={'width': '160px'}),
+                  dmc.NumberInput(id='mc-n-operacoes', label='Número de Operações', value=15,
+                                    min=1, max=500, hideControls=True, style={'width': '160px'}),
+                  dmc.NumberInput(id='mc-capital-inicial', label='Capital Inicial (R$)', value=5000,
+                                    min=1, decimalScale=2, hideControls=True, style={'width': '160px'}),
+              ], style={'display': 'flex', 'gap': '12px', 'flexWrap': 'wrap', 'marginBottom': '14px'}),
+              html.Button('Rodar Simulação', id='btn-rodar-simulacao-mc', n_clicks=0, style={
+                  'background': C['gold'], 'color': C['bg'], 'border': 'none',
+                  'borderRadius': '6px', 'padding': '8px 18px', 'cursor': 'pointer',
+                  'fontSize': '12px', 'fontWeight': 700,
+              }),
+              html.Div(id='simulacao-mc-erro', style={'fontSize': '12px', 'color': C['red'], 'marginTop': '6px'}),
+          ], style={
+              'background': C['panel'], 'border': f'1px solid {C["border"]}',
+              'boxShadow': 'var(--shadow-card)',
+              'borderRadius': '10px', 'padding': '16px 20px', 'marginBottom': '16px',
+          }),
+          dcc.Loading(html.Div(id='simulacao-mc-resultado'), custom_spinner=_marca_mini_carregamento(), **ui.PROPS_CARREGAMENTO),
+      ]),
+
     ], style={
         'padding': '24px 28px',
+        'position': 'relative',
     }),
         ),
     ], id='appshell-principal', header={'height': 60}, navbar={'width': 52, 'breakpoint': 'sm'}, padding=0),
@@ -4448,7 +6444,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
             html.Div([
                 html.Span(_icone('tabler:sparkles', tamanho=14, cor=C['gold']), style={'marginRight': '4px'}),
                 html.Span('MENTOR IA', style={
-                    'fontSize': '13px', 'fontWeight': '700',
+                    'fontSize': '14px', 'fontWeight': '700',
                     'fontFamily': FONTS['display'], 'color': C['text'],
                     'letterSpacing': '0.08em',
                 }),
@@ -4472,7 +6468,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         html.Div(id='chat-historico', children=[
             html.Div([
                 html.Span('Olá, Jesué. Estou monitorando o mercado.',
-                          style={'color': C['text2'], 'fontSize': '13px',
+                          style={'color': C['text2'], 'fontSize': '14px',
                                  'fontFamily': FONTS['body']}),
             ], style={'padding': '8px 4px'}),
         ], style={
@@ -4488,7 +6484,8 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         # Dummy para scroll + loading
         html.Div(id='scroll-dummy', style={'display': 'none'}),
         dcc.Loading(
-            id='chat-loading', type='dot', color=C['gold'],
+            **ui.PROPS_CARREGAMENTO,
+            id='chat-loading', custom_spinner=_marca_mini_carregamento(),
             style={'position': 'absolute', 'bottom': '80px',
                    'left': '50%', 'transform': 'translateX(-50%)',
                    'zIndex': '10'},
@@ -4509,7 +6506,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                 options=ai_analyst.opcoes_modelo(),
                 value='openrouter-auto',
                 clearable=False, searchable=False,
-                style={'fontFamily': FONTS['body'], 'fontSize': '10px', 'width': '200px'},
+                style={'fontFamily': FONTS['body'], 'fontSize': '11px', 'width': '200px'},
             ),
         ], style={
             'padding': '2px 12px', 'height': '20px',
@@ -4537,7 +6534,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
                     'padding': '10px 14px',
                     'color': C['text'],
                     'fontFamily': FONTS['body'],
-                    'fontSize': '13px',
+                    'fontSize': '14px',
                     'lineHeight': '1.4',
                     'outline': 'none',
                     'resize': 'none',
@@ -4566,7 +6563,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
         # Status — altura fixa 28px
         html.Div(id='chat-status', children='',
                  style={
-                     'fontSize': '10px', 'color': C['text2'],
+                     'fontSize': '11px', 'color': C['text2'],
                      'fontFamily': FONTS['mono'],
                      'padding': '4px 16px',
                      'height': '28px',
@@ -4590,7 +6587,7 @@ app.layout = dmc.MantineProvider(id='mantine-provider-dashboard', defaultColorSc
     # Rodapé
     html.Div([
         html.Span('SUPER QUANT · ANTICOVARDIA', style={
-            'fontSize': '10px', 'color': C['text2'],
+            'fontSize': '11px', 'color': C['text2'],
             'fontFamily': FONTS['display'], 'letterSpacing': '0.08em',
         }),
     ], style={
@@ -4692,6 +6689,12 @@ def _grid_backtest(linhas: list) -> dag.AgGrid:
         dashGridOptions={'domLayout': 'autoHeight', 'pagination': True, 'paginationPageSize': 20,
                           'paginationPageSizeSelector': [10, 20, 50, 100]},
         style={'width': '100%'},
+        # ATENCAO (verificado ao vivo 2026-08-26): esta classe e INERTE. O AG
+        # Grid 33+ roda a Theming API e ignora as classes `ag-theme-*` legadas
+        # — o grid rodava no Quartz claro (IBM Plex Sans, acento #2196f3) nos
+        # DOIS temas. Quem tematiza de verdade agora sao as variaveis --ag-*
+        # geradas por `design_tokens.css_tokens()` e injetadas no <head>.
+        # Se o grid aparecer com a cor errada, o conserto e LA, nao aqui.
         className='ag-theme-alpine',
     )
 
@@ -4724,7 +6727,7 @@ def carregar_backtest(aba_ativa):
 def _linha_veredito(label: str, valor) -> html.Div:
     return html.Div([
         html.Span(label, style={'color': C['text2'], 'fontSize': '12px'}),
-        html.Span(str(valor), style={'fontFamily': FONTS['mono'], 'fontSize': '13px', 'fontWeight': 600}),
+        html.Span(str(valor), style={'fontFamily': FONTS['mono'], 'fontSize': '14px', 'fontWeight': 600}),
     ], style={'display': 'flex', 'justifyContent': 'space-between', 'padding': '6px 0',
               'borderBottom': f'1px solid {C["border"]}'})
 
@@ -4853,7 +6856,20 @@ def _conteudo_detalhe_backtest(id_trade: int) -> tuple:
                 'fontSize': '12px', 'fontWeight': 700,
             }),
         ], style={'display': 'flex', 'alignItems': 'center', 'marginBottom': '10px'}),
-        html.Div(id='backtest-sim-resultado', style={'fontSize': '13px', 'fontFamily': FONTS['mono']}),
+        html.Div(id='backtest-sim-resultado', style={'fontSize': '14px', 'fontFamily': FONTS['mono']}),
+        # Item J da Fase 2 vs. KTrader (2026-08-24) — leitura por IA da
+        # simulação "e se" acima, mesmo hub `ai_analyst._despachar_para_
+        # modelo` do Mentor de IA principal. Recalcula a simulação de novo
+        # (barato — só tick de 1 trade, já rápido em "Simular" acima) em
+        # vez de guardar o resultado num Store — evita depender de estado
+        # entre callbacks separados.
+        html.Button('Analisar com IA', id='backtest-ia-btn', n_clicks=0, style={
+            'background': 'transparent', 'color': C['gold'], 'border': f'1px solid {C["gold"]}',
+            'borderRadius': '6px', 'padding': '6px 14px', 'cursor': 'pointer',
+            'fontSize': '12px', 'fontWeight': 700, 'marginTop': '10px',
+        }),
+        dcc.Loading(html.Div(id='backtest-ia-resultado', style={'fontSize': '12px', 'marginTop': '8px', 'maxWidth': '600px'}),
+                    custom_spinner=_marca_mini_carregamento()),
     ])))
 
     janela_grafico = ticks[
@@ -4997,6 +7013,68 @@ def simular_backtest(n_clicks, stop_pontos, alvo_pontos, id_trade):
             f"em {resultado['datetime_saida']} — resultado: {resultado['resultado_pontos']:+.0f} pts")
 
 
+@app.callback(
+    Output('backtest-ia-resultado', 'children'),
+    Input('backtest-ia-btn', 'n_clicks'),
+    State('backtest-sim-stop', 'value'),
+    State('backtest-sim-alvo', 'value'),
+    State('store-backtest-id-trade', 'data'),
+    prevent_initial_call=True,
+)
+def analisar_backtest_ia(n_clicks, stop_pontos, alvo_pontos, id_trade):
+    """Item J da Fase 2 vs. KTrader (2026-08-24) — leitura por IA da
+    simulação "e se". Recalcula a simulação (mesma chamada de
+    `simular_backtest` acima — barato, só tick de 1 trade) em vez de
+    depender do texto já renderizado, pra sempre mandar pro
+    `ai_analyst.gerar_analise_backtest` os números crus, não uma string
+    formatada pra humano."""
+    if not n_clicks or not stop_pontos or id_trade is None:
+        return no_update
+    try:
+        mt5_loader.conectar()
+        alinhamento = backtest.alinhar_trade_tick(int(id_trade))
+    except Exception as e:
+        return f"Falha ao consultar o MT5: {e}"
+    finally:
+        try:
+            mt5_loader.desconectar()
+        except Exception:
+            pass
+    if alinhamento is None:
+        return "Trade não encontrado."
+    ticks = backtest.carregar_tick_para_trade(alinhamento)
+    if ticks is None:
+        return "Tick do dia não disponível."
+
+    stop_f, alvo_f = float(stop_pontos), (float(alvo_pontos) if alvo_pontos else None)
+    resultado_sim = backtest.simular_stop_alternativo(
+        ticks, alinhamento['datetime_entrada'], alinhamento['preco_entrada'],
+        alinhamento['tipo_operacao'], stop_f, alvo_f,
+    )
+    if resultado_sim.get('saida') is None:
+        return resultado_sim.get('motivo', 'Sem dado suficiente pra simular.')
+
+    trades = dt.listar_trades()
+    linha_trade = trades[trades['id_trade'] == int(id_trade)]
+    real = linha_trade.iloc[0] if not linha_trade.empty else None
+    contexto_trade = (
+        f"Ativo: {alinhamento['ativo']}, direção: {alinhamento['tipo_operacao']}, "
+        f"entrada @ {alinhamento['preco_entrada']:.0f}. "
+        + (f"Resultado real: {real['tipo_saida']}, {real['resultado_pontos']:+.0f} pts "
+           f"(stop real: {real.get('stop_pontos')}, alvo real: {real.get('alvo_pontos')})."
+           if real is not None else "Dado do trade real não encontrado.")
+    )
+    resultado_texto = (
+        f"Stop simulado: {stop_f} pts, alvo simulado: {alvo_f if alvo_f is not None else 'não informado'}. "
+        f"Saída simulada: {resultado_sim['saida']} @ {resultado_sim['preco_saida']:.0f} "
+        f"em {resultado_sim['datetime_saida']} — resultado: {resultado_sim['resultado_pontos']:+.0f} pts."
+    )
+    resposta = ai_analyst.gerar_analise_backtest(int(id_trade), contexto_trade, resultado_texto, stop_f, alvo_f)
+    if resposta.get('erro'):
+        return resposta['erro']
+    return dcc.Markdown(resposta.get('texto', ''), style={'fontSize': '12px'})
+
+
 app.clientside_callback(
     # try/catch é proposital — achado real 2026-08-04: uma exceção aqui
     # dentro (ex.: LightweightCharts lançando por qualquer motivo) parecia
@@ -5072,6 +7150,7 @@ app.clientside_callback(
     function(candles, ativo) {
         var c = window.SQ_CHART;
         if (c && c.atualizarCandlesCompletos) c.atualizarCandlesCompletos(candles, ativo);
+        if (c && c.atualizarAlinhamentoCandles) c.atualizarAlinhamentoCandles(candles, ativo);
         return '';
     }
     """,
@@ -5104,19 +7183,62 @@ app.clientside_callback(
 # pra atualização em tempo real, muito mais barato que reconstruir o
 # gráfico inteiro a cada tick. Atualiza as 2 séries (mesmo motivo do
 # setData acima).
+#
+# Bug real 2026-08-15 (hard test, achado no console: "Cannot update oldest
+# data" ao trocar de ativo no Quant Lab): faltava aqui a MESMA checagem de
+# `ativo` que `desenharNiveisSR`/`atualizarMME21Live` já fazem (ver
+# comentário em `atualizar_dashboard` sobre `niveis_sr`) — sem ela, uma
+# resposta atrasada do tick de 1s de um ativo anterior (`threaded=True`,
+# ordem de chegada não garantida) chegava DEPOIS da troca de ativo já ter
+# recarregado a série via `setData()`, e o `.update()` com o timestamp
+# antigo era rejeitado pela lib. `candle_live` agora vem como
+# `{ativo, candle}` (`dashboard.py::atualizar_dashboard`).
 app.clientside_callback(
     """
-    function(candle) {
+    function(payload, ativoAtual) {
         var c = window.SQ_CHART;
-        if (c && candle) {
+        if (!payload || !c) return '';
+        if (ativoAtual && payload.ativo && payload.ativo !== ativoAtual) return '';
+        var candle = payload.candle;
+        if (candle) {
             if (c.series) c.series.update(candle);
             if (c.tracadosSeries) c.tracadosSeries.update(candle);
+            if (c.atualizarAlinhamentoCandleLive) c.atualizarAlinhamentoCandleLive(candle);
         }
         return '';
     }
     """,
     Output('scroll-dummy', 'children', allow_duplicate=True),
     Input('store-candle-grafico-live', 'data'),
+    State('store-ativo', 'data'),
+    prevent_initial_call=True,
+)
+
+# Alinhamento de Médias (2026-08-12) — gráfico dedicado
+# (lw-chart-alinhamento), instância própria (pedido do Jesué: "merece um
+# gráfico exclusivo"). Candles reaproveitam store-candles-grafico — mas a
+# atualização em si é feita DENTRO do clientside_callback de
+# atualizarCandlesCompletos acima (ver comentário lá), NÃO como uma
+# segunda callback separada aqui: um bug real encontrado 2026-08-13 —
+# registrar um SEGUNDO app.clientside_callback com o MESMO (Output, Input,
+# State) exato (scroll-dummy/store-candles-grafico/store-ativo) faz o
+# navegador só disparar o ÚLTIMO registrado, calando silenciosamente o
+# primeiro (o Price Action/Traçados parou de receber candles inteiramente).
+# Só o histórico das 5 MÉDIAS (store-alinhamento-medias-serie, Input
+# exclusivo, sem colisão) continua como callback própria.
+
+# Alinhamento de Médias — as 5 médias (histórico completo, setData, cadência de 30s).
+app.clientside_callback(
+    """
+    function(payload, ativoAtual) {
+        var c = window.SQ_CHART;
+        if (c && c.atualizarAlinhamentoMedias) c.atualizarAlinhamentoMedias(payload, ativoAtual);
+        return '';
+    }
+    """,
+    Output('scroll-dummy', 'children', allow_duplicate=True),
+    Input('store-alinhamento-medias-serie', 'data'),
+    State('store-ativo', 'data'),
     prevent_initial_call=True,
 )
 
@@ -5297,7 +7419,7 @@ def _registrar_switch_notificacao(chave: str):
     _callback.__name__ = f'alternar_notificacao_{chave}'
 
 
-for _chave_notif in ('posicao_aberta', 'pendencia_diario', 'pendencia_coaching', 'sinal_quantlab'):
+for _chave_notif in ('posicao_aberta', 'pendencia_diario', 'pendencia_coaching', 'sinal_quantlab', 'aviso_noticia'):
     _registrar_switch_notificacao(_chave_notif)
 
 
@@ -5318,35 +7440,140 @@ def rodar_recalibracao_callback(n_clicks):
                          style={'fontSize': '12px', 'color': C['red'], 'display': 'flex', 'alignItems': 'center', 'gap': '4px'})
     return _texto_log_recalibracao()
 
+
+@app.callback(
+    Output('btn-backfill-tick-historico', 'children'),
+    Input('btn-backfill-tick-historico', 'n_clicks'),
+    prevent_initial_call=True,
+)
+def iniciar_backfill_tick_historico(n_clicks):
+    """Botão "Buscar tick histórico" (Fase 2 do Replay, 2026-08-11) —
+    dispara em thread própria (`threading.Thread(daemon=True)`, mesmo
+    padrão assíncrono de `carregar_bases`, NÃO o síncrono da Recalibração
+    — isso pode levar minutos). Só atualiza o `children` do PRÓPRIO botão
+    (nunca o recria) — mesma disciplina de sempre contra resetar
+    `n_clicks`. Ignora clique duplo enquanto já está rodando."""
+    if not n_clicks:
+        return no_update
+    with lock:
+        ja_rodando = estado['tick_backfill_rodando']
+    if ja_rodando:
+        return no_update
+    threading.Thread(target=_rodar_backfill_tick_background, daemon=True).start()
+    return 'Rodando...'
+
+
+@app.callback(
+    Output('tick-backfill-status', 'children'),
+    Output('tick-cobertura-conteudo', 'children'),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_status_backfill_tick(_n, aba_ativa):
+    """Poll leve (30s, granularidade suficiente pra um job de minutos) do
+    status do backfill manual + cobertura atual em disco — cobertura
+    também reflete a captura ao vivo (merge_fontes.atualizar_incremental),
+    não só o backfill manual.
+
+    Gate por `aba_ativa` (2026-08-19, auditoria dos 10 callbacks de
+    `interval-slow` que faltava fazer desde o fix dos 4 de `interval-live`)
+    — `tick-backfill-status`/`tick-cobertura-conteudo` só existem dentro de
+    Configurações; sem isso, `_texto_cobertura_tick` (stat de arquivo por
+    ativo) rodava a cada 30s pra sempre, em qualquer painel."""
+    if aba_ativa != 'config':
+        return no_update, no_update
+    return _texto_status_backfill_tick(), _texto_cobertura_tick()
+
+
 @app.callback(
     Output('store-ativo', 'data'),
-    Input('btn-win', 'n_clicks'),
-    Input('btn-wdo', 'n_clicks'),
+    Input({'type': 'btn-ativo-quantlab', 'index': ALL}, 'n_clicks'),
     State('store-ativo', 'data'),
     prevent_initial_call=True,
 )
-def selecionar_ativo(n_win, n_wdo, ativo_atual):
-    ctx = callback_context
-    if not ctx.triggered:
+def selecionar_ativo(n_clicks_lista, ativo_atual):
+    """Filtro por Carteira (2026-08-18) — generalizado de 4 `Input`s fixos
+    (`btn-win`/`btn-wdo`/`btn-xauusd`/`btn-eurusd`) pra `ALL` sobre o id
+    pattern-matching `{'type': 'btn-ativo-quantlab', 'index': ativo}` —
+    suporta N botões (o catálogo inteiro, ou o subconjunto restrito por
+    Carteira). `triggered_id['index']` é o próprio nome do ativo, direto,
+    sem precisar de mapa string→ativo (mesmo padrão já usado em
+    `diario_app_classico.py` pra ids pattern-matching)."""
+    triggered = callback_context.triggered_id
+    if not triggered or not isinstance(triggered, dict):
         return ativo_atual
-    botao = ctx.triggered[0]['prop_id'].split('.')[0]
-    mapa = {'btn-win': 'WIN', 'btn-wdo': 'WDO'}
-    return mapa.get(botao, ativo_atual)
+    return triggered.get('index', ativo_atual)
 
 
 @app.callback(
-    Output('btn-win', 'style'),
-    Output('btn-wdo', 'style'),
-    Input('store-ativo', 'data'),
+    Output('botoes-ativo-quantlab', 'children'),
+    Input('quantlab-carteira', 'value'),
+    State('store-ativo', 'data'),
 )
-def atualizar_estilo_ativo_selecionado(ativo):
+def atualizar_botoes_ativo_quantlab(carteira_id, ativo_atual):
+    """Filtro por Carteira (2026-08-18) — regenera o conjunto de botões
+    restrito aos ativos da Carteira selecionada; sem seleção, volta ao
+    catálogo inteiro (`_ativos_quant_lab_ordenados()`, comportamento de
+    sempre). Só dispara na troca do dropdown de Carteira, nunca no clique
+    de um botão de ativo — não é o padrão perigoso de recriar um
+    componente a partir de seu próprio clique (ver docstring de
+    `_botoes_ativo_quantlab`)."""
+    if carteira_id is None:
+        ativos = _ativos_quant_lab_ordenados()
+    else:
+        df = contas_ativos.listar_carteiras()
+        linha = df[df['id'] == int(carteira_id)]
+        ativos_carteira = list(linha.iloc[0]['ativos']) if not linha.empty else []
+        ativos = _ativos_quant_lab_ordenados(ativos_carteira)
+    return _botoes_ativo_quantlab(ativos, ativo_atual)
+
+
+# Overlay de transição na troca de ativo (2026-08-06, mesmo pedido do
+# menu) — cobre a cadeia pesada disparada por `store-ativo`
+# (`atualizar_dashboard` recalculando hero/market-view/price-action a
+# partir do zero, mais candles/traçados/MME21 completos, ver investigação
+# que motivou isto). Duração fixa (1,4s) em vez de detectar o fim real do
+# callback: `atualizar_dashboard` também é re-executado a cada
+# `interval-live` (tick automático), então um `dcc.Loading`/`target_
+# components` amarrado direto nas suas saídas piscaria a cada poucos
+# segundos, sempre — o gatilho aqui é só `store-ativo`, nunca o interval,
+# então o overlay só aparece quando é de fato uma troca manual. 1,4s foi
+# calibrado contra o tempo real medido ao vivo (~200-300ms por request,
+# várias requests encadeadas) com margem de sobra.
+app.clientside_callback(
+    """
+    function(ativo) {
+        var overlay = document.getElementById('overlay-troca-conteudo');
+        if (overlay) {
+            overlay.classList.add('sq-pre-overlay--visivel');
+            clearTimeout(window.__sqOverlayAtivoTimer);
+            window.__sqOverlayAtivoTimer = setTimeout(function () {
+                overlay.classList.remove('sq-pre-overlay--visivel');
+            }, 1400);
+        }
+        return '';
+    }
+    """,
+    Output('overlay-troca-ativo-dummy', 'data'),
+    Input('store-ativo', 'data'),
+    prevent_initial_call=True,
+)
+
+
+@app.callback(
+    Output({'type': 'btn-ativo-quantlab', 'index': ALL}, 'style'),
+    Input('store-ativo', 'data'),
+    State({'type': 'btn-ativo-quantlab', 'index': ALL}, 'id'),
+)
+def atualizar_estilo_ativo_selecionado(ativo, ids_botoes):
     """Só troca a cor do botão ativo — dispara apenas quando `store-ativo`
     muda (clique real), nunca a cada tick de 1s. Mantém os `html.Button`
-    estáticos intactos (nunca recriados), preservando `n_clicks` no browser."""
-    return (
-        _estilo_botao_ativo('WIN', ativo),
-        _estilo_botao_ativo('WDO', ativo),
-    )
+    intactos (nunca recriados por ESTE callback), preservando `n_clicks`
+    no browser. Generalizado (2026-08-18) pra `ALL` sobre o id pattern-
+    matching — o `State` de `id` dá a lista de ativos ATUALMENTE
+    renderizados (pode ser o catálogo inteiro ou um subconjunto restrito
+    por Carteira), na mesma ordem que o Dash espera de volta no `Output`."""
+    return [_estilo_botao_ativo(id_botao['index'], ativo) for id_botao in ids_botoes]
 
 
 @app.callback(
@@ -5372,10 +7599,37 @@ def renderizar_balao_gauge(gauge_selecionado, ativo):
 @app.callback(
     Output('store-candle-atual', 'data'),
     Input('interval-live', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
     State('store-ativo', 'data'),
 )
-def atualizar_candle_atual(n, ativo):
-    """Callback rápido (1s): busca só o candle atual do MT5 para atualização em tempo real."""
+def atualizar_candle_atual(n, aba_ativa, ativo):
+    """Callback rápido (1s): busca só o candle atual do MT5 para atualização em tempo real.
+
+    Bug real 2026-08-15 (hard test — navegação "não fluida"): este e mais
+    3 callbacks (`atualizar_dashboard`, `atualizar_hero_gauges_valores`,
+    `atualizar_market_view_rastreador_valores`) disparavam via
+    `interval-live` (1s) SEM NENHUMA checagem de painel visível — cada um
+    fazia leitura/recálculo sobre os DataFrames WIN/WDO inteiros (+ 1
+    chamada real ao MT5 aqui) A CADA SEGUNDO, PRA SEMPRE, mesmo com o
+    usuário em Posição/Diário/Backtesting olhando pra outra tela — todo
+    esse trabalho só alimenta conteúdo que vive dentro de `painel-
+    quantlab` (`store-candle-atual` só é lido por `atualizar_dashboard`,
+    confirmado via grep). Medido: qualquer troca de painel nativo
+    (Quant Lab/Backtesting/Configurações) custava ~1.8-2.1s de forma
+    uniforme, independente do tamanho do conteúdo de cada painel —
+    sintoma clássico de contenção de GIL/thread num servidor de
+    desenvolvimento single-process (`threaded=True`, não multi-worker)
+    disputado por um fluxo constante de trabalho em segundo plano sem
+    relação com o clique do usuário. Corrigido gateando pelo painel ativo
+    (`store-aba-ativa` como Input, não State — dispara na hora ao entrar
+    no Quant Lab, não espera até 1s do próximo tick) — só faz o trabalho
+    de verdade quando `aba_ativa == 'lab'`, devolve `no_update` no resto
+    do tempo. Comportamento observável dentro do Quant Lab é idêntico
+    (mesmo tick de 1s enquanto visível); fora dele, o conteúdo
+    simplesmente para de ser recalculado, exatamente como já acontece
+    hoje pra qualquer outro painel escondido."""
+    if aba_ativa != 'lab':
+        return no_update
     with lock:
         bases = estado['bases']
 
@@ -5386,17 +7640,31 @@ def atualizar_candle_atual(n, ativo):
     ultimo = df.iloc[-1]
     atr = float(ultimo.get('atr', 0) or 0)
 
-    # Tenta buscar tick atual do MT5 para preço em tempo real
+    # Tenta buscar tick atual do MT5 (WIN/WDO) ou cotação ao vivo da
+    # cTrader (XAUUSD/EURUSD) — bug real corrigido (Fase 4, 2026-08-11):
+    # antes disso o `else` caía sempre no ticker do WDO pra QUALQUER ativo
+    # que não fosse literalmente 'WIN', injetando preço de WDO na tela de
+    # XAUUSD/EURUSD.
     preco_atual = float(ultimo['close'])
-    try:
-        if MT5_OK:
-            ticker = estado.get('contrato_win') if ativo == 'WIN' else estado.get('contrato_wdo')
-            if ticker and ticker != '—':
-                tick = mt5.symbol_info_tick(ticker)
-                if tick:
-                    preco_atual = tick.last or tick.bid or preco_atual
-    except Exception:
-        pass
+    if ativo in contas_ativos.ativos_motor():
+        try:
+            if MT5_OK:
+                ticker = estado.get('contrato_win') if ativo == 'WIN' else estado.get('contrato_wdo')
+                if ticker and ticker != '—':
+                    tick = mt5.symbol_info_tick(ticker)
+                    if tick:
+                        preco_atual = tick.last or tick.bid or preco_atual
+        except Exception:
+            pass
+    elif ativo in contas_ativos.ativos_por_corretora("cTrader"):
+        with lock:
+            cotacao = estado['ultimo_preco_ctrader'].get(ativo)
+        if cotacao:
+            # bid é o preço "recebível" ao vender — mais próximo do que o
+            # candle fechado já mostra do que o ask; sem cotação ainda
+            # (sync desligado ou conexão não subiu), fica no close do
+            # último candle, igual sempre foi o fallback aqui.
+            preco_atual = cotacao.get('bid') or cotacao.get('ask') or preco_atual
 
     # `or 0` não pega NaN (NaN é truthy em Python) — se o candle mais
     # recente ainda não tiver essa feature calculada, int(NaN) levantaria
@@ -5498,6 +7766,279 @@ def sincronizar_posicoes(n):
     return ''
 
 
+def _sincronizar_ninjatrader_background() -> None:
+    """Roda em thread separada por tick (mesmo padrão de
+    `_sincronizar_posicoes_background`; o equivalente cTrader vive em
+    `ctrader_sync_worker._sincronizar_ciclo`, processo separado desde
+    2026-08-18).
+
+    Gerenciamento de Contas e Carteiras (2026-08-14) — itera TODAS as
+    contas NinjaTrader ativas (`contas_ativos.contas_ativas_por_
+    corretora("NinjaTrader")`, hoje sempre 1: `ninjatrader_sim101`),
+    chamando `_sincronizar_uma_conta_ninjatrader` pra cada uma — a
+    estrutura de loop-sobre-N fica pronta pra quando existir uma 2ª
+    conta (ex: "NinjaTrader Apex Real", quando a Apex aprovar), sem
+    precisar mexer aqui de novo. Com 1 conta só, comportamento idêntico
+    a antes."""
+    with lock:
+        estado['sincronizando_ninjatrader'] = True
+    try:
+        contas_nt = contas_ativos.contas_ativas_por_corretora("NinjaTrader")
+        for _, linha_conta in contas_nt.iterrows():
+            _sincronizar_uma_conta_ninjatrader(linha_conta)
+    finally:
+        with lock:
+            estado['sincronizando_ninjatrader'] = False
+
+
+def _sincronizar_uma_conta_ninjatrader(linha_conta) -> None:
+    """Corpo do ciclo de sync pra UMA conta NinjaTrader — extraído de
+    `_sincronizar_ninjatrader_background` (que hoje itera 1 conta só,
+    mas a função em si não sabe/não precisa saber disso).
+
+    A ATI é síncrona, sem push de evento (ver `ninjatrader_loader.py`) —
+    cada ciclo RE-CONSULTA do zero a watchlist DESTA conta
+    (`contas_ativos.ativos_da_conta(linha_conta['id'])` — união dos
+    `ativos` de toda Carteira que aponta pra ela, substitui a antiga
+    watchlist global única `cfg.ATIVOS_NINJATRADER`) via `posicao_
+    aberta()` e resolve fechamento (parcial ou total) comparando
+    `RealizedPnL(conta)`/`Orders(conta)` contra o que o ciclo ANTERIOR já
+    sabia — agora indexado por `slug` da conta em `estado['ninjatrader_
+    pedidos_conhecidos']`/`'ninjatrader_pnl_realizado_anterior']` (dicts,
+    não mais escalares — cada conta tem seu próprio estado de
+    correlação, nunca cruza dado entre contas) — mecanismo validado ao
+    vivo nesta sessão contra um fechamento parcial real (bracket order,
+    1 de 2 contratos cobertos por alvo).
+
+    Mesma cautela do equivalente cTrader (BUG REAL
+    2026-08-13, cTrader — posição travada em `aberta` porque o estado
+    perecível usado pra detectar fechamento avançava mesmo quando a
+    persistência falhava): só avança o estado desta conta depois de
+    CONFIRMAR que `sincronizar_posicoes_ninjatrader` persistiu — e, além
+    disso, só se o fechamento em si foi de fato resolvido (preço
+    encontrado); um delta de `RealizedPnL` que não achou a ordem
+    correspondente ainda NÃO avança a baseline, pra tentar de novo no
+    próximo ciclo em vez de perder o dinheiro silenciosamente.
+
+    LIMITAÇÃO CONHECIDA: correlacionar "qual instrumento fechou" a partir
+    de um delta de `RealizedPnL(conta)` (a ATI não expõe o instrumento de
+    uma ordem) só é seguro enquanto a watchlist DESTA conta tiver
+    exatamente 1 entrada — com 2+ instrumentos simultâneos na MESMA
+    conta a atribuição ficaria ambígua, por isso o bloco abaixo recusa
+    resolver fechamento nesse caso (loga e segue, tenta de novo no
+    próximo ciclo). Note que isso é por CONTA agora, não mais global —
+    2 contas com 1 instrumento cada continuam seguras, mesmo que a soma
+    dê 2+ instrumentos no total.
+
+    BUG REAL 2026-08-14 (posição MNQ real travada em `aberta` pra sempre,
+    mesma classe do bug do cTrader acima mas causa raiz DIFERENTE): a
+    ordem de saída pode ficar `Filled` na ATI ANTES de `RealizedPnL(conta)`
+    assentar o novo valor (lag de liquidação real observado ao vivo) — no
+    ciclo em que isso acontece, `delta_pnl` ainda é 0 e a correlação nem
+    roda, mas o código antigo marcava a ordem como "conhecida" de
+    qualquer forma. No ciclo seguinte, quando o PnL finalmente atualiza,
+    a ordem de fechamento já não é mais "nova" — a correlação nunca mais
+    encontra preço nenhum, perdendo o fechamento pra sempre e de forma
+    silenciosa (sem erro no log). Corrigido: só "esquece"
+    `pedidos_novos_ids` quando de fato tentamos correlacionar
+    (`tentou_resolver_fechamento`) ou na 1ª rodada do processo
+    (`primeira_rodada`, sem baseline de PnL ainda) — nos demais ciclos com
+    delta zero, deixa tudo pendente pro próximo ciclo. Posição real
+    travada (ticket sintético 1786675507, MNQ 09-26, long 30173.75→
+    30161.25, -US$25.00) recuperada manualmente chamando
+    `sincronizar_posicoes_ninjatrader` direto com o preço/PnL reais da
+    corretora, mesmo padrão já usado na recuperação do incidente cTrader."""
+    conta = linha_conta['identificador_login']
+    conta_slug = linha_conta['slug']
+    watchlist = contas_ativos.ativos_da_conta(int(linha_conta['id']))
+    if not watchlist:
+        # Conta ativa sem nenhuma Carteira/ativo cadastrado — nada a
+        # consultar ainda (ex: conta recém-criada pela UI, antes do
+        # Jesué montar a Carteira dela). Não é erro, só não há o que fazer.
+        return
+
+    try:
+        posicoes_atuais = {}
+        # `estado_posicao` distingue "confirmado sem posição" de "não
+        # consegui ler" — distinção que `posicao_aberta` NÃO fazia e que é
+        # a base da rede de segurança contra posição órfã (2026-08-24, 4º
+        # incidente; ver docstring de `sincronizar_posicoes_ninjatrader`).
+        estados_por_ativo = {}
+        for ativo in watchlist:
+            est, pos = ninjatrader_loader.estado_posicao(ativo, conta)
+            estados_por_ativo[ativo] = est
+            if pos is not None:
+                posicoes_atuais[ativo] = pos
+        saldo = ninjatrader_loader.saldo_conta(conta)
+        pnl_atual = ninjatrader_loader.pnl_realizado(conta)
+        pedidos = ninjatrader_loader.pedidos_conta(conta)
+    except Exception:
+        log_sync_posicoes.exception(f'Falha ao ler dados da ATI NinjaTrader (conta {conta_slug})')
+        return
+
+    # Só tratamos "achatado" como VERDADE com conectividade comprovada por
+    # outra via: `MarketPosition` devolve 0 sem erro também pra instrumento/
+    # conta inexistente (verificado ao vivo 2026-08-24), então 0 sozinho não
+    # prova que a consulta foi válida. `saldo is not None` prova que a ATI
+    # respondeu de verdade nesta rodada.
+    conectividade_ok = saldo is not None
+    flat_confirmado = {
+        ativo for ativo, est in estados_por_ativo.items()
+        if conectividade_ok and est == ninjatrader_loader.ESTADO_POSICAO_ACHATADA
+    }
+
+    # Detecção automática de conta real/simulador (Gerenciamento de
+    # Contas, 2026-08-14) — heurística de nome (ver docstring de
+    # `tipo_conta_por_nome`), por isso `forcar_tipo_conta=False`: só
+    # define o tipo na criação da linha, nunca sobrescreve uma correção
+    # manual futura do Jesué pela UI. `desativar_irmas=False` (bug real
+    # corrigido 2026-08-20, ver docstring de `resolver_ou_registrar_
+    # conta_ativa`): diferente de MT5/cTrader, a ATI do NinjaTrader
+    # consulta N contas simultâneas na MESMA conexão (ex: Sim101 de
+    # treino + conta de mesa proprietária coexistindo) — deixar o
+    # default `desativar_irmas=True` fazia cada conta do loop desativar
+    # a outra a cada ciclo.
+    try:
+        contas_ativos.resolver_ou_registrar_conta_ativa(
+            corretora="NinjaTrader",
+            identificador_login=conta,
+            tipo_conta_detectado=ninjatrader_loader.tipo_conta_por_nome(conta),
+            tipo_execucao=contas_ativos.TIPO_EXECUCAO_NETTING,
+            nome_exibicao_sugerido=f"NinjaTrader {conta}",
+            forcar_tipo_conta=False,
+            desativar_irmas=False,
+        )
+    except Exception:
+        log_sync_posicoes.exception(f'Falha ao detectar tipo de conta NinjaTrader (conta {conta_slug})')
+
+    with lock:
+        pedidos_conhecidos = set(estado['ninjatrader_pedidos_conhecidos'].get(conta_slug, set()))
+        pnl_anterior = estado['ninjatrader_pnl_realizado_anterior'].get(conta_slug)
+
+    primeira_rodada = pnl_anterior is None
+    pedidos_novos_ids = (set(pedidos) - pedidos_conhecidos) if pedidos is not None else set()
+
+    delta_pnl = 0.0
+    if pnl_anterior is not None and pnl_atual is not None:
+        delta_pnl = pnl_atual - pnl_anterior
+
+    fechamentos_novos = []
+    pnl_nao_resolvido = abs(delta_pnl) > 1e-9
+    # `tentou_resolver_fechamento` marca se ESTE ciclo de fato rodou a
+    # correlação abaixo (delta != 0 no início do ciclo) — usado só pra
+    # decidir se é seguro "esquecer" `pedidos_novos_ids` mais abaixo.
+    tentou_resolver_fechamento = pnl_nao_resolvido
+    if pnl_nao_resolvido and len(watchlist) == 1:
+        preco_saida = None
+        # BUG REAL corrigido 2026-08-24: iterava `pedidos_novos_ids` (um
+        # SET, ordem arbitrária) e parava no PRIMEIRO `Filled`. A ordem de
+        # ENTRADA também é `Filled` e permanece "nova" de propósito (fix de
+        # 2026-08-14), então o preço de ENTRADA podia ser gravado como
+        # preço de SAÍDA — silenciosamente, com o trade fechando por um
+        # resultado errado. O fill que fecha é sempre o MAIS RECENTE: ids
+        # da ATI são sequenciais crescentes (verificado contra 2 trades
+        # reais consecutivos da conta Tradeify).
+        def _chave_ordem(oid):
+            try:
+                return (1, int(oid))
+            except (TypeError, ValueError):
+                return (0, oid)
+
+        for oid in sorted(pedidos_novos_ids, key=_chave_ordem, reverse=True):
+            detalhe = ninjatrader_loader.detalhe_pedido(oid)
+            if detalhe and detalhe['status'] == 'Filled' and detalhe['preenchido'] > 0:
+                preco_saida = detalhe['preco_medio']
+                break
+        if preco_saida is not None:
+            fechamentos_novos.append({
+                'ativo': watchlist[0],
+                'preco_saida': preco_saida,
+                'pnl_usd': delta_pnl,
+                'datetime_execucao': datetime.now(),
+            })
+            pnl_nao_resolvido = False
+
+    # Preço de saída de emergência pra rede de segurança — resolvido do
+    # último preenchimento REAL da conta na ATI, sem depender de nenhum
+    # estado perecível em memória (é justamente a perda desse estado que
+    # deixava a posição órfã). Só é consultado quando há ativo confirmado
+    # achatado, pra não gastar chamadas .NET à toa no caminho feliz.
+    fallback_saida = {}
+    if flat_confirmado:
+        try:
+            ultimo = ninjatrader_loader.ultimo_fill(conta)
+            if ultimo is not None:
+                for ativo in flat_confirmado:
+                    fallback_saida[ativo] = ultimo
+        except Exception:
+            log_sync_posicoes.exception(f'Falha ao resolver último fill da ATI (conta {conta_slug})')
+
+    try:
+        resultado = diario_trade.sincronizar_posicoes_ninjatrader(
+            conta, posicoes_atuais, fechamentos_novos,
+            flat_confirmado=flat_confirmado, fallback_saida=fallback_saida,
+        )
+    except Exception:
+        log_sync_posicoes.exception(f'Falha em sincronizar_posicoes_ninjatrader (conta {conta_slug})')
+        resultado = None
+
+    if resultado is not None and not pnl_nao_resolvido:
+        with lock:
+            # BUG REAL 2026-08-14 (fechamento real de MNQ, posição ficou
+            # travada em "aberta" pra sempre): a ATI pode preencher a
+            # ordem de saída ANTES de `RealizedPnL(conta)` assentar o
+            # valor (lag de liquidação observado ao vivo) — nesse ciclo
+            # `delta_pnl` ainda é 0, `pnl_nao_resolvido` já nasce False
+            # e a correlação nem roda (`tentou_resolver_fechamento=
+            # False`). Marcar `pedidos_novos_ids` como "conhecidos" aqui
+            # de qualquer forma (código antigo) perde pra sempre a
+            # ordem de fechamento assim que ela aparece — no próximo
+            # ciclo, quando o delta finalmente aparece, ela já não é
+            # mais "nova" e a correlação nunca encontra preço nenhum
+            # (fica tentando pra sempre, sem nunca conseguir). Só
+            # "esquece" pedidos quando de fato tentamos correlacionar
+            # (`tentou_resolver_fechamento`) ou na 1ª rodada do processo
+            # (`primeira_rodada` — sem baseline de PnL ainda, nada antes
+            # de agora deveria contar como "novo" de qualquer forma) —
+            # nos outros ciclos deixa tudo pendente, tentando de novo
+            # até o delta de PnL realmente aparecer.
+            if pedidos is not None and (primeira_rodada or tentou_resolver_fechamento):
+                estado['ninjatrader_pedidos_conhecidos'][conta_slug] = pedidos_conhecidos | pedidos_novos_ids
+            if pnl_atual is not None:
+                estado['ninjatrader_pnl_realizado_anterior'][conta_slug] = pnl_atual
+
+    try:
+        # Status POR CONTA (Fase 7, 2026-08-14) — `linha_conta['id']` já
+        # está em escopo (é a própria conta sendo sincronizada neste
+        # ciclo), mais preciso que resolver por corretora de novo.
+        persistencia.salvar_status_conexao_conta(int(linha_conta['id']), {
+            'conectado': saldo is not None,
+            'login': conta,
+            'servidor': 'NinjaTrader (ATI local)',
+            'saldo': saldo,
+            'patrimonio': None, 'margem_livre': None,
+            'moeda': 'US$',
+            'atualizado_em': datetime.now(),
+        })
+    except Exception:
+        log_sync_posicoes.exception(f'Falha ao salvar status de conexão NinjaTrader (conta {conta_slug})')
+
+
+@app.callback(
+    Output('scroll-dummy', 'children', allow_duplicate=True),
+    Input('interval-ninjatrader-sync', 'n_intervals'),
+    prevent_initial_call=True,
+)
+def sincronizar_ninjatrader(n):
+    """Dupla trava com a flag (mesmo padrão de `sincronizar_ctrader`) —
+    só dispara o ciclo (que agora inclui uma chamada .NET via pythonnet,
+    ver `ninjatrader_loader.conectar`) quando `ninjatrader_sync_ativo()`
+    está ligado."""
+    if NINJATRADER_OK and config_operacional.ninjatrader_sync_ativo() and not estado['sincronizando_ninjatrader']:
+        threading.Thread(target=_sincronizar_ninjatrader_background, daemon=True).start()
+    return ''
+
+
 def _reconciliar_background():
     """Roda em thread separada (mesmo padrão de _sincronizar_posicoes_
     background) — ver dashboard_98.py::_reconciliar_background pro mesmo
@@ -5524,18 +8065,144 @@ def reconciliar_background(n):
     return ''
 
 
+# =============================================================================
+# Sync ao vivo cTrader — processo filho dedicado (Troca de conta Real/Demo
+# via UI, 2026-08-18, migrado do Estágio D original de 2026-08-11)
+# =============================================================================
+# A conexão persistente Open API (antes uma thread AQUI DENTRO,
+# `_iniciar_ctrader_sync_persistente` + `_ao_receber_*`) virou um PROCESSO
+# separado (`ctrader_sync_worker.py`) — motivo: o reactor Twisted só roda 1x
+# por processo inteiro (`ReactorNotRestartable`), então trocar de conta ao
+# vivo (Real/Demo) sem reiniciar `dashboard.py` inteiro exige matar+relançar
+# a conexão num processo NOVO. Este bloco agora só tem 2 responsabilidades:
+# (1) supervisor que garante o worker rodando (relança sozinho sempre que
+# ele se auto-encerra por troca de conta); (2) poll leve do relay de
+# cotação ao vivo que o worker escreve (bid/ask pro Quant Lab), já que a
+# conexão que RECEBE a cotação não vive mais neste processo.
+
+def _supervisionar_ctrader_worker() -> None:
+    """Thread de SERVIDOR (nunca um `dcc.Interval`/callback do Dash de
+    propósito — achado real ao implementar isto: um `dcc.Interval` só
+    dispara enquanto existe uma ABA DE NAVEGADOR aberta renderizando o
+    layout; com `dashboard.py` rodando headless sem ninguém olhando, o
+    supervisor NUNCA chamaria `garantir_processo_filho` e o worker jamais
+    subiria sozinho — bug pego antes de ir pra produção, corrigido pra
+    este loop). Roda pra sempre, mesmo padrão de `iniciar_monitor_
+    processo_pai` (thread daemon, sleep, sem depender de nenhum client
+    conectado)."""
+    while True:
+        if CTRADER_OK:
+            gp.garantir_processo_filho(CTRADER_SYNC_WORKER_PORTA, 'ctrader_sync_worker.py', str(Path(__file__).parent))
+        time.sleep(15.0)
+
+
+if CTRADER_OK:
+    threading.Thread(target=_supervisionar_ctrader_worker, daemon=True).start()
+
+
+# BUG REAL 2026-08-21 (2 incidentes reais, posição MNQ 09-26/Tradeify
+# travada "aberta" no SQ mesmo já fechada de verdade na corretora) —
+# MESMA classe do bug já corrigido acima pro supervisor do
+# `ctrader_sync_worker.py`: `carregar_bases` (via `interval-slow`),
+# `_sincronizar_posicoes_background` (MT5, via `interval-posicao-sync`)
+# e `_sincronizar_ninjatrader_background` (via `interval-ninjatrader-
+# sync`) SÓ disparavam através de `dcc.Interval` — que só roda enquanto
+# existe uma ABA DE NAVEGADOR ABERTA em :8050. `dashboard.py` roda
+# headless por padrão (`iniciar_headless.pyw`/"Iniciar Super Quant.vbs")
+# — qualquer trecho de tempo sem ninguém olhando o dashboard fazia TODO
+# sync (MT5 e NinjaTrader, não só NinjaTrader) ficar mudo em silêncio,
+# sem log de erro nenhum (não é uma falha, é a ausência total do
+# disparo). Confirmado ao vivo no 2º incidente: zero conexão TCP
+# estabelecida na porta 8050 no momento em que a posição ficou presa.
+# Corrigido com o MESMO padrão da linha acima (thread de servidor,
+# nunca `dcc.Interval`) — os `dcc.Interval`/callbacks antigos
+# PERMANECEM no código (não são removidos): continuam dando um empurrão
+# extra quase-instantâneo quando alguém está de fato olhando a tela,
+# sem risco de dupla-execução (cada função já tem sua própria trava
+# `estado['atualizando']`/`'sincronizando_posicoes'`/
+# `'sincronizando_ninjatrader']`, então threads concorrentes viram
+# no-op automático).
+def _supervisionar_syncs_headless() -> None:
+    """Loop de servidor único cobrindo os 3 syncs que antes dependiam só
+    de `dcc.Interval` — ver nota acima. Cada disparo respeita a MESMA
+    trava de concorrência que o `dcc.Interval` original já respeitava,
+    só troca QUEM aciona (thread própria, não o navegador de alguém)."""
+    ciclo = 0
+    while True:
+        try:
+            if not estado['sincronizando_posicoes']:
+                threading.Thread(target=_sincronizar_posicoes_background, daemon=True).start()
+        except Exception:
+            log_sync_posicoes.exception('Falha no supervisor headless (posições MT5)')
+        try:
+            if NINJATRADER_OK and config_operacional.ninjatrader_sync_ativo() and not estado['sincronizando_ninjatrader']:
+                threading.Thread(target=_sincronizar_ninjatrader_background, daemon=True).start()
+        except Exception:
+            log_sync_posicoes.exception('Falha no supervisor headless (NinjaTrader)')
+        # `carregar_bases` é o único dos 3 pensado pra cadência de 30s
+        # (mesma de `interval-slow`) — os outros 2 replicam os 3s de
+        # `interval-posicao-sync`/`interval-ninjatrader-sync`. Só dispara
+        # a cada 10 voltas deste loop de 3s em vez de um segundo loop
+        # próprio — 1 thread a menos pra gerenciar, custo desprezível.
+        if ciclo % 10 == 0:
+            try:
+                if not estado['atualizando']:
+                    threading.Thread(target=carregar_bases, daemon=True).start()
+            except Exception:
+                log_sync_posicoes.exception('Falha no supervisor headless (carregar_bases)')
+        ciclo += 1
+        time.sleep(3.0)
+
+
+threading.Thread(target=_supervisionar_syncs_headless, daemon=True).start()
+
+
+@app.callback(
+    Output('scroll-dummy', 'children', allow_duplicate=True),
+    Input('interval-ctrader-sync', 'n_intervals'),
+    prevent_initial_call=True,
+)
+def sincronizar_ctrader(n):
+    """Generalizado (2026-08-18) — não sincroniza mais nada aqui (o worker
+    faz isso sozinho, escrevendo direto nos parquets), só lê o relay de
+    cotação ao vivo (`ctrader_openapi_loader.carregar_cotacao_live()`,
+    JSON pequeno escrito pelo worker a cada ~3s) e mescla em
+    `estado['ultimo_preco_ctrader']` — MESMO dict que `atualizar_
+    candle_atual`/`atualizar_dashboard` já liam antes (zero mudança nesses
+    consumidores, só troca de QUEM povoa o dict)."""
+    if not CTRADER_OK:
+        return ''
+    precos = ctrader_openapi_loader.carregar_cotacao_live()
+    if precos:
+        with lock:
+            for ativo, dados in precos.items():
+                estado['ultimo_preco_ctrader'][ativo] = {
+                    'bid': dados.get('bid'), 'ask': dados.get('ask'),
+                    'atualizado_em': dados.get('atualizado_em'),
+                }
+    return ''
+
+
 @app.callback(
     Output('store-candles-grafico', 'data'),
     Input('interval-slow', 'n_intervals'),
     Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
 )
-def atualizar_candles_grafico_completo(n_slow, ativo):
+def atualizar_candles_grafico_completo(n_slow, ativo, aba_ativa):
     """Histórico completo (300 candles) pro Lightweight Charts — só troca de
     ativo ou o tick de 30s disparam isso, nunca o de 1s (ver comentário
     junto de `store-candle-grafico-live`/`atualizar_dashboard` pro porquê:
     recalcular e reserializar 300 candles a cada segundo, mais o cliente
     reconstruindo o gráfico inteiro via `setData()` a cada tick, seria caro
-    de propósito nenhum)."""
+    de propósito nenhum).
+
+    Gate por `aba_ativa` (2026-08-19) — o gráfico só existe no Quant Lab;
+    sem isso, `candles_para_grafico` (300 candles) rodava a cada 30s pra
+    sempre em qualquer painel (mesma auditoria que gerou os outros gates
+    de `interval-slow` abaixo)."""
+    if aba_ativa != 'lab':
+        return no_update
     with lock:
         bases = estado['bases']
     df_ativo = bases.get(ativo)
@@ -5614,12 +8281,21 @@ def mover_tracado_callback(payload):
     Output('store-tracados-servidor', 'data'),
     Input('interval-slow', 'n_intervals'),
     Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
 )
-def carregar_tracados_servidor(n_slow, ativo):
+def carregar_tracados_servidor(n_slow, ativo, aba_ativa):
     """Carga autoritativa da lista de traçados — dispara na mesma cadência
     de `atualizar_candles_grafico_completo` (30s/troca de ativo), nunca no
     tick de 1s. Alimenta tanto o redesenho do gráfico (clientside_callback
-    abaixo) quanto o recompute de Estudos."""
+    abaixo) quanto o recompute de Estudos.
+
+    Gate por `aba_ativa` — mesmo motivo/auditoria de
+    `atualizar_candles_grafico_completo` (2026-08-19). Não afeta
+    `criar_tracado_callback`/`apagar_tracado_callback` (callbacks
+    separados, sempre ativos, cada um escreve em `store-tracados-servidor`
+    via `allow_duplicate=True`)."""
+    if aba_ativa != 'lab':
+        return no_update
     ativo_real = ativo or 'WIN'
     return tracados.listar_tracados(ativo_real).to_dict('records')
 
@@ -5671,16 +8347,25 @@ def alternar_timeline_expandida(n_clicks_lista, expandidos):
     Input('store-tracado-mover', 'data'),
     Input('store-tracados-servidor', 'data'),
     Input('store-timeline-expandida', 'data'),
+    Input('store-aba-ativa', 'data'),
     State('store-ativo', 'data'),
 )
-def atualizar_estudos(n_slow, _criar, _mover, _servidor, expandidos, ativo):
+def atualizar_estudos(n_slow, _criar, _mover, _servidor, expandidos, aba_ativa, ativo):
     """Recomputa a leitura quantitativa de cada traçado — nunca no tick de
     1s (os toques podem mudar passivamente conforme novos candles se
     formam, daí o Input em interval-slow também, não só nas ações do
     usuário). `store-timeline-expandida` também é Input aqui (diferente do
     tick de 1s da Price Action, que usa State) — Estudos só re-renderiza a
     cada 30s/ação; sem isso, o clique de expandir demoraria até 30s pra
-    aparecer."""
+    aparecer.
+
+    Gate por `aba_ativa` (2026-08-19) — `analisar_tracados` é o mais
+    pesado dos callbacks de `interval-slow` (o próprio comentário do
+    Interval já dizia "reconstrói features completas e blocos pesados");
+    sem o gate, rodava a cada 30s pra sempre em qualquer painel, mesmo o
+    conteúdo só existindo no Quant Lab."""
+    if aba_ativa != 'lab':
+        return no_update
     ativo_real = ativo or 'WIN'
     with lock:
         bases = estado['bases']
@@ -5809,13 +8494,19 @@ app.clientside_callback(
     Output('store-mme21-serie', 'data'),
     Input('interval-slow', 'n_intervals'),
     Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
 )
-def atualizar_mme21_serie_completo(n_slow, ativo):
+def atualizar_mme21_serie_completo(n_slow, ativo, aba_ativa):
     """Histórico completo da MME21 (300 pontos) — mesma cadência rara de
     `atualizar_candles_grafico_completo` (30s/troca de ativo), mesmo motivo
     (setData() reconstrói a linha inteira, caro demais pra rodar a 1s).
     Tag de `ativo` no payload — mesmo motivo do `store-niveis-sr` (ver
-    comentário lá): descarta respostas atrasadas de um ativo já trocado."""
+    comentário lá): descarta respostas atrasadas de um ativo já trocado.
+
+    Gate por `aba_ativa` — mesmo motivo/auditoria de
+    `atualizar_candles_grafico_completo` (2026-08-19)."""
+    if aba_ativa != 'lab':
+        return no_update
     with lock:
         bases = estado['bases']
     df_ativo = bases.get(ativo)
@@ -5824,8 +8515,32 @@ def atualizar_mme21_serie_completo(n_slow, ativo):
 
 
 @app.callback(
+    Output('store-alinhamento-medias-serie', 'data'),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_alinhamento_medias_serie_completo(n_slow, ativo, aba_ativa):
+    """Histórico completo das 5 médias do Alinhamento de Médias (300
+    pontos) pro gráfico dedicado (`lw-chart-alinhamento`) — mesma cadência
+    rara de `atualizar_mme21_serie_completo`/
+    `atualizar_candles_grafico_completo` (30s/troca de ativo). Tag de
+    `ativo` no payload — mesmo motivo, descarta respostas atrasadas de um
+    ativo já trocado.
+
+    Gate por `aba_ativa` — mesmo motivo/auditoria de
+    `atualizar_candles_grafico_completo` (2026-08-19)."""
+    if aba_ativa != 'lab':
+        return no_update
+    with lock:
+        bases = estado['bases']
+    df_ativo = bases.get(ativo)
+    medias = alinhamento_medias_para_grafico(df_ativo) if df_ativo is not None else {}
+    return {'ativo': ativo, 'medias': medias}
+
+
+@app.callback(
     Output('hero-conteudo', 'children'),
-    Output('market-view-conteudo', 'children'),
     Output('price-action-conteudo', 'children'),
     Output('status-conexao', 'children'),
     Output('status-contrato', 'children'),
@@ -5835,20 +8550,25 @@ def atualizar_mme21_serie_completo(n_slow, ativo):
     Output('store-candle-grafico-live', 'data'),
     Output('store-niveis-sr', 'data'),
     Output('store-mme21-live', 'data'),
-    Output('rastreador-conteudo', 'children'),
     Input('interval-live', 'n_intervals'),
     Input('store-ativo', 'data'),
     Input('store-candle-atual', 'data'),
+    Input('store-aba-ativa', 'data'),
     State('store-timeline-expandida', 'data'),
-    State('store-tema', 'data'),
 )
-def atualizar_dashboard(n_intervals, ativo, candle_atual, timeline_expandida, tema_atual):
+def atualizar_dashboard(n_intervals, ativo, candle_atual, aba_ativa, timeline_expandida):
     """
     Callback principal — dispara a cada 1s via interval-live.
     A leitura das métricas é leve (só lê o DataFrame já em memória).
     A reconstrução de HTML completa ocorre a cada tick, mas é rápida
     porque não há chamada de rede ou cálculo pesado aqui.
+
+    Gateado por `aba_ativa == 'lab'` (bug real 2026-08-15, ver docstring
+    de `atualizar_candle_atual` pra causa raiz completa) — todos os 10
+    Outputs daqui só alimentam conteúdo dentro de `painel-quantlab`.
     """
+    if aba_ativa != 'lab':
+        return (no_update,) * 10
     with lock:
         bases       = estado['bases']
         atualizando = estado['atualizando']
@@ -5861,7 +8581,11 @@ def atualizar_dashboard(n_intervals, ativo, candle_atual, timeline_expandida, te
 
     df_win   = bases.get('WIN')
     df_wdo   = bases.get('WDO')
-    df_ativo = df_win if ativo == 'WIN' else df_wdo
+    # Fase 4 (2026-08-11) — genérico por ativo (`bases.get(ativo)`), não
+    # mais binário WIN/WDO; bug real corrigido: pra XAUUSD/EURUSD isso
+    # servia silenciosamente o dataframe do WDO como se fosse o ativo
+    # selecionado.
+    df_ativo = bases.get(ativo)
 
     m_win = extrair_metricas(df_win) if df_win is not None else {}
     m_wdo = extrair_metricas(df_wdo) if df_wdo is not None else {}
@@ -5886,12 +8610,23 @@ def atualizar_dashboard(n_intervals, ativo, candle_atual, timeline_expandida, te
     else:
         status = f'● {len(df_ativo):,} candles'
 
-    contrato_str = f'{c_win} · {c_wdo}'
+    if ativo in contas_ativos.ativos_por_corretora("cTrader"):
+        # Fase 4 (2026-08-11) — status próprio pra cTrader, nunca o rótulo
+        # de contrato WIN/WDO (fazia nenhum sentido pra XAUUSD/EURUSD e
+        # nem mudava com o ativo selecionado, era sempre a mesma string).
+        with lock:
+            cotacao_status = estado['ultimo_preco_ctrader'].get(ativo)
+        if cotacao_status and cotacao_status.get('bid') and cotacao_status.get('ask'):
+            contrato_str = f"cTrader · bid {cotacao_status['bid']:.5g} / ask {cotacao_status['ask']:.5g}"
+        else:
+            contrato_str = 'cTrader · sem cotação ao vivo (ligue o sync)'
+    else:
+        contrato_str = f'{c_win} · {c_wdo}'
     upd_str = f'Última atualização: {agora}'
 
     # Janela de notícia (Copom/FOMC/NFP) — não opera notícia, mas esses
     # horários distorcem a leitura de S/R (ver calendario_economico.py).
-    cal_str, cal_style = '', {'fontSize': '10px', 'fontFamily': FONTS['display'], 'color': C['text2']}
+    cal_str, cal_style = '', {'fontSize': '11px', 'fontFamily': FONTS['display'], 'color': C['text2']}
     evento_ativo = cal_eco.janela_de_noticia_ativa(agora_dt, margem_minutos=30)
     if evento_ativo:
         cal_str = _texto_com_icone('tabler:alert-triangle', f"JANELA DE NOTÍCIA: {evento_ativo['nome']}", tamanho=11)
@@ -5909,14 +8644,11 @@ def atualizar_dashboard(n_intervals, ativo, candle_atual, timeline_expandida, te
             'Base de dados não encontrada. Acesse CONFIGURAÇÕES para fazer o setup inicial.',
             style={'color': C['text2'], 'fontFamily': FONTS['body'], 'padding': '20px'}
         )
-        return (placeholder, placeholder, placeholder,
+        return (placeholder, placeholder,
                 status, contrato_str, upd_str, cal_str, cal_style, None,
-                {'ativo': ativo, 'niveis': []}, {'ativo': ativo, 'ponto': None}, placeholder)
+                {'ativo': ativo, 'niveis': []}, {'ativo': ativo, 'ponto': None})
 
-    big_players  = analisar_big_players_resumo(df_ativo)
-    hero         = construir_hero(m_win, m_wdo, ativo, indice_mg, correlacao, cotacoes_correlacionadas,
-                                   tema_atual or 'light', big_players)
-    market_view  = construir_market_view(m)
+    hero         = construir_hero(indice_mg, correlacao, ativo)
     price_action = construir_price_action(df_ativo, m, timeline_expandida or {})
     # Marcado com o `ativo` que gerou esses níveis — o clientside_callback
     # de desenho (ver assets/lwchart.js::desenharNiveisSR) descarta a
@@ -5942,15 +8674,164 @@ def atualizar_dashboard(n_intervals, ativo, candle_atual, timeline_expandida, te
         candle_live['close'] = preco_live
         candle_live['high'] = max(candle_live['high'], preco_live)
         candle_live['low'] = min(candle_live['low'], preco_live)
+    # Bug real 2026-08-15 (hard test): faltava a MESMA tag de `ativo` que
+    # `niveis_sr`/`mme21_live` já usam (ver comentário acima) — sem ela, o
+    # clientside_callback que aplica `.update()` no candle vivo (assets do
+    # Quant Lab, `dashboard.py::6324`) não tinha como descartar uma resposta
+    # atrasada de um ativo diferente do selecionado agora. Lightweight
+    # Charts recusava esse update com "Cannot update oldest data" (console)
+    # sempre que o timestamp do candle atrasado (ex: WIN) chegava depois de
+    # um `setData()` já ter trocado a série pro ativo novo (ex: XAUUSD).
+    candle_live = {'ativo': ativo, 'candle': candle_live}
 
     # MME21 — mesmo cuidado de tag de `ativo` do restante (ver niveis_sr acima).
     mme21_live = {'ativo': ativo, 'ponto': mme21_ponto_live(df_ativo, preco_live)}
-    rastreador_analises = analisar_rastreador_tendencia(df_ativo)
-    rastreador = construir_rastreador_tendencia(rastreador_analises)
 
-    return (hero, market_view, price_action,
+    return (hero, price_action,
             status, contrato_str, upd_str, cal_str, cal_style, candle_live, niveis_sr,
-            mme21_live, rastreador)
+            mme21_live)
+
+
+# HERO (gauges) — callback de VALOR (Fase 3, reforma TradeZella,
+# 2026-08-07). Casca estática já montada no layout
+# (`_construir_hero_gauges_estatico`) — este callback só troca `sections`/
+# texto central do `dmc.RingProgress` (nunca `children` do wrapper
+# `.gauge-clicavel`), pra transição do anel não "piscar" a cada tick, e o
+# clique delegado (`assets/hero_gauges.js`) sobreviver sem nenhuma mudança
+# de JS. Duplica a leitura de métricas/índices já feita em
+# `atualizar_dashboard` (mesmo raciocínio da Fase 2 — DataFrame já em
+# memória, leitura barata, evita acoplar via Store extra).
+_HERO_GAUGE_OUTPUTS = []
+for _chave_gauge in _GAUGE_SLUGS:
+    _HERO_GAUGE_OUTPUTS += [
+        Output(f'gauge-{_chave_gauge}', 'sections'),
+        Output(f'gauge-{_chave_gauge}-sub', 'children'),
+        Output(f'gauge-wrap-{_chave_gauge}', 'style'),
+    ]
+_HERO_GAUGE_OUTPUTS.append(Output('hero-correlacionados-conteudo', 'children'))
+_N_HERO_GAUGE_OUTPUTS = len(_HERO_GAUGE_OUTPUTS)
+
+
+@app.callback(
+    *_HERO_GAUGE_OUTPUTS,
+    Input('interval-live', 'n_intervals'),
+    Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_hero_gauges_valores(_n_intervals, ativo, aba_ativa):
+    # Gateado por aba_ativa == 'lab' — ver docstring de
+    # atualizar_candle_atual (bug real 2026-08-15, causa raiz completa).
+    if aba_ativa != 'lab':
+        return (no_update,) * _N_HERO_GAUGE_OUTPUTS
+    with lock:
+        bases = estado['bases']
+        cotacoes_correlacionadas = estado['cotacoes_correlacionadas']
+        fechamentos_di = estado['fechamentos_di']
+
+    df_win = bases.get('WIN')
+    df_wdo = bases.get('WDO')
+    # Fase 4 (2026-08-11) — genérico por ativo (`bases.get(ativo)`), não
+    # mais binário WIN/WDO; bug real corrigido: pra XAUUSD/EURUSD isso
+    # servia silenciosamente o dataframe do WDO como se fosse o ativo
+    # selecionado.
+    df_ativo = bases.get(ativo)
+    m_ativo = extrair_metricas(df_ativo) if df_ativo is not None else {}
+    indice_mg = indice_medo_ganancia.calcular_indice_medo_ganancia(df_win, df_wdo)
+    correlacao = correlacao_ativos.calcular_correlacao_di(df_win, df_wdo, fechamentos_di)
+    big_players = analisar_big_players_resumo(df_ativo) if df_ativo is not None else None
+    # VIX (2026-08-19) — disk-cache de 3h já embutido em fred_dados.py,
+    # seguro chamar todo tick de 1s (mesmo padrão de indice_mg acima:
+    # recomputa/releitura barata, não é chamada de rede a cada tick).
+    vix = indice_vix.obter_vix_atual()
+
+    valores = calcular_hero_gauges_valores(m_ativo, ativo, indice_mg, correlacao, big_players, vix)
+    saida = []
+    for chave in _GAUGE_SLUGS:
+        sections, sub, visivel = valores[chave]
+        saida += [
+            sections,
+            sub,
+            {'cursor': 'pointer', 'display': 'block' if visivel else 'none'},
+        ]
+    # Fase 4 (2026-08-11) — painel CORRELACIONADOS (DI1FUT/WINFUT/WDOFUT)
+    # também é B3-específico, escondido quando XAUUSD/EURUSD selecionado.
+    saida.append(_painel_correlacionados(cotacoes_correlacionadas) if ativo in contas_ativos.ativos_motor() else None)
+    return tuple(saida)
+
+
+# Market View + Rastreador — callback de VALOR (Fase 2, reforma TradeZella,
+# 2026-08-07). Casca estática já montada no layout
+# (`_construir_market_view_estatico`/`_construir_rastreador_estatico`) —
+# este callback só troca leaf props (nunca `children` do Card/wrapper em
+# si), pra animação de entrada (`.tz-card`) não repetir a cada tick de 1s.
+# Duplica a leitura de `extrair_metricas`/`analisar_rastreador_tendencia`
+# já feita em `atualizar_dashboard` (DataFrame já em memória, leitura
+# barata) em vez de acoplar os dois callbacks via Store extra — ver plano
+# `C:\Users\jesue\.claude\plans\frolicking-jumping-pascal.md`.
+_ESTILO_MV_NUMERO_BASE = {'fontSize': '20px', 'fontFamily': FONTS['mono'], 'lineHeight': '1.2'}
+_ESTILO_MV_CARD_BASE = {'minWidth': '160px'}
+
+_MV_OUTPUTS = []
+for _slug_mv in _MARKET_VIEW_SLUGS:
+    _MV_OUTPUTS += [
+        Output(f'mv-{_slug_mv}-numero', 'children'),
+        Output(f'mv-{_slug_mv}-numero', 'style'),
+        Output(f'mv-{_slug_mv}-conclusao', 'children'),
+        Output(f'mv-{_slug_mv}-detalhe', 'children'),
+        Output(f'mv-card-{_slug_mv}', 'style'),
+    ]
+_RASTREADOR_OUTPUTS = [Output(f'tier-{_nivel}-corpo', 'children') for _nivel in _TIERS_RASTREADOR]
+_RASTREADOR_OUTPUTS.append(Output('mme21-corpo', 'children'))
+_RASTREADOR_OUTPUTS.append(Output('alinhamento-medias-corpo', 'children'))
+_N_MV_RASTREADOR_OUTPUTS = len(_MV_OUTPUTS) + len(_RASTREADOR_OUTPUTS)
+
+
+@app.callback(
+    *_MV_OUTPUTS, *_RASTREADOR_OUTPUTS,
+    Input('interval-live', 'n_intervals'),
+    Input('store-ativo', 'data'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_market_view_rastreador_valores(_n_intervals, ativo, aba_ativa):
+    # Gateado por aba_ativa == 'lab' — este é o mais pesado dos 4 (ver
+    # docstring de atualizar_candle_atual, bug real 2026-08-15): recalcula
+    # rastreador de tendência + Alinhamento de Médias (5 séries) sobre o
+    # histórico inteiro a cada segundo, sempre, mesmo escondido.
+    if aba_ativa != 'lab':
+        return (no_update,) * _N_MV_RASTREADOR_OUTPUTS
+    with lock:
+        bases = estado['bases']
+        cotacoes_correlacionadas = estado['cotacoes_correlacionadas']
+    df_ativo = bases.get(ativo)
+    m = extrair_metricas(df_ativo) if df_ativo is not None else {}
+
+    valores_mv = calcular_market_view_valores(m)
+    saida_mv = []
+    for slug in _MARKET_VIEW_SLUGS:
+        numero, conclusao, detalhe, cor = valores_mv[slug]
+        saida_mv += [
+            numero, {**_ESTILO_MV_NUMERO_BASE, 'color': cor},
+            conclusao, detalhe,
+            {**_ESTILO_MV_CARD_BASE, 'borderLeft': f'3px solid {cor}'},
+        ]
+
+    analises = analisar_rastreador_tendencia(df_ativo) if df_ativo is not None else None
+    # Alinhamento de Médias (2026-08-12) — padrão de candle roda pra
+    # qualquer ativo (o alinhamento não é restrito a WIN/WDO), mas a
+    # orientação de ENTRADA (lote cheio/pullback/evitar) só faz sentido
+    # com o regime de correlação DI1×WIN×WDO, B3-específico por natureza
+    # (mesma restrição do gauge de regime de correlação no hero) — fora de
+    # WIN/WDO, `regime_correlacao=None` e a orientação vira "sem leitura
+    # confiável".
+    padrao_alinhamento = metricas.analisar_alinhamento_medias(df_ativo) if df_ativo is not None else None
+    pivo_oculto = metricas.detectar_pivo_oculto(df_ativo, ativo=ativo) if df_ativo is not None else None
+    regime_correlacao = (correlacao_ativos.classificar_regime_correlacao(cotacoes_correlacionadas)
+                          if ativo in contas_ativos.ativos_motor() else None)
+    valores_rast = calcular_rastreador_valores(analises, padrao_alinhamento, regime_correlacao, pivo_oculto)
+    saida_rast = ([valores_rast['tiers'][nivel] for nivel in _TIERS_RASTREADOR]
+                  + [valores_rast['mme21'], valores_rast['alinhamento_medias']])
+
+    return tuple(saida_mv + saida_rast)
 
 
 @app.callback(
@@ -6010,7 +8891,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
     msg_usuario = html.Div([
         html.Div(texto, style={
             'background': C['border'], 'borderRadius': '10px 10px 2px 10px',
-            'padding': '10px 14px', 'fontSize': '13px',
+            'padding': '10px 14px', 'fontSize': '14px',
             'fontFamily': FONTS['body'], 'color': C['text'],
             'maxWidth': '85%', 'alignSelf': 'flex-end',
         }),
@@ -6026,7 +8907,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
             }),
         ], style={
             'background': 'var(--bolha-neutra)', 'borderRadius': '10px 10px 10px 2px',
-            'padding': '10px 14px', 'fontSize': '13px',
+            'padding': '10px 14px', 'fontSize': '14px',
             'fontFamily': FONTS['body'], 'color': C['text'],
             'maxWidth': '90%', 'borderLeft': f'2px solid {C["gold"]}',
         }),
@@ -6055,7 +8936,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
                               style={'color': C['yellow']}),
                 ], style={
                     'background': 'var(--bolha-atencao)', 'borderRadius': '10px 10px 10px 2px',
-                    'padding': '10px 14px', 'fontSize': '13px',
+                    'padding': '10px 14px', 'fontSize': '14px',
                     'fontFamily': FONTS['body'],
                     'maxWidth': '90%', 'borderLeft': f'2px solid {C["yellow"]}',
                 }),
@@ -6071,7 +8952,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
                               style={'color': C['red'], 'display': 'inline-flex', 'alignItems': 'center', 'gap': '4px'}),
                 ], style={
                     'background': 'var(--bolha-erro)', 'borderRadius': '10px 10px 10px 2px',
-                    'padding': '10px 14px', 'fontSize': '13px',
+                    'padding': '10px 14px', 'fontSize': '14px',
                     'fontFamily': FONTS['body'],
                     'maxWidth': '90%', 'borderLeft': f'2px solid {C["red"]}',
                 }),
@@ -6091,7 +8972,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
                     html.Span(resposta, style={'whiteSpace': 'pre-wrap', 'lineHeight': '1.6'}),
                 ], style={
                     'background': 'var(--bolha-neutra)', 'borderRadius': '10px 10px 10px 2px',
-                    'padding': '10px 14px', 'fontSize': '13px',
+                    'padding': '10px 14px', 'fontSize': '14px',
                     'fontFamily': FONTS['body'], 'color': C['text'],
                     'maxWidth': '90%', 'borderLeft': f'2px solid {C["gold"]}',
                 }),
@@ -6104,7 +8985,7 @@ def enviar_mensagem_chat(n_clicks, texto, historico_atual, ativo, modelo):
     except Exception as e:
         msg_ia = html.Div([
             html.Div(_texto_com_icone('tabler:alert-triangle', f'Erro inesperado: {str(e)[:60]}'),
-                     style={'color': C['red'], 'fontSize': '13px',
+                     style={'color': C['red'], 'fontSize': '14px',
                             'fontFamily': FONTS['body'], 'display': 'flex', 'alignItems': 'center', 'gap': '4px'}),
         ], style={'display': 'flex'})
         status_str = _texto_com_icone('tabler:alert-triangle', 'Erro inesperado')
@@ -6163,19 +9044,153 @@ def selecionar_aba(*args):
     return origem[len('tab-'):], no_update, no_update
 
 
-@app.callback(
+# CLIENTSIDE desde 2026-08-25 (Fase 1.6). Realca a linha do grupo ativo
+# (cada grupo e 1 linha so — ver `_linha_menu`) e a sub-secao ativa dentro
+# da arvore de Coaching, se for o caso.
+#
+# Eram 12 Outputs de puro realce visual indo e voltando do servidor a cada
+# clique de menu. A prova de que isso incomodava ja estava no codigo: o
+# bloco de "realce instantaneo" logo abaixo foi escrito em 2026-08-06
+# JUSTAMENTE pra mascarar a latencia desta callback, pintando o menu por
+# JS antes do servidor responder. Com o realce oficial agora tambem
+# clientside, os dois rodam no mesmo frame e a gambiarra vira redundancia
+# (mantida por ora — tambem cuida do overlay de transicao).
+#
+# Os `var(--x)` sao os MESMOS de `_estilo_item_menu`: como os tokens de cor
+# ja sao CSS custom properties, o JS pode emiti-los como string literal e o
+# tema claro/escuro continua funcionando sozinho, sem o servidor saber.
+app.clientside_callback(
+    f"""
+    function (aba) {{
+        const SUBITENS = {json.dumps(_SUBITENS_TODOS)};
+        const GRUPOS = {json.dumps(_GRUPOS_CHAVES)};
+        const SECAO_PARA_GRUPO = {json.dumps(_SECAO_PARA_GRUPO)};
+        const grupoAtivo = SECAO_PARA_GRUPO[aba] || null;
+        const ativosSub = SUBITENS.map(function (secao) {{ return secao === aba; }});
+        const estilosLinha = GRUPOS.map(function (grupo) {{
+            return grupo === grupoAtivo
+                ? {{background: 'var(--gold)', color: 'var(--bg)'}}
+                : {{background: 'transparent', color: 'var(--text2)'}};
+        }});
+        return ativosSub.concat(estilosLinha);
+    }}
+    """,
     [Output(f'tab-{secao}', 'active') for secao in _SUBITENS_TODOS],
     [Output(f'rail-{grupo}', 'style') for grupo in _GRUPOS_CHAVES],
     Input('store-aba-ativa', 'data'),
 )
-def atualizar_menu_ativo(aba_ativa):
-    """Realça a linha do grupo ativo (cada grupo é 1 linha só agora, sem
-    painel separado — ver `_linha_menu`) e a sub-seção ativa dentro da
-    árvore de Coaching, se for o caso."""
-    grupo_ativo = _SECAO_PARA_GRUPO.get(aba_ativa)
-    ativos_sub = [secao == aba_ativa for secao in _SUBITENS_TODOS]
-    estilos_linha = [_estilo_item_menu(grupo == grupo_ativo) for grupo in _GRUPOS_CHAVES]
-    return (*ativos_sub, *estilos_linha)
+
+
+# Realce instantâneo + overlay de transição no clique do menu (2026-08-06,
+# pedido do Jesué: "quando eu clico no menu, a página carrega, e depois o
+# menu que eu cliquei é selecionado, isso dá impressão de travamento").
+# Causa raiz real: `selecionar_aba` (Python, round-trip de rede) é quem
+# decide a navegação — o realce da linha (`atualizar_menu_ativo`, também
+# Python) só chega DEPOIS desse ciclo inteiro, então visualmente o
+# conteúdo muda antes/junto do menu, nunca antes dele. Fix: uma callback
+# CLIENTSIDE (zero rede) ouve os MESMOS n_clicks e aplica o realce na hora,
+# antes do servidor sequer responder — puro JS, mesmo resultado visual que
+# `_estilo_item_menu` já produzia, só que instantâneo. Espelha a MESMA
+# ramificação de `selecionar_aba`: só marca de forma otimista quando o
+# clique tem certeza de navegar (grupo sem sub-seções, OU grupo com
+# sub-seções mas o menu já está colapsado — nesse caso `selecionar_aba`
+# também navega direto). Clique em `rail-coaching` com o menu expandido é
+# ambíguo (pode só abrir a árvore) — fica sem realce otimista, tratado do
+# jeito antigo (servidor decide).
+app.clientside_callback(
+    """
+    function() {
+        var args = Array.prototype.slice.call(arguments);
+        var colapsado = args[args.length - 1];
+        var ctx = window.dash_clientside.callback_context;
+        if (!ctx.triggered.length) return window.dash_clientside.no_update;
+        var origem = ctx.triggered[0].prop_id.split('.')[0];
+        var GRUPOS_COM_SUB = %s;
+        var GRUPOS_CHAVES = %s;
+
+        var raiz = getComputedStyle(document.documentElement);
+        var corAtivaBg = raiz.getPropertyValue('--gold').trim();
+        var corAtivaTexto = raiz.getPropertyValue('--bg').trim();
+        var corInativaTexto = raiz.getPropertyValue('--text2').trim();
+
+        function marcarGrupo(grupoAlvo) {
+            GRUPOS_CHAVES.forEach(function (g) {
+                var el = document.getElementById('rail-' + g);
+                if (!el) return;
+                if (g === grupoAlvo) {
+                    el.style.background = corAtivaBg;
+                    el.style.color = corAtivaTexto;
+                } else {
+                    el.style.background = 'transparent';
+                    el.style.color = corInativaTexto;
+                }
+            });
+        }
+
+        function mostrarOverlay() {
+            // Bug real 2026-08-15 (hard test): trocar de painel pelo menu
+            // mantinha a posição de rolagem do painel anterior — rolar o
+            // Histórico até o fim e clicar em outro item do menu abria a
+            // tela nova já rolada, parecendo quebrada até o usuário rolar
+            // pro topo manualmente. Reseta aqui, no mesmo clique que já
+            // dispara o overlay/realce — instantâneo, não espera o
+            // round-trip do servidor.
+            window.scrollTo(0, 0);
+            var overlay = document.getElementById('overlay-troca-conteudo');
+            if (!overlay) return;
+            overlay.classList.add('sq-pre-overlay--visivel');
+            clearTimeout(window.__sqOverlayPainelTimer);
+            window.__sqOverlayPainelTimer = setTimeout(function () {
+                overlay.classList.remove('sq-pre-overlay--visivel');
+            }, 550);
+        }
+
+        // Gráfico do Price Action nasce com o painel Quant Lab escondido
+        // (display:none), então `criarChart()` roda com largura/altura 0 —
+        // o ResizeObserver interno (assets/lwchart.js) não converge sozinho
+        // depois (achado real 2026-08-07: candles espremidos numa borda).
+        // Corrige com resize+fitContent explícito assim que o painel FICA
+        // visível de verdade. Amarrado aqui (não num clientside_callback
+        // próprio em Input('store-aba-ativa','data')) de propósito —
+        // confirmado ao vivo que aquele Input não disparava esta função
+        // de forma confiável nesta versão do Dash; este clique já é o
+        // gatilho comprovado.
+        function tentarRefitChart() {
+            var tentativas = 0;
+            var tentar = function () {
+                tentativas += 1;
+                var el = document.getElementById('lw-chart-tracados');
+                var visivel = el && el.getBoundingClientRect().width > 10;
+                if (visivel && window.SQ_CHART && window.SQ_CHART.refitContainer) {
+                    window.SQ_CHART.refitContainer();
+                } else if (tentativas < 20) {
+                    setTimeout(tentar, 100);
+                }
+            };
+            setTimeout(tentar, 40);
+        }
+
+        if (origem.indexOf('rail-') === 0) {
+            var grupo = origem.slice(5);
+            var ambiguo = GRUPOS_COM_SUB.indexOf(grupo) !== -1 && !colapsado;
+            if (!ambiguo) {
+                marcarGrupo(grupo);
+                mostrarOverlay();
+                if (grupo === 'lab') tentarRefitChart();
+            }
+        } else if (origem.indexOf('tab-') === 0) {
+            mostrarOverlay();
+        }
+        return '';
+    }
+    """ % (json.dumps(_GRUPOS_COM_SUB), json.dumps(_GRUPOS_CHAVES)),
+    Output('overlay-troca-painel-dummy', 'data'),
+    [Input(f'rail-{grupo}', 'n_clicks') for grupo in _GRUPOS_CHAVES]
+    + [Input(f'tab-{secao}', 'n_clicks') for secao in _SUBITENS_TODOS],
+    State('store-menu-colapsado', 'data'),
+    prevent_initial_call=True,
+)
+
 
 
 @app.callback(
@@ -6229,6 +9244,7 @@ def alternar_menu_colapsado(n_clicks, colapsado_atual):
     Output('indicador-menu-historico', 'disabled'),
     Output('indicador-menu-coaching', 'disabled'),
     Output('indicador-notificacoes', 'disabled'),
+    Output('conteudo-notificacoes', 'children'),
     Input('interval-posicao-sync', 'n_intervals'),
     Input('interval-reconciliacao', 'n_intervals'),
 )
@@ -6238,58 +9254,368 @@ def atualizar_badges_menu(_n_posicao, _n_reconciliacao):
     sincronizado por `sincronizar_posicoes`); Diário = pendência de
     reconciliação MT5×diário (`dt.resumo_reconciliacao`, mesmo dado do
     badge de Status); Coaching = check-in do dia ainda não preenchido
-    hoje (`dt.obter_checkin_dia`). Os toggles de `config_operacional.
-    notificacoes_config()` (Configurações) decidem se cada badge pode
-    aparecer, mesmo havendo pendência real — usuário desligou, badge não
-    acende. Sino acende se QUALQUER um dos 3 estiver ativo."""
+    hoje (`dt.obter_checkin_dia`); Notícia = janela de alto impacto ativa
+    (`cal_eco.janela_de_noticia_ativa`, Fase 2 2026-08-07). Os toggles de
+    `config_operacional.notificacoes_config()` (Configurações) decidem se
+    cada badge pode aparecer, mesmo havendo pendência real — usuário
+    desligou, badge não acende. Sino acende se QUALQUER um dos 4 estiver
+    ativo — e o popover lista qual(is), porque um sino aceso sem dizer o
+    quê não ajuda ninguém a não ser pego de surpresa de novo."""
     config_notif = config_operacional.notificacoes_config()
+    itens_popover = []
 
     with lock:
         posicoes = estado.get('posicoes_abertas')
     tem_posicao = posicoes is not None and len(posicoes) > 0
     mostrar_posicao = config_notif.get('posicao_aberta', True) and tem_posicao
+    if mostrar_posicao:
+        itens_popover.append(('tabler:map-pin', f"{len(posicoes)} posição(ões) aberta(s)"))
 
     resumo_rec = dt.resumo_reconciliacao()
     pendencia_diario = bool(resumo_rec) and (
         resumo_rec['divergente'] + resumo_rec['sem_correspondencia_mt5']
         + resumo_rec['sem_correspondencia_diario'] > 0)
     mostrar_diario = config_notif.get('pendencia_diario', True) and pendencia_diario
+    if mostrar_diario:
+        itens_popover.append(('tabler:notebook', 'Pendência de reconciliação no Diário'))
 
     pendencia_coaching = dt.obter_checkin_dia(date.today()) is None
     mostrar_coaching = config_notif.get('pendencia_coaching', True) and pendencia_coaching
+    if mostrar_coaching:
+        itens_popover.append(('tabler:heart', 'Check-in de Coaching do dia pendente'))
 
-    mostrar_sino = mostrar_posicao or mostrar_diario or mostrar_coaching
-    return not mostrar_posicao, not mostrar_diario, not mostrar_coaching, not mostrar_sino
+    # Aviso de notícia (Fase 2, 2026-08-07) — mesmo motor do badge do Quant
+    # Lab (calendario_economico.janela_de_noticia_ativa), só que agora
+    # também acende o sino global, visível em qualquer aba incluindo
+    # Posição — pedido direto do Jesué após o stop no payroll de 07/08/2026,
+    # já que ele opera na aba Posição e não no Quant Lab.
+    evento_ativo = cal_eco.janela_de_noticia_ativa(datetime.now(), margem_minutos=30)
+    mostrar_noticia = config_notif.get('aviso_noticia', True) and evento_ativo is not None
+    if mostrar_noticia:
+        itens_popover.append(('tabler:alert-triangle', f"Janela de notícia: {evento_ativo['nome']}"))
+
+    mostrar_sino = mostrar_posicao or mostrar_diario or mostrar_coaching or mostrar_noticia
+
+    if itens_popover:
+        conteudo = [dmc.Text('Notificações', size='sm', fw=700, mb='xs')] + [
+            html.Div([
+                DashIconify(icon=icone, width=14, style={'flexShrink': 0, 'color': C['red']}),
+                dmc.Text(texto, size='xs'),
+            ], style={'display': 'flex', 'alignItems': 'center', 'gap': '6px', 'marginBottom': '6px'})
+            for icone, texto in itens_popover
+        ]
+    else:
+        conteudo = [
+            dmc.Text('Notificações', size='sm', fw=700, mb='xs'),
+            dmc.Text('Nenhuma pendência agora.', size='xs', c=C['text2']),
+        ]
+
+    return not mostrar_posicao, not mostrar_diario, not mostrar_coaching, not mostrar_sino, conteudo
+
+
+# News Impact do dia (2026-08-07) — score de quantidade+importância de
+# notícia + recomendação + dias especiais (Payroll/Super Quarta/FOMC/
+# Copom isolados/CPI/IPCA), ver calendario_economico.calcular_news_impact_dia.
+# `interval-slow` (30s) — é um agregado do DIA inteiro, não precisa da
+# cadência de 1s do resto do Quant Lab.
+_NIVEL_NEWS_IMPACT_LABEL = {'alto': 'IMPACTO ALTO', 'medio': 'IMPACTO MÉDIO', 'baixo': 'IMPACTO BAIXO'}
+_NIVEL_NEWS_IMPACT_COR = {'alto': 'red', 'medio': 'yellow', 'baixo': 'green'}
+_ESPECIAL_NEWS_IMPACT_LABEL = {
+    'payroll': ('Payroll', 'tabler:briefcase'),
+    'super_quarta': ('Super Quarta', 'tabler:bolt'),
+    'fomc': ('FOMC', 'tabler:building-bank'),
+    'copom': ('Copom', 'tabler:building-bank'),
+    'cpi': ('CPI (EUA)', 'tabler:chart-line'),
+    'ipca': ('IPCA', 'tabler:chart-line'),
+    'discursos_fed': ('Discursos Fed', 'tabler:microphone-2'),
+}
+
+
+_COR_IMPACTO_BADGE = {'High': 'red', 'Medium': 'yellow', 'Low': 'gray'}
+_LABEL_IMPACTO_BADGE = {'High': 'ALTO', 'Medium': 'MÉDIO', 'Low': 'BAIXO'}
+
+
+def _fmt_tempo_restante(delta: dt.timedelta) -> str:
+    total_min = int(delta.total_seconds() // 60)
+    dias, resto_min = divmod(total_min, 24 * 60)
+    horas, minutos = divmod(resto_min, 60)
+    if dias > 0:
+        return f'em {dias}d {horas}h'
+    if horas > 0:
+        return f'em {horas}h {minutos}min'
+    return f'em {minutos}min'
 
 
 @app.callback(
+    Output('news-impact-nivel-badge', 'children'),
+    Output('news-impact-nivel-badge', 'color'),
+    Output('news-impact-recomendacao', 'children'),
+    Output('news-impact-dias-especiais', 'children'),
+    Output('proximo-evento-nome', 'children'),
+    Output('proximo-evento-impacto-badge', 'children'),
+    Output('proximo-evento-impacto-badge', 'color'),
+    Output('proximo-evento-importancia', 'children'),
+    Output('proximo-evento-tempo', 'children'),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_news_impact_dia(_n_intervals, aba_ativa):
+    """Gate por `aba_ativa` (2026-08-19) — painel Calendário&Notícias só
+    existe no Quant Lab; mesma auditoria/motivo dos outros gates de
+    `interval-slow` acima."""
+    if aba_ativa != 'lab':
+        return (no_update,) * 9
+    info = cal_eco.calcular_news_impact_dia()
+    nivel = info['nivel']
+    cor = _NIVEL_NEWS_IMPACT_COR[nivel]
+    badges_especiais = [
+        dmc.Badge(_ESPECIAL_NEWS_IMPACT_LABEL[chave][0],
+                   leftSection=_icone(_ESPECIAL_NEWS_IMPACT_LABEL[chave][1], tamanho=11),
+                   size='sm', variant='outline', color=cor)
+        for chave in info['dias_especiais'] if chave in _ESPECIAL_NEWS_IMPACT_LABEL
+    ]
+
+    agora = datetime.now(cal_eco.BRT)
+    prox = cal_eco.obter_proximo_evento_relevante(agora)
+    if prox is None:
+        nome_prox, label_prox, cor_prox, importancia_prox, tempo_prox = (
+            'Nenhum evento relevante à vista', '—', 'gray', '', '')
+    else:
+        nome_prox = prox['nome']
+        tempo_prox = f"{_fmt_tempo_restante(prox['datetime_brt'] - agora)} · {prox['datetime_brt'].strftime('%d/%m %H:%M')}"
+        # Grau de importância "cru" (o que o Forex Factory/motor estático
+        # realmente classificou) — mostrado SEMPRE, mesmo quando o badge
+        # principal vira "DISCURSO" (pedido do Jesué, 2026-08-07: não
+        # esconder a importância original só porque o tipo de evento tem
+        # tratamento especial na UI).
+        impacto_prox = prox.get('impacto', 'High' if prox['tipo'] in ('nfp', 'fomc', 'copom') else 'Medium')
+        importancia_prox = f"{prox.get('pais', '—')} · Importância: {_LABEL_IMPACTO_BADGE.get(impacto_prox, impacto_prox)}"
+        if cal_eco._eh_discurso(nome_prox):
+            # Discurso é Low pelo FF, mas imprevisível de verdade — não
+            # rebaixar pra "BAIXO" igual dado agendado de rotina, senão
+            # perde o destaque que era o objetivo de incluir isso aqui.
+            label_prox, cor_prox = 'DISCURSO', 'yellow'
+        else:
+            label_prox = _LABEL_IMPACTO_BADGE.get(impacto_prox, impacto_prox)
+            cor_prox = _COR_IMPACTO_BADGE.get(impacto_prox, 'gray')
+
+    return (_NIVEL_NEWS_IMPACT_LABEL[nivel], cor, info['recomendacao'], badges_especiais,
+            nome_prox, label_prox, cor_prox, importancia_prox, tempo_prox)
+
+
+# Reação Real de Preço (2026-08-07) — Indicador de Sentimento de Notícia,
+# Bloco 1. `interval-slow` (30s) — `cal_eco.obter_reacoes_recentes` já
+# cacheia em memória por evento (nunca re-busca tick do MT5 pro mesmo
+# evento passado 2x), então o custo real por tick é baixo depois da
+# 1ª medição de cada evento do dia.
+@app.callback(
+    Output('reacoes-precos-conteudo', 'children'),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
+    State('store-ativo', 'data'),
+)
+def atualizar_reacoes_precos(_n_intervals, aba_ativa, ativo):
+    """Gate por `aba_ativa` (2026-08-19) — mesmo motivo dos outros gates de
+    `interval-slow` acima (painel só existe no Quant Lab); o custo por
+    tick já era baixo por causa do cache de `obter_reacoes_recentes`, mas
+    ainda evita o round-trip + reconciliação do cliente fora do Lab."""
+    if aba_ativa != 'lab':
+        return no_update
+    reacoes = cal_eco.obter_reacoes_recentes(ativo=ativo or 'WIN')
+    return _conteudo_reacoes_precos(reacoes)
+
+
+@app.callback(
+    Output('btn-backfill-reacoes', 'children'),
+    Input('btn-backfill-reacoes', 'n_clicks'),
+    prevent_initial_call=True,
+)
+def rodar_backfill_reacoes(n_clicks):
+    """Backfill manual (fetch real de tick no MT5, pode demorar) —
+    bloqueante, mesma convenção do botão do Mentor de IA. Roda pros 2
+    ativos, é o que popula a base de comparação histórica pros tipos
+    estáticos recorrentes."""
+    if not n_clicks:
+        return no_update
+    total = cal_eco.backfill_reacoes_estaticas(ativos=('WIN', 'WDO'))
+    return f'{total} reações novas gravadas'
+
+
+# Surpresa Econômica / FRED (2026-08-07) — Indicador de Sentimento de
+# Notícia, Bloco 2. Sem botão manual (ao contrário do Bloco 1) — a
+# consulta FRED já é cacheada em disco por série (TTL 3h) e o filtro de
+# "evento de hoje com mapeamento confirmado" é barato, então dá pra
+# atualizar no próprio tick de 30s sem custo perceptível.
+@app.callback(
+    Output('surpresa-economica-conteudo', 'children'),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_surpresa_economica(_n_intervals, aba_ativa):
+    """Gate por `aba_ativa` (2026-08-19) — mesmo motivo/auditoria dos
+    outros gates de `interval-slow` acima."""
+    if aba_ativa != 'lab':
+        return no_update
+    surpresas = fred_dados.obter_surpresas_recentes()
+    return _conteudo_surpresa_economica(surpresas)
+
+
+# CLIENTSIDE desde 2026-08-25 (Fase 1.6 do upgrade de UX/performance).
+# Era uma callback Python de 6 Outputs disparada por TODO clique de menu —
+# mas ela nao calcula nada: so decide `display:block/none` + `maxWidth`.
+# Pagar um round-trip de rede (e uma vaga na fila do servidor Flask
+# single-process, preso ao GIL) pra isso era exatamente o que fazia a
+# navegacao parecer travada. Agora resolve no navegador, sem rede.
+#
+# `maxWidth`/`margin:auto` (2026-07-31, correcao do Jesue: "veja essas
+# margens muito largas") mora AQUI, por painel — antes era um unico
+# `maxWidth:1600px` em `conteudo-principal` (pai de TODOS os paineis), o
+# que tambem espremia o Diario (grid/galeria querem a largura CHEIA da
+# tela). Dashboard/Quant Lab/Backtesting/Configuracoes continuam centrados
+# numa largura de leitura confortavel; so o Diario (`_ABAS_DIARIO_FILHO`)
+# fica sem esse teto.
+#
+# As constantes vem de `json.dumps` da MESMA lista Python — nao ha segunda
+# fonte de verdade a manter em sincronia.
+app.clientside_callback(
+    f"""
+    function (aba) {{
+        const ABAS_DIARIO = {json.dumps(_ABAS_DIARIO_FILHO)};
+        function estilo(mostrar, comMaxWidth) {{
+            // 1600 -> 1920 (2026-08-26). Medido na tela real do Jesue:
+            // `innerWidth` 2292 px, entao o teto de 1600 deixava 692 px de
+            // margem morta (361 de um lado, 331 do outro) numa tela onde o
+            // conteudo e denso e multi-coluna. Ele ja tinha reclamado de
+            // "margens muito largas" em 2026-07-31 — o teto continua
+            // existindo (nao vira largura livre, que estouraria a medida de
+            // leitura em ultrawide), so subiu pra faixa que a tela dele
+            // usa de fato. E um numero so, facil de calibrar de novo.
+            const base = comMaxWidth ? {{maxWidth: '1920px', margin: '0 auto'}} : {{}};
+            if (!mostrar) base.display = 'none';
+            return base;
+        }}
+        return [
+            estilo(aba === 'dashboard', true),
+            estilo(aba === 'lab', true),
+            estilo(ABAS_DIARIO.indexOf(aba) >= 0, false),
+            estilo(aba === 'back', true),
+            estilo(aba === 'config', true),
+            estilo(aba === 'simulacao_mc', true),
+        ];
+    }}
+    """,
     Output('painel-dashboard', 'style'),
     Output('painel-quantlab', 'style'),
     Output('painel-diario', 'style'),
     Output('painel-back', 'style'),
     Output('painel-config', 'style'),
+    Output('painel-simulacao-mc', 'style'),
     Input('store-aba-ativa', 'data'),
 )
-def atualizar_painel_principal(aba_ativa):
-    """`maxWidth`/`margin:auto` (2026-07-31, correção do Jesué: "veja essas
-    margens muito largas") mora AQUI agora, por painel — antes era um
-    único `maxWidth:1600px` em `conteudo-principal` (pai de TODOS os
-    painéis), o que também espremia o Diário (grid/galeria querem a
-    largura CHEIA da tela). Dashboard/Quant Lab/Backtesting/Configurações
-    continuam centrados numa largura de leitura confortável; só o Diário
-    (`_ABAS_DIARIO_FILHO`) fica sem esse teto."""
-    def _estilo(mostrar, com_max_width=True):
-        base = {'maxWidth': '1600px', 'margin': '0 auto'} if com_max_width else {}
-        if not mostrar:
-            base = {**base, 'display': 'none'}
-        return base
-    return (
-        _estilo(aba_ativa == 'dashboard'),
-        _estilo(aba_ativa == 'lab'),
-        _estilo(aba_ativa in _ABAS_DIARIO_FILHO, com_max_width=False),
-        _estilo(aba_ativa == 'back'),
-        _estilo(aba_ativa == 'config'),
+
+
+# Fase 1.7 do upgrade de UX/performance (2026-08-25): desliga o
+# `interval-live` (1s) por CLIENTSIDE fora do Quant Lab.
+#
+# Os 4 callbacks que ele alimenta (`atualizar_candle_atual`,
+# `atualizar_dashboard`, `atualizar_hero_gauges_valores`,
+# `atualizar_market_view_rastreador_valores`) ja devolvem `no_update`
+# quando `aba_ativa != 'lab'` (correcao de 2026-08-15) — mas um gate de
+# SERVIDOR so impede o TRABALHO, nao o TRAFEGO: a requisicao HTTP sai
+# igual, 4x por segundo, pra sempre, e cada uma ainda custa uma passada do
+# `dash_renderer` na main thread. Medido: ~6,3 POST/s de piso em repouso
+# com os 2 apps abertos, dos quais 4 eram estes.
+#
+# Seguro porque os mesmos 4 callbacks tomam `store-aba-ativa` como INPUT
+# (nao State) — ao voltar pro Quant Lab eles disparam na hora, sem esperar
+# o proximo tick de 1s, e o Interval religa junto.
+app.clientside_callback(
+    "function (aba) { return aba !== 'lab'; }",
+    Output('interval-live', 'disabled'),
+    Input('store-aba-ativa', 'data'),
+)
+
+
+@app.callback(
+    Output('simulacao-mc-resultado', 'children'),
+    Output('simulacao-mc-erro', 'children'),
+    Input('btn-rodar-simulacao-mc', 'n_clicks'),
+    State('mc-taxa-vitoria', 'value'),
+    State('mc-risco-retorno', 'value'),
+    State('mc-risco-operacao', 'value'),
+    State('mc-n-operacoes', 'value'),
+    State('mc-capital-inicial', 'value'),
+    State('store-tema', 'data'),
+    prevent_initial_call=True,
+)
+def rodar_simulacao_monte_carlo(n_clicks, taxa_vitoria, risco_retorno, risco_operacao,
+                                 n_operacoes, capital_inicial, tema):
+    """Item 8 do pacote de vitórias rápidas vs. KTrader (2026-08-22) —
+    ferramenta isolada, parâmetros hipotéticos, não lê dado real de trade.
+    Erros de validação de `simulador_monte_carlo` (ex: taxa fora de 0-100)
+    aparecem em `simulacao-mc-erro`, sem derrubar a callback inteira."""
+    if not n_clicks:
+        return no_update, no_update
+    if any(v is None for v in (taxa_vitoria, risco_retorno, risco_operacao, n_operacoes, capital_inicial)):
+        return no_update, 'Preencha todos os campos antes de rodar a simulação.'
+    try:
+        resultado = smc.simular_performance_monte_carlo(
+            taxa_vitoria=float(taxa_vitoria) / 100,
+            risco_retorno=float(risco_retorno),
+            risco_por_operacao_pct=float(risco_operacao) / 100,
+            n_operacoes=int(n_operacoes),
+            capital_inicial=float(capital_inicial),
+        )
+    except ValueError as e:
+        return no_update, str(e)
+
+    tema = tema or 'light'
+    moeda = 'BRL'
+    x = list(range(len(resultado['evolucao_mais_provavel'])))
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=x, y=resultado['evolucao_melhor_cenario'], name='Melhor Cenário',
+                              line=dict(color=C['green'], width=1, dash='dot')))
+    fig.add_trace(go.Scatter(x=x, y=resultado['evolucao_pior_cenario'], name='Pior Cenário',
+                              line=dict(color=C['red'], width=1, dash='dot')))
+    fig.add_trace(go.Scatter(x=x, y=resultado['evolucao_mais_provavel'], name='Mais Provável',
+                              line=dict(color=C['gold'], width=2)))
+    fig.update_layout(
+        # Era o UNICO `template=` do sistema inteiro (1 de 7 figuras), e
+        # ainda por cima um template de fabrica do Plotly, sem relacao com
+        # a nossa paleta. Fase 2.4 (2026-08-26): passa a usar o mesmo
+        # template das outras.
+        template=dtok.template_plotly(tema),
+        paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+        margin=dict(l=40, r=20, t=20, b=30), height=320,
+        xaxis_title='Operações', yaxis_title='Capital (R$)',
+        legend=dict(orientation='h', y=1.15),
     )
+
+    cards = _grupo_cards_estatistica('Resultado da Simulação', [
+        _card_estatistica('Capital Final Médio', metricas.formatar_moeda(resultado['capital_final_medio'], moeda)),
+        _card_estatistica('Retorno Médio', f"{resultado['retorno_medio_pct'] * 100:+.2f}%",
+                           cor=C['green'] if resultado['retorno_medio_pct'] >= 0 else C['red']),
+        _card_estatistica('Melhor Resultado (95º pct.)', metricas.formatar_moeda(resultado['melhor_resultado'], moeda),
+                           cor=C['green']),
+        _card_estatistica('Pior Resultado (5º pct.)', metricas.formatar_moeda(resultado['pior_resultado'], moeda),
+                           cor=C['red']),
+        _card_estatistica('Drawdown Máximo', f"{resultado['drawdown_maximo_pct'] * 100:.2f}%", cor=C['red']),
+        _card_estatistica('Ganho Médio', metricas.formatar_moeda(resultado['ganho_medio'], moeda), cor=C['green']),
+        _card_estatistica('Perda Média', metricas.formatar_moeda(-resultado['perda_media'], moeda), cor=C['red']),
+    ], crescer=True)
+
+    return html.Div([
+        dcc.Graph(figure=fig, config={'displayModeBar': False}, style={'width': '100%'}),
+        html.Div(cards, style={'marginTop': '12px'}),
+    ]), ''
+
+
+@app.callback(
+    Output('painel-diario-titulo-texto', 'children'),
+    Input('store-aba-ativa', 'data'),
+)
+def atualizar_titulo_painel_diario(aba_ativa):
+    return _TITULOS_DIARIO_FILHO.get(aba_ativa, 'DIÁRIO DE TRADE')
 
 
 # Ponte de seção pro iframe do Diário (Task #34, rollout TradeZella) —
@@ -6305,7 +9631,7 @@ app.clientside_callback(
     """
     function(secaoAtiva) {
         window.SQ_SECAO = window.SQ_SECAO || {};
-        var secoesFilho = ['historico', 'estrategias', 'posicao', 'padroes', 'bem_estar'];
+        var secoesFilho = ['historico', 'estrategias', 'posicao', 'padroes', 'bem_estar', 'contas_carteiras'];
         if (secoesFilho.indexOf(secaoAtiva) === -1) return '';
         window.SQ_SECAO.atual = secaoAtiva;
         var iframe = document.querySelector('#painel-diario iframe');
@@ -6364,6 +9690,57 @@ def gerar_mentor_ia(n_clicks):
         return conteudo, no_update
     cache = ai_analyst.carregar_analise_diaria()
     return _conteudo_mentor_ia(cache), 'Gerar nova análise'
+
+
+@app.callback(
+    Output('mentor-noticias-conteudo', 'children'),
+    Output('btn-gerar-mentor-noticias', 'children'),
+    Output('mentor-noticias-sentimento-badge', 'children'),
+    Input('btn-gerar-mentor-noticias', 'n_clicks'),
+    prevent_initial_call=True,
+)
+def gerar_mentor_noticias(n_clicks):
+    """Gera (ou regenera) a leitura do Mentor de IA sobre o calendário
+    econômico do dia + manchetes reais (Bloco 3). Mesmo contrato de
+    `gerar_mentor_ia` — bloqueante, dcc.Loading cobre a espera."""
+    if not n_clicks:
+        return no_update, no_update, no_update
+    resumo = cal_eco.montar_resumo_para_mentor_ia()
+    resultado = ai_analyst.gerar_analise_noticias_dia(resumo)
+    if resultado.get('erro'):
+        conteudo = html.Div(_texto_com_icone('tabler:alert-triangle', resultado['erro']),
+                             style={'fontSize': '12px', 'color': C['red'], 'display': 'flex', 'alignItems': 'center', 'gap': '4px'})
+        return conteudo, no_update, no_update
+    cache = ai_analyst.carregar_analise_noticias()
+    return _conteudo_mentor_noticias(cache), 'Gerar nova leitura', _badge_sentimento_noticia(cache.get('sentimento'))
+
+
+@app.callback(
+    Output('mentor-noticias-conteudo', 'children', allow_duplicate=True),
+    Output('btn-gerar-mentor-noticias', 'children', allow_duplicate=True),
+    Output('mentor-noticias-sentimento-badge', 'children', allow_duplicate=True),
+    Input('interval-slow', 'n_intervals'),
+    Input('store-aba-ativa', 'data'),
+    prevent_initial_call=True,
+)
+def atualizar_mentor_noticias_auto(_n_slow, aba_ativa):
+    """Reflete na UI a geração automática que roda em `carregar_bases`
+    (2026-08-21, ver comentário lá) — sem isso, mesmo gerando sozinho em
+    background, o card só mostraria a leitura nova depois de um F5 manual
+    (o card é casca estática, montada 1x). Mesma cadência/gate de
+    `atualizar_news_impact_dia` (interval-slow + aba_ativa=='lab') —
+    barato: só releitura do cache em disco, NUNCA chama a API aqui (quem
+    gera é só `carregar_bases`/o clique manual)."""
+    if aba_ativa != 'lab':
+        return no_update, no_update, no_update
+    cache = ai_analyst.carregar_analise_noticias()
+    hoje = date.today().isoformat()
+    ja_gerou_hoje = bool(cache) and cache.get('data') == hoje
+    return (
+        _conteudo_mentor_noticias(cache),
+        'Gerar nova leitura' if ja_gerou_hoje else 'Gerar leitura de hoje',
+        _badge_sentimento_noticia(cache.get('sentimento') if ja_gerou_hoje else None),
+    )
 
 
 @app.callback(
@@ -6498,6 +9875,29 @@ def atualizar_stats_visiveis_calendario(valores):
 
 
 @app.callback(
+    Output('diario-estat-ativo', 'data'),
+    Output('diario-estat-ativo', 'value'),
+    Input('diario-estat-carteira', 'value'),
+    prevent_initial_call=True,
+)
+def atualizar_opcoes_ativo_por_carteira(carteira_id):
+    """Filtro por Carteira (2026-08-18) — restringe as opções do
+    MultiSelect de Ativo aos ativos da Carteira selecionada (ADITIVO, nunca
+    substitui o MultiSelect); sem Carteira selecionada, volta a mostrar o
+    catálogo inteiro (`contas_ativos.ativos_diario()`, comportamento de
+    sempre). Reseta a seleção de Ativo pra vazio a cada troca de Carteira —
+    evita ficar com um ativo selecionado que já não pertence às opções
+    novas."""
+    if carteira_id is None:
+        ativos = contas_ativos.ativos_diario()
+    else:
+        df = contas_ativos.listar_carteiras()
+        linha = df[df['id'] == int(carteira_id)]
+        ativos = list(linha.iloc[0]['ativos']) if not linha.empty else []
+    return [{'label': a, 'value': a} for a in ativos], []
+
+
+@app.callback(
     Output('diario-cards-conteudo', 'children'),
     Output('diario-calendario-grid', 'children'),
     Output('diario-calendario-label-mes', 'children'),
@@ -6508,12 +9908,14 @@ def atualizar_stats_visiveis_calendario(valores):
     Input('diario-calendario-mes', 'data'),
     Input('diario-modo-ano', 'data'),
     Input('store-calendario-stats-visiveis', 'data'),
+    Input('diario-estat-carteira', 'value'),
     Input('diario-estat-ativo', 'value'),
+    Input('diario-estat-simulados', 'checked'),
     State('store-tema', 'data'),
 )
-def atualizar_periodo_estatisticas(mes_atual, modo_ano, stats_visiveis, ativo, tema_atual):
+def atualizar_periodo_estatisticas(mes_atual, modo_ano, stats_visiveis, carteira_id, ativos, modo_simulador, tema_atual):
     """Recalcula estatísticas + calendário a cada troca de mês/ano/toggle/
-    ativo — ver `diario_app_98.py::atualizar_periodo_estatisticas_98` pro
+    ativo(s) — ver `diario_app_98.py::atualizar_periodo_estatisticas_98` pro
     raciocínio completo. Só atualiza `children`/`style` de componentes que já
     existem (criados 1x em `_construir_diario_estatisticas`) — NUNCA
     substitui os botões de navegação inteiros, pra não repetir o bug de
@@ -6526,32 +9928,288 @@ def atualizar_periodo_estatisticas(mes_atual, modo_ano, stats_visiveis, ativo, t
     marcar/desmarcar uma stat no calendário precisa remontar a grade na
     hora, sem esperar trocar de mês.
 
-    `diario-estat-ativo` (Fase 4 da integração cTrader, 2026-08-06) filtra
-    tudo pra um único ativo — `None`/`''` (opção "Todos") preserva o
-    comportamento de sempre (consolidado, sempre BRL)."""
+    `diario-estat-ativo` (Fase 4 da integração cTrader, 2026-08-04;
+    multi-select 2026-08-06) filtra pra qualquer subconjunto de ativos —
+    lista vazia (opção "Todos os Ativos") preserva o comportamento de
+    sempre (consolidado, sempre BRL). Ver `calcular_estatisticas` pro
+    raciocínio de qual moeda cada combinação usa.
+
+    `diario-estat-carteira` (Filtro por Carteira, 2026-08-18) só entra em
+    jogo quando `diario-estat-ativo` está vazio ("Todos") — nesse caso, em
+    vez do consolidado geral, usa os ativos da Carteira selecionada. Se o
+    usuário já escolheu ativos específicos no MultiSelect, a Carteira só
+    serviu pra restringir as OPÇÕES dele (ver
+    `atualizar_opcoes_ativo_por_carteira`), não filtra de novo aqui.
+
+    `diario-estat-simulados` (2026-08-13, "Modo Simulador" — irmão do
+    toggle equivalente no Histórico do Diário) inverte TODA a leitura
+    desta aba (cards, calendário, evolução, pontuação por ativo) pra só
+    trades simulados, nunca uma mistura — repassado a
+    `dt.pontuacao_por_ativo`/`dt.calcular_estatisticas`/`dt.
+    detalhe_dias_calendario` aqui, e a `dt.evolucao_metricas_expandida`
+    via `_cards_ou_vazio_estatisticas`."""
     if not mes_atual:
         return (no_update,) * 7
     ano, mes = (int(x) for x in mes_atual.split('-'))
     modo_ano = bool(modo_ano)
-    ativo = ativo or None
+    ativos = ativos or None
+    if ativos is None and carteira_id is not None:
+        df_carteira = contas_ativos.listar_carteiras()
+        linha_carteira = df_carteira[df_carteira['id'] == int(carteira_id)]
+        if not linha_carteira.empty:
+            ativos = list(linha_carteira.iloc[0]['ativos']) or None
+    modo_simulador = bool(modo_simulador)
+    mes_efetivo = None if modo_ano else mes
+    # Item C do pacote de vitórias rápidas vs. KTrader (2026-08-21) — repassa
+    # a Carteira selecionada pra `calcular_estatisticas` só pra ler
+    # `risco_retorno_minimo` do cadastro (não filtra ativos de novo aqui,
+    # isso já foi resolvido acima). BUG REAL corrigido 2026-08-23: agora
+    # TAMBÉM repassado pra `pontuacao_por_ativo`/`detalhe_dias_calendario`
+    # — as duas passaram a excluir trade de OUTRA conta que só compartilha
+    # o mesmo ativo (ver `contas_ativos.id_conta_por_login`), mesmo fix já
+    # aplicado em `calcular_estatisticas`.
+    id_carteira_efetivo = int(carteira_id) if carteira_id is not None else None
+    pontuacao_ativo = dt.pontuacao_por_ativo(ano=ano, mes=mes_efetivo, ativos=ativos, is_simulated=modo_simulador,
+                                              id_carteira=id_carteira_efetivo)
     if modo_ano:
-        stats = dt.calcular_estatisticas(ano=ano, ativo=ativo)
+        stats = dt.calcular_estatisticas(ano=ano, ativos=ativos, is_simulated=modo_simulador,
+                                          id_carteira=id_carteira_efetivo)
         grade = _grade_calendario_anual(stats['por_mes'], ano, tema_atual or 'light', stats.get('moeda', 'BRL'))
     else:
-        stats = dt.calcular_estatisticas(ano=ano, mes=mes, ativo=ativo)
-        detalhe_dias = dt.detalhe_dias_calendario(ano=ano, mes=mes, ativo=ativo)
+        stats = dt.calcular_estatisticas(ano=ano, mes=mes, ativos=ativos, is_simulated=modo_simulador,
+                                          id_carteira=id_carteira_efetivo)
+        detalhe_dias = dt.detalhe_dias_calendario(ano=ano, mes=mes, ativos=ativos, is_simulated=modo_simulador,
+                                                   id_carteira=id_carteira_efetivo)
         grade = _grade_calendario(stats['por_dia'], detalhe_dias, ano, mes, stats_visiveis, tema_atual or 'light',
                                    stats.get('moeda', 'BRL'))
     return (
         _cards_ou_vazio_estatisticas(stats, tema_atual or 'light', ano=ano, mes=None if modo_ano else mes,
-                                      ativo=ativo),
+                                      ativo=ativos, is_simulated=modo_simulador, id_carteira=id_carteira_efetivo),
         grade,
         _NOMES_MES[mes],
         str(ano),
         _estilo_toggle_trilho(modo_ano),
         _estilo_toggle_bolinha(modo_ano),
-        _resto_periodo_estatisticas(stats, tema_atual or 'light'),
+        _resto_periodo_estatisticas(stats, tema_atual or 'light', pontuacao_ativo),
     )
+
+
+
+# =============================================================================
+# Personalizar Dashboard (Fase 5 do upgrade de UX/Design, 2026-08-26)
+# =============================================================================
+
+# Abre/fecha o painel — CLIENTSIDE: e so `display`, nao ha razao pra um
+# round-trip de rede. O botao NUNCA e recriado (mora estatico no layout),
+# entao `n_clicks` nao reseta.
+app.clientside_callback(
+    """
+    function (n) {
+        if (!n) { return {display: 'none'}; }
+        return (n % 2 === 1) ? {display: 'block'} : {display: 'none'};
+    }
+    """,
+    Output('painel-personalizar', 'style'),
+    Input('btn-personalizar-abrir', 'n_clicks'),
+)
+
+
+@app.callback(
+    Output('store-dashboard-layout', 'data'),
+    Output('personalizar-status', 'children', allow_duplicate=True),
+    Input({'type': 'personalizar-olho', 'slug': ALL}, 'n_clicks'),
+    Input({'type': 'personalizar-sobe', 'slug': ALL}, 'n_clicks'),
+    Input({'type': 'personalizar-desce', 'slug': ALL}, 'n_clicks'),
+    Input('btn-personalizar-restaurar', 'n_clicks'),
+    State('store-dashboard-layout', 'data'),
+    prevent_initial_call=True,
+)
+def alterar_layout_dashboard(_olhos, _sobe, _desce, _restaurar, layout_atual):
+    """Aplica olho/subir/descer/restaurar sobre o store de layout.
+
+    Escreve so no STORE, nunca no disco — salvar e um ato explicito do
+    Jesue no botao "Salvar configuracoes". Assim da pra experimentar a
+    ordem e desistir fechando o painel, sem ter mudado nada de verdade.
+
+    Os 3 grupos de botao sao pattern-matching e ESTATICOS (criados uma vez
+    em `_linha_personalizar`), entao `n_clicks` nunca reseta e o
+    `callback_context` sempre identifica o clique certo."""
+    gatilho = callback_context.triggered_id
+    if not gatilho:
+        return no_update, no_update
+
+    cfg = _layout_efetivo(layout_atual)
+    ocultos = list(cfg.get('ocultos') or [])
+    ordem = _ordenar_blocos(_SLUGS_PERSONALIZAVEIS, list(cfg.get('ordem') or []), [])
+
+    if gatilho == 'btn-personalizar-restaurar':
+        return {'ocultos': [], 'ordem': []}, 'Voltou ao padrao — falta salvar.'
+
+    slug = gatilho.get('slug') if isinstance(gatilho, dict) else None
+    tipo = gatilho.get('type') if isinstance(gatilho, dict) else None
+    if not slug or slug not in _SLUGS_PERSONALIZAVEIS:
+        return no_update, no_update
+
+    nome = _NOME_BLOCO.get(slug, slug)
+    if tipo == 'personalizar-olho':
+        if slug in ocultos:
+            ocultos.remove(slug)
+            ui.notificar(f'"{nome}" voltou a aparecer no dashboard.', 'positivo')
+        else:
+            ocultos.append(slug)
+            ui.notificar(f'"{nome}" foi escondido do dashboard.', 'atencao')
+    elif tipo in ('personalizar-sobe', 'personalizar-desce'):
+        i = ordem.index(slug)
+        j = i - 1 if tipo == 'personalizar-sobe' else i + 1
+        if 0 <= j < len(ordem):
+            ordem[i], ordem[j] = ordem[j], ordem[i]
+            ui.notificar(f'"{nome}" agora é o {j + 1}º bloco.', 'info')
+        else:
+            # Ja esta na ponta — avisar e melhor que o silencio que fez o
+            # Jesue achar que o botao estava quebrado.
+            ui.notificar(f'"{nome}" já está na ponta da lista.', 'neutro')
+            return no_update, no_update
+
+    return {'ocultos': ocultos, 'ordem': ordem}, 'Alterado — falta salvar.'
+
+
+@app.callback(
+    [Output({'type': 'personalizar-linha', 'slug': slug}, 'style') for slug in _SLUGS_PERSONALIZAVEIS],
+    [Output({'type': 'personalizar-olho', 'slug': slug}, 'children') for slug in _SLUGS_PERSONALIZAVEIS],
+    [Output({'type': 'personalizar-nome', 'slug': slug}, 'style') for slug in _SLUGS_PERSONALIZAVEIS],
+    [Output({'type': 'personalizar-chip', 'slug': slug}, 'children') for slug in _SLUGS_PERSONALIZAVEIS],
+    Input('store-dashboard-layout', 'data'),
+)
+def refletir_layout_nos_controles(layout):
+    """Espelha o store nas 7 linhas do painel.
+
+    O detalhe que faz esta feature existir sem recriar nada: a REORDENACAO
+    e feita pela propriedade CSS `order` do flexbox. A linha nunca sai do
+    DOM nem troca de lugar na arvore React — so muda um numero no `style`.
+    E por isso que os botoes dentro dela podem ser estaticos e imunes ao
+    reset de `n_clicks`.
+
+    O olho tambem so troca o ICONE (`children` do ActionIcon), nunca o
+    ActionIcon inteiro — mesmo raciocinio."""
+    cfg = _layout_efetivo(layout)
+    ocultos = set(cfg.get('ocultos') or [])
+    ordem = _ordenar_blocos(_SLUGS_PERSONALIZAVEIS, list(cfg.get('ordem') or []), [])
+    posicao = {slug: i for i, slug in enumerate(ordem)}
+
+    estilos, icones, nomes, chips = [], [], [], []
+    for slug in _SLUGS_PERSONALIZAVEIS:
+        escondido = slug in ocultos
+        # Feedback FORTE de propósito (2026-08-26). A 1ª versão marcava o
+        # estado escondido só com `opacity: 0.45` — e o Jesué reportou
+        # "clico e não acontece nada". Estava funcionando; o que faltava era
+        # perceber. O bloco afetado fica dezenas de linhas ABAIXO da dobra,
+        # então a única pista visível era um clarão sutil numa linha. Agora
+        # a linha inteira muda de fundo, o nome fica riscado e aparece um
+        # chip "oculto" — mais um toast, que é impossível de não ver.
+        estilos.append({
+            'display': 'flex', 'alignItems': 'center', 'gap': '8px',
+            'padding': '6px 10px', 'borderRadius': '8px',
+            'border': f'1px solid {C["border"]}', 'marginBottom': '6px',
+            'order': posicao.get(slug, 99),
+            'background': ui._tinta('neutro', 0.10) if escondido else 'transparent',
+        })
+        icones.append(DashIconify(icon='tabler:eye-off' if escondido else 'tabler:eye', width=16))
+        nomes.append({'flex': '1',
+                       'textDecoration': 'line-through' if escondido else 'none',
+                       'opacity': '0.55' if escondido else '1'})
+        chips.append(ui.badge_status('oculto', 'neutro') if escondido else None)
+    return (*estilos, *icones, *nomes, *chips)
+
+
+@app.callback(
+    Output('personalizar-status', 'children'),
+    Input('btn-personalizar-salvar', 'n_clicks'),
+    State('store-dashboard-layout', 'data'),
+    prevent_initial_call=True,
+)
+def salvar_layout_dashboard(n_clicks, layout):
+    """Persiste em `config_operacional`. Retorna False quando a trava esta
+    ocupada — mesmo contrato dos outros `definir_*` do modulo."""
+    if not n_clicks:
+        return no_update
+    cfg = _layout_efetivo(layout)
+    ok = config_operacional.definir_dashboard_layout(
+        ocultos=list(cfg.get('ocultos') or []),
+        ordem=list(cfg.get('ordem') or []))
+    if ok:
+        ui.notificar('Layout do dashboard salvo.', 'positivo', titulo='Salvo')
+        return 'Salvo.'
+    ui.notificar('Nao consegui salvar o layout agora — tente de novo.', 'negativo',
+                 titulo='Falha ao salvar')
+    return 'Ocupado — tente de novo.'
+
+
+@app.callback(
+    Output('diario-blocos-coluna-esq', 'children'),
+    Output('diario-blocos-coluna-dir', 'children'),
+    Output('diario-blocos-alltime', 'children'),
+    Output('store-blocos-assinatura', 'data'),
+    Input('store-tema', 'data'),
+    Input('store-aba-ativa', 'data'),
+    Input('store-dashboard-layout', 'data'),
+    State('store-blocos-assinatura', 'data'),
+)
+def atualizar_blocos_alltime(tema_atual, aba_ativa, layout, assinatura_anterior):
+    """Preenche os 3 containers de blocos ALL-TIME do painel-dashboard
+    (2026-08-25, Fase 1.5 do upgrade de UX/performance).
+
+    Corrige um bug real: esses blocos eram montados dentro do `app.layout`
+    ESTATICO e ficavam como IRMAOS de `diario-resto-periodo-conteudo`, nao
+    filhos — nenhuma callback os alcancava. Resultado: dado congelado no
+    instante do start do processo, e figuras Plotly presas ao `tema`
+    capturado no import (nunca trocavam de cor no toggle claro/escuro).
+
+    Dispara em 2 situacoes, nao em polling:
+      - `store-tema` muda      -> re-tematiza na hora (era o bug visivel);
+      - `store-aba-ativa` muda -> ao ENTRAR no Dashboard, refaz o calculo,
+        entao o dado nunca fica mais velho que a ultima navegacao.
+
+    O gate por painel e obrigatorio: sem ele, todo clique de menu (Quant
+    Lab, Backtesting, Config...) pagaria os ~305 ms de recalculo pra
+    preencher algo invisivel.
+
+    ATENCAO ao mexer: nao ha nenhum elemento CLICAVEL dentro destes 3
+    containers hoje. Se algum dia entrar um botao aqui, ele nao pode ser
+    recriado por uma callback que ele mesmo dispara — e a armadilha de
+    `n_clicks` documentada no CLAUDE.md."""
+    if aba_ativa != 'dashboard':
+        return no_update, no_update, no_update, no_update
+
+    # Short-circuit por assinatura (2026-08-26) — CORRECAO DE REGRESSAO que
+    # eu mesmo introduzi na Fase 1.5.
+    #
+    # Ao tirar estes 8 blocos do layout estatico, eles passaram a ser
+    # reconstruidos por callback disparada em `store-aba-ativa`. Efeito
+    # colateral nao previsto: TODO retorno ao Dashboard pagava ~305 ms de
+    # recalculo + o render de ~1.400 componentes, no caminho critico do
+    # clique de menu. O Jesue reportou "a navegacao no menu esta lenta" —
+    # estava certo, e a causa era esta.
+    #
+    # A assinatura cobre as 3 coisas que REALMENTE mudam o conteudo: tema,
+    # preferencia de layout, e o mtime do parquet do diario (ou seja, trade
+    # novo). Voltar pro Dashboard sem nenhuma delas ter mudado agora custa
+    # `no_update` — o mesmo padrao de signature-diffing ja usado no trio de
+    # 6s do Diario (ver PENDENCIAS 2026-08-19).
+    try:
+        caminho = persistencia._caminho_diario()
+        marca_dados = caminho.stat().st_mtime if caminho.exists() else 0
+    except Exception:
+        marca_dados = 0
+    assinatura = json.dumps([tema_atual, layout, marca_dados], sort_keys=True, default=str)
+    # A comparacao e contra o STORE (por aba), nunca contra estado de
+    # modulo: `assinatura_anterior` e None numa aba recem-carregada, entao
+    # o primeiro render SEMPRE acontece.
+    if assinatura_anterior == assinatura:
+        return no_update, no_update, no_update, no_update
+
+    esquerda, direita, alltime = _blocos_alltime(tema_atual or 'light', layout)
+    return esquerda, direita, alltime, assinatura
+
 
 
 # Output mudou de `store-diario-sub-aba` (Store do FILHO) pra
@@ -6585,6 +10243,15 @@ if __name__ == '__main__':
     # painel 'painel-diario' acima) — lança automaticamente se ainda não
     # estiver de pé. Idempotente: não duplica se já tiver subido.
     gp.garantir_processo_filho(8053, 'diario_app_classico.py', str(Path(__file__).parent))
+
+    # Sync da 2ª conta MT5 ("Conta 2" — uso atual: Copa BTG 2026, mas o
+    # identificador é genérico de propósito, ver cabeçalho de
+    # `mt5_sync_conta2.py`) — processo separado por precisar da sua
+    # PRÓPRIA conexão IPC MT5. Lançado sempre (idempotente, mesmo padrão
+    # do Diário) — fica em espera sozinho enquanto
+    # `config_operacional.mt5_conta2_sync_ativo()` estiver desligado ou o
+    # caminho do 2º terminal não estiver configurado ainda.
+    gp.garantir_processo_filho(8054, 'mt5_sync_conta2.py', str(Path(__file__).parent))
 
     print("=" * 60)
     print("  SUPER QUANT — Anticovardia")
