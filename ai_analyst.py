@@ -4,6 +4,7 @@
 
 import json
 import os
+import re
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -16,6 +17,7 @@ import diario_trade
 import persistencia
 import tracados as tracados_mod
 import metricas as metricas_mod
+import noticias_rss
 
 
 def _eh_preco(texto: str) -> float | None:
@@ -535,4 +537,333 @@ def gerar_analise_evolucao_operacional(resumo_dados: str, modelo: str | None = N
                 "tokens_usados": resultado.get("tokens_usados", 0),
                 "gerado_em": datetime.now().isoformat(),
             })
+        return resultado
+
+
+# -----------------------------------------------------------------------------
+# MENTOR DE IA — Análise de Notícias do Dia (2026-08-07, pedido do Jesué
+# depois do stop real no payroll de 07/08/2026). Mesmo padrão de cache/
+# lock/geração de `gerar_analise_evolucao_operacional` acima, arquivo e
+# prompt próprios. Só dado ESTRUTURADO do calendário econômico
+# (`calendario_economico.montar_resumo_para_mentor_ia`) — SEM acesso a
+# texto de notícia real: o widget de manchetes do FinancialJuice é um
+# iframe de outra origem, não tem como ler o conteúdo de dentro dele
+# (mesma restrição de navegador que já impediu traduzir o widget).
+# -----------------------------------------------------------------------------
+
+def _caminho_analise_noticias():
+    return cfg.PASTA_BASE_PROCESSADA / "mentor_analise_noticias.json"
+
+
+def _caminho_analise_noticias_lock():
+    return cfg.PASTA_BASE_PROCESSADA / ".mentor_analise_noticias.lock"
+
+
+@contextmanager
+def _lock_analise_noticias():
+    caminho = _caminho_analise_noticias_lock()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    if caminho.exists():
+        try:
+            idade = time.time() - caminho.stat().st_mtime
+        except FileNotFoundError:
+            idade = 0
+        if idade > _MENTOR_LOCK_STALE_SEGUNDOS:
+            try:
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
+    try:
+        fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            caminho.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def carregar_analise_noticias() -> dict | None:
+    """Última análise de notícias gerada — mesmo formato de
+    `carregar_analise_diaria`. `data` é a data do CALENDÁRIO analisado
+    (não a data de geração) — a UI compara contra o dia de hoje pra saber
+    se a análise em cache ainda vale ou precisa regenerar."""
+    caminho = _caminho_analise_noticias()
+    if not caminho.exists():
+        return None
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _salvar_analise_noticias(dados: dict) -> None:
+    caminho = _caminho_analise_noticias()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho_tmp = caminho.with_name(f"{caminho.stem}.tmp{os.getpid()}{caminho.suffix}")
+    with open(caminho_tmp, "w", encoding="utf-8") as f:
+        json.dump(dados, f, ensure_ascii=False, indent=2)
+    os.replace(caminho_tmp, caminho)
+
+
+_PADRAO_SENTIMENTO_JSON = re.compile(r'SENTIMENTO_JSON:\s*(\{.*\})', re.DOTALL)
+_NIVEIS_SENTIMENTO_VALIDOS = {'medo', 'neutro', 'ganancia'}
+
+
+def _montar_prompt_analise_noticias(resumo_calendario: str, manchetes: list[dict]) -> str:
+    """Prompt do Mentor de IA pro calendário econômico do dia. Tom DIRETO
+    (mesmo padrão de `_montar_prompt_evolucao_operacional`) — o Jesué não
+    opera notícia, só quer saber se precisa de cautela extra com ordem
+    pendurada em algum horário específico. Orçamento de resposta ampliado
+    pra ~200 tokens (2026-08-07, pedido do Jesué: "mais análises sobre o
+    dia") — cabe o 5º ponto (reação real vs. esperado) e o 6º ponto novo
+    (manchetes reais, Bloco 3 do Indicador de Sentimento de Notícia) sem
+    espremer os demais.
+
+    `manchetes` vem de `noticias_rss.obter_manchetes_investinglive()` —
+    RSS real em inglês, o Mentor traduz/interpreta na resposta (pedido
+    original do Jesué: "as notícias estão em inglês, vamos facilitar a
+    interpretação")."""
+    bloco_manchetes = "Nenhuma manchete disponível no momento."
+    if manchetes:
+        linhas_manchetes = [f'- "{m["titulo"]}"' for m in manchetes[:10]]
+        bloco_manchetes = '\n'.join(linhas_manchetes)
+
+    return f"""Você é o mentor de trading do Jesué — day trader de WIN/WDO
+(mini índice e mini dólar, B3), price action puro, NÃO opera notícia. Ele
+quer uma leitura do calendário econômico de hoje pra saber se precisa de
+cautela extra com ordem pendurada, baseada SOMENTE nos dados abaixo
+(nunca invente evento, número, reação ou manchete que não esteja aqui).
+
+---CALENDÁRIO E REAÇÃO DE PREÇO DE HOJE---
+{resumo_calendario}
+---
+
+---MANCHETES RECENTES (RSS real, em inglês, mais recentes primeiro)---
+{bloco_manchetes}
+---
+
+Responda em português, tom DIRETO e objetivo, até ~200 palavras:
+1. Resuma o dia em 1-2 frases (o que tem de relevante — não liste tudo).
+2. Diga se ele deve evitar deixar ordem pendurada em algum horário
+   específico, e qual.
+3. Eventos marcados [DISCURSO] no calendário (falas de autoridades do
+   Fed/governo) NÃO têm horário de reação previsível — um comentário fora
+   do script pode mexer o mercado a qualquer momento durante a fala.
+   Se houver algum hoje, avise que a cautela nesse caso é pelo período
+   inteiro da fala, não um horário exato como nos dados agendados.
+4. SE houver dado de "Reação real de preço" no resumo: comente se a
+   reação do WIN/WDO parece proporcional ao evento ou destoou (ex:
+   reação grande demais pra um evento de importância baixa, ou reação
+   fraca pra um evento de alto impacto é, em si, informação — pode
+   indicar que o mercado já esperava o número, ou que tem outra coisa
+   pesando no dia). Cite o percentil histórico quando disponível. Se
+   NÃO houver esse dado ainda, não invente — só não comenta esse ponto.
+5. Traduza/resuma em 1-2 frases o que as manchetes acima dizem de
+   relevante pro dia de operação (se houver alguma) — e SE der pra notar
+   incongruência entre o que a manchete diz e como o preço reagiu
+   (ponto 4), aponte isso explicitamente. Se não houver manchete
+   relevante, diga isso e siga.
+6. Se não houver nada relevante no dia, diga isso claramente — não
+   invente cautela onde não precisa.
+
+Nunca apresente probabilidade como certeza. Nunca recomende operar a
+notícia — o Jesué não faz isso.
+
+Depois da resposta em português, numa ÚLTIMA linha SEPARADA, classifique
+o sentimento geral do dia (medo/ganância) baseado SOMENTE no que está
+acima, no formato EXATO (sem markdown, sem explicação adicional nessa
+linha):
+SENTIMENTO_JSON: {{"nivel": "medo|neutro|ganancia", "intensidade": 0-100, "justificativa": "1 frase curta"}}"""
+
+
+def _extrair_sentimento(texto: str) -> tuple[str, dict | None]:
+    """Separa o texto exibível na UI da linha SENTIMENTO_JSON final e
+    valida o JSON — nunca confia cegamente no formato do modelo (pode vir
+    com typo, campo faltando, nível fora do vocabulário esperado).
+    Retorna (texto_sem_a_linha, sentimento_ou_none)."""
+    m = _PADRAO_SENTIMENTO_JSON.search(texto)
+    if not m:
+        return texto, None
+    texto_limpo = texto[:m.start()].strip()
+    try:
+        bruto = json.loads(m.group(1))
+        nivel = bruto.get('nivel')
+        intensidade = bruto.get('intensidade')
+        if nivel not in _NIVEIS_SENTIMENTO_VALIDOS:
+            return texto_limpo, None
+        intensidade = max(0, min(100, int(intensidade)))
+        return texto_limpo, {
+            'nivel': nivel, 'intensidade': intensidade,
+            'justificativa': str(bruto.get('justificativa', ''))[:200],
+        }
+    except Exception:
+        return texto_limpo, None
+
+
+def gerar_analise_noticias_dia(resumo_calendario: str, modelo: str | None = None) -> dict:
+    """Gera a leitura do calendário econômico do dia (+ manchetes reais do
+    RSS, Bloco 3) e já GRAVA no cache se bem-sucedida (mesmo contrato de
+    `gerar_analise_evolucao_operacional` — só sucesso é cacheado, erro/429
+    nunca "gasta" a geração do dia sem mostrar nada)."""
+    if not resumo_calendario.strip():
+        return {"erro": "Sem dado de calendário suficiente pra gerar uma análise ainda."}
+    with _lock_analise_noticias() as adquirida:
+        if not adquirida:
+            return {"erro": "Já existe uma geração em andamento — aguarde terminar."}
+        manchetes = noticias_rss.obter_manchetes_investinglive()
+        prompt = _montar_prompt_analise_noticias(resumo_calendario, manchetes)
+        resultado = _despachar_para_modelo(prompt, modelo)
+        if resultado.get("texto"):
+            texto_limpo, sentimento = _extrair_sentimento(resultado["texto"])
+            _salvar_analise_noticias({
+                "data": datetime.now().date().isoformat(),
+                "texto": texto_limpo,
+                "sentimento": sentimento,
+                "modelo_usado": resultado.get("modelo_usado", modelo or "gemini"),
+                "tokens_usados": resultado.get("tokens_usados", 0),
+                "gerado_em": datetime.now().isoformat(),
+            })
+        return resultado
+
+
+# -----------------------------------------------------------------------------
+# Backtest com análise por IA (Item J da Fase 2 vs. KTrader, 2026-08-24) —
+# mesmo padrão de cache/lock/geração de `gerar_analise_evolucao_operacional`
+# acima, mas cache POR TRADE+PARÂMETROS (não por dia): o Jesué pode rodar
+# várias simulações "e se" diferentes pro MESMO trade (stop/alvo variando),
+# cada combinação merece sua própria análise — sem "gastar" API de novo se
+# ele clicar 2x com os MESMOS parâmetros.
+# -----------------------------------------------------------------------------
+
+_BACKTEST_IA_LOCK_STALE_SEGUNDOS = 60
+
+
+def _caminho_analise_backtest():
+    return cfg.PASTA_BASE_PROCESSADA / "mentor_analise_backtest.json"
+
+
+def _caminho_analise_backtest_lock():
+    return cfg.PASTA_BASE_PROCESSADA / ".mentor_analise_backtest.lock"
+
+
+@contextmanager
+def _lock_analise_backtest():
+    caminho = _caminho_analise_backtest_lock()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    if caminho.exists():
+        try:
+            idade = time.time() - caminho.stat().st_mtime
+        except FileNotFoundError:
+            idade = 0
+        if idade > _BACKTEST_IA_LOCK_STALE_SEGUNDOS:
+            try:
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
+    try:
+        fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            caminho.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _chave_analise_backtest(id_trade: int, novo_stop_pontos: float, novo_alvo_pontos: float | None) -> str:
+    return f"{id_trade}:{novo_stop_pontos}:{novo_alvo_pontos}"
+
+
+def _carregar_cache_backtest() -> dict:
+    caminho = _caminho_analise_backtest()
+    if not caminho.exists():
+        return {}
+    try:
+        with open(caminho, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _salvar_cache_backtest(cache: dict) -> None:
+    caminho = _caminho_analise_backtest()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    caminho_tmp = caminho.with_name(f"{caminho.stem}.tmp{os.getpid()}{caminho.suffix}")
+    with open(caminho_tmp, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+    os.replace(caminho_tmp, caminho)
+
+
+def carregar_analise_backtest(id_trade: int, novo_stop_pontos: float, novo_alvo_pontos: float | None) -> dict | None:
+    """Análise já gerada pra esta combinação exata de trade+parâmetros
+    simulados, ou `None` se nunca foi gerada — a UI usa isto pra decidir se
+    mostra o resultado cacheado ou o botão "Analisar com IA"."""
+    chave = _chave_analise_backtest(id_trade, novo_stop_pontos, novo_alvo_pontos)
+    return _carregar_cache_backtest().get(chave)
+
+
+def _montar_prompt_backtest(contexto_trade: str, resultado_simulacao: str) -> str:
+    """Tom DIRETO (mesma decisão do Mentor de IA principal) — mas com um
+    cuidado extra que o resto do Mentor não precisa: deixar claro que é
+    UMA simulação de UM trade, não uma conclusão estatística (o Jesué nunca
+    quer probabilidade apresentada como certeza)."""
+    return f"""Você é o mentor de trading do Jesué — day trader de WIN/WDO (mini
+índice e mini dólar, B3), price action puro. Ele rodou uma simulação "e se"
+sobre um trade JÁ FECHADO, testando um stop/alvo diferente do que usou de
+verdade. Interprete o resultado com base SOMENTE nos dados abaixo (nunca
+invente detalhe, número ou trade que não esteja aqui).
+
+---TRADE REAL---
+{contexto_trade}
+---SIMULAÇÃO "E SE"---
+{resultado_simulacao}
+---
+
+Responda em no máximo 100 palavras, tom DIRETO: o "e se" teria melhorado ou
+piorado o resultado, e por quê (ex: teria dado mais espaço pro preço
+respirar, ou só teria aumentado o risco sem necessidade). Nunca apresente
+probabilidade como certeza — é 1 simulação de 1 trade, não uma conclusão
+estatística."""
+
+
+def gerar_analise_backtest(id_trade: int, contexto_trade: str, resultado_simulacao: str,
+                            novo_stop_pontos: float, novo_alvo_pontos: float | None = None,
+                            modelo: str | None = None) -> dict:
+    """Gera (ou devolve do cache) a leitura por IA de 1 simulação "e se" do
+    Backtesting (Item J da Fase 2 vs. KTrader, 2026-08-24) — mesmo hub
+    `_despachar_para_modelo` do Mentor de IA principal, prompt próprio.
+    Cache POR trade+parâmetros simulados (ver módulo acima), não por dia."""
+    chave = _chave_analise_backtest(id_trade, novo_stop_pontos, novo_alvo_pontos)
+    cache = _carregar_cache_backtest()
+    if chave in cache:
+        return cache[chave]
+    with _lock_analise_backtest() as adquirida:
+        if not adquirida:
+            return {"erro": "Já existe uma geração em andamento — aguarde terminar."}
+        cache = _carregar_cache_backtest()
+        if chave in cache:
+            return cache[chave]
+        prompt = _montar_prompt_backtest(contexto_trade, resultado_simulacao)
+        resultado = _despachar_para_modelo(prompt, modelo)
+        if resultado.get("texto"):
+            cache[chave] = {
+                "texto": resultado["texto"],
+                "modelo_usado": resultado.get("modelo_usado", modelo or "gemini"),
+                "tokens_usados": resultado.get("tokens_usados", 0),
+                "gerado_em": datetime.now().isoformat(),
+            }
+            _salvar_cache_backtest(cache)
+            return cache[chave]
         return resultado

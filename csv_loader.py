@@ -17,6 +17,7 @@ from pathlib import Path
 from datetime import datetime
 
 import config_backtest as cfg
+import contas_ativos
 
 
 def _parse_numero_br(serie: pd.Series) -> pd.Series:
@@ -156,7 +157,7 @@ if __name__ == '__main__':
     print("  TESTE STANDALONE — csv_loader.py")
     print("=" * 90)
 
-    for ativo in cfg.ATIVOS:
+    for ativo in contas_ativos.ativos_motor():
         df = carregar_todos_csvs(ativo)
         if not df.empty:
             print(f"\n{ativo} — amostra das últimas 3 linhas:")

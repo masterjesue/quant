@@ -155,3 +155,111 @@ def obter_cotacoes_correlacionadas(df_win: pd.DataFrame | None = None,
         resultado.append({'label': label, 'ticker': label, 'variacao_pct': round((atual - anterior) / anterior * 100, 2)})
 
     return resultado
+
+
+# =============================================================================
+# Regime de Correlação (renomeado 2026-08-19 — nomenclatura de mercado
+# genérica, sem vínculo a curso/professor específico; nome anterior
+# "Método Prime") — classificador de REGIME por SINAL (positivo/negativo)
+# da variação diária de DI1FUT/WINFUT/WDOFUT. Conceitualmente DIFERENTE de
+# `calcular_correlacao_di` acima: aquele é uma correlação estatística de
+# Pearson contínua (força de 2 séries de retornos ao longo de N pregões);
+# este é uma tabela de 8 combinações de sinal → 6 regimes NOMEADOS (mais 2
+# combinações fora da tabela — nunca inventamos um nível pra elas, viram
+# "não classificado"). A tese: quando os 3 ativos concordam entre si de um
+# jeito "coerente" (direta) ou "hedge" (trava), dá pra prever o
+# comportamento do dia (pernada vs scalp); quando a combinação foge dessas
+# 6, é o regime historicamente mais propenso a stop ("quebra-conta").
+# =============================================================================
+
+_NIVEIS_REGIME_CORRELACAO = {
+    # (sinal_indice, sinal_dolar, sinal_juro): (nível, nome, % lote sugerido, estilo de entrada)
+    (1, -1, -1): (1, 'Correlação Direta', 100, 'lote_cheio'),
+    (-1, 1, 1):  (2, 'Correlação Direta', 100, 'lote_cheio'),
+    (1, 1, 1):   (3, 'Trava de Alta', 50, 'pullback'),
+    (-1, -1, -1): (4, 'Trava de Baixa', 50, 'pullback'),
+    (1, 1, -1):  (5, 'Quebra-Conta', 10, 'evitar'),
+    (-1, -1, 1): (6, 'Quebra-Conta', 10, 'evitar'),
+}
+
+_COR_ESTILO_REGIME_CORRELACAO = {'lote_cheio': 'green', 'pullback': 'yellow', 'evitar': 'red', 'sem_leitura': 'text2'}
+
+_LABEL_ESTILO_REGIME_CORRELACAO = {
+    'lote_cheio': 'Lote cheio — entrada na máxima do candle-gatilho (sem esperar pullback)',
+    'pullback': '50% do lote — só entrada no 1º pullback, nunca na máxima; alvo curto (1º Fibo)',
+    'evitar': 'Evitar operar — se insistir, no máximo 10% do lote',
+    'sem_leitura': 'Sem leitura confiável agora',
+}
+
+_EXPLICACAO_NIVEL_REGIME_CORRELACAO = {
+    1: ('Índice positivo, Dólar negativo, Juro negativo — leitura: dinheiro estrangeiro entrando '
+        'no Brasil (país emergente), saindo do dólar como reserva e precificando juro menor. Os 3 ativos '
+        'concordam ("correlação direta") — mercado tende a correr (pernada), qualquer estratégia de tendência '
+        'tende a funcionar melhor.'),
+    2: ('Índice negativo, Dólar positivo, Juro positivo — dinheiro saindo do Brasil pra segurança (dólar) e '
+        'juro precificado pra cima por medo. Ainda é "correlação direta" (os 3 coerentes entre si, só que '
+        'no sentido vendedor) — mercado tende a correr na venda.'),
+    3: ('Índice, Dólar e Juro todos positivos — "trava de alta" (hedge). Leitura: instituições travadas/'
+        'com medo, tipicamente aguardando algum gatilho (abertura do mercado à vista, Nova York, dado '
+        'econômico). Mercado tende a lateralizar — só scalp, tiro curto.'),
+    4: ('Índice, Dólar e Juro todos negativos — "trava de baixa" (hedge), mesmo raciocínio do nível 3 espelhado '
+        'pro lado vendedor. Mercado de scalp, tiro curto.'),
+    5: ('Índice positivo, Dólar positivo, Juro negativo — combinação inconsistente ("quebra-conta"/"trava da '
+        'trava"). Leitura: é onde mais se toma stop — rompimento falso nos dois lados, "estopa na ida, '
+        'estopa na volta". Recomendação: evitar operar.'),
+    6: ('Índice negativo, Dólar negativo, Juro positivo — mesma leitura do nível 5, espelhada. '
+        'Recomendação: evitar operar.'),
+}
+
+
+def classificar_regime_correlacao(cotacoes_correlacionadas: list[dict] | None) -> dict | None:
+    """
+    Classificador de Regime de Correlação (ver `_NIVEIS_REGIME_CORRELACAO`
+    acima) — reaproveita `cotacoes_correlacionadas`, o MESMO dado já
+    buscado a cada 30s pro painel CORRELACIONADOS do hero
+    (`obter_cotacoes_correlacionadas`), nenhuma chamada MT5 nova.
+
+    Retorna `None` se faltar variação de qualquer um dos 3 ativos (nunca
+    classifica com dado incompleto — mesma doutrina de
+    `calcular_correlacao_di`). Combinação de sinal sem variação (0.00%
+    exato, ex: pré-abertura) ou fora das 6 cobertas retorna um dict com
+    `nivel=None` e `estilo='sem_leitura'`, nunca inventa um nível.
+    """
+    if not cotacoes_correlacionadas:
+        return None
+    por_ticker = {c['ticker']: c['variacao_pct'] for c in cotacoes_correlacionadas}
+    v_win, v_wdo, v_di = por_ticker.get('WINFUT'), por_ticker.get('WDOFUT'), por_ticker.get('DI1FUT')
+    if v_win is None or v_wdo is None or v_di is None:
+        return None
+
+    def _sinal(x: float) -> int:
+        return 1 if x > 0 else (-1 if x < 0 else 0)
+
+    s_ind, s_wdo, s_di = _sinal(v_win), _sinal(v_wdo), _sinal(v_di)
+    sinais = {'indice': (v_win, s_ind), 'dolar': (v_wdo, s_wdo), 'juro': (v_di, s_di)}
+
+    if 0 in (s_ind, s_wdo, s_di):
+        return {
+            'nivel': None, 'nome': 'Sem leitura', 'pct_lote': None, 'estilo': 'sem_leitura',
+            'cor': _COR_ESTILO_REGIME_CORRELACAO['sem_leitura'], 'label_estilo': _LABEL_ESTILO_REGIME_CORRELACAO['sem_leitura'],
+            'explicacao': 'Um dos 3 ativos ainda está com variação de 0,00% hoje (mercado recém-aberto ou '
+                          'sem dado) — aguarde antes de classificar.',
+            'sinais': sinais,
+        }
+
+    achado = _NIVEIS_REGIME_CORRELACAO.get((s_ind, s_wdo, s_di))
+    if achado is None:
+        return {
+            'nivel': None, 'nome': 'Não classificado', 'pct_lote': None, 'estilo': 'sem_leitura',
+            'cor': _COR_ESTILO_REGIME_CORRELACAO['sem_leitura'], 'label_estilo': _LABEL_ESTILO_REGIME_CORRELACAO['sem_leitura'],
+            'explicacao': 'Essa combinação de sinais fica fora dos 6 níveis cobertos (existem outras combinações '
+                          'possíveis sem classificação definida) — sem recomendação daqui, use critério próprio.',
+            'sinais': sinais,
+        }
+    nivel, nome, pct_lote, estilo = achado
+    return {
+        'nivel': nivel, 'nome': nome, 'pct_lote': pct_lote, 'estilo': estilo,
+        'cor': _COR_ESTILO_REGIME_CORRELACAO[estilo], 'label_estilo': _LABEL_ESTILO_REGIME_CORRELACAO[estilo],
+        'explicacao': _EXPLICACAO_NIVEL_REGIME_CORRELACAO[nivel],
+        'sinais': sinais,
+    }

@@ -52,7 +52,27 @@ try:
     checar(dia["taxa_acerto"] == 0.5, "day winrate = 50% (1 win de 2)")
     checar(dia["r_multiple_medio"] == 2.0,
            f"r_multiple_medio = 2.0 (só o trade COM stop conta, veio {dia['r_multiple_medio']})")
-    checar(dia["pontos_total"] == 50.0, f"pontos_total = soma dos resultado_pontos (veio {dia['pontos_total']})")
+    checar(dia["pontos_dia"] == {"ativo": "WIN", "unidade": "pts", "total": 50.0},
+           f"pontos_dia = soma dos resultado_pontos do ativo único do dia (veio {dia['pontos_dia']})")
+
+    print("\n=== dia com WIN (pts) + XAUUSD (pips) -> vários ativos, pontos_dia = None ===")
+    dt.registrar_trade({"data_op": "2026-01-07", "ativo": "WIN", "tipo_operacao": "long",
+                         "saldo_operacao_reais": 20.0, "resultado_pontos": 40.0})
+    dt.registrar_trade({"data_op": "2026-01-07", "ativo": "XAUUSD", "tipo_operacao": "short",
+                         "saldo_operacao_reais": 15.0, "resultado_pontos": 12.0})
+    dia_misto = dt.detalhe_dias_calendario()["2026-01-07"]
+    checar(dia_misto["pontos_dia"] is None,
+           f"2+ ativos no mesmo dia (mesmo que 1 seja pts e outro pips) -> pontos_dia None, nunca soma (veio {dia_misto['pontos_dia']})")
+
+    print("\n=== dia com WIN + WDO (2 ativos, MESMA unidade pts) -> ainda assim pontos_dia = None ===")
+    dt.registrar_trade({"data_op": "2026-01-08", "ativo": "WIN", "tipo_operacao": "long",
+                         "saldo_operacao_reais": 10.0, "resultado_pontos": 20.0})
+    dt.registrar_trade({"data_op": "2026-01-08", "ativo": "WDO", "tipo_operacao": "long",
+                         "saldo_operacao_reais": 10.0, "resultado_pontos": 15.0})
+    dia_2ativos_mesma_unidade = dt.detalhe_dias_calendario()["2026-01-08"]
+    checar(dia_2ativos_mesma_unidade["pontos_dia"] is None,
+           f"WIN+WDO são os 2 'pts', mas 10pts WDO != 10pts WIN — nunca comparáveis, pontos_dia deve ser None "
+           f"(veio {dia_2ativos_mesma_unidade['pontos_dia']})")
 
     print("\n=== dia com NENHUM trade com stop preenchido -> r_multiple_medio None ===")
     dt.registrar_trade({"data_op": "2026-01-06", "ativo": "WDO", "tipo_operacao": "short",

@@ -2299,11 +2299,32 @@ def calcular_temporal(df: pd.DataFrame, ativo: str) -> pd.DataFrame:
     janelas = diario_trade.listar_janelas(ativo=ativo)
     sessoes = diario_trade.listar_sessoes(ativo=ativo)
 
-    def _primeiro_match(t, catalogo, rotulo_vazio):
+    # Bug real de performance (2026-08-19, achado via cProfile num hard-test
+    # de performance): `_primeiro_match` fazia `catalogo.iterrows()` — que já
+    # é lento por si só (constrói um `pd.Series` por linha) — DENTRO do
+    # `.apply()` de cada candle, ou seja, re-iterava e re-parseava
+    # ("hh:mm".split+int) o catálogo (só ~2-10 linhas) INTEIRO pra CADA UM
+    # dos 60 mil candles. Isso sozinho era 92% do tempo de
+    # `calcular_todos_features` (43s de 47s, medido via cProfile). Catálogo
+    # é o mesmo pra toda a chamada (só carregado 1x, comentário acima já
+    # dizia isso) — pré-processar pra uma lista simples de tuplas UMA vez,
+    # fora do apply, elimina o reparse e a reconstrução de Series por linha
+    # sem mudar a lógica de match nenhuma (mesma ordem, mesmo "primeiro que
+    # bate"). Verificado: resultado idêntico byte-a-byte ao código antigo
+    # pra WIN e WDO inteiros; ~19s → ~0.2s por ativo (69-99x).
+    def _preparar_catalogo(catalogo):
+        preparado = []
         for _, linha in catalogo.iterrows():
             h_i, m_i = map(int, linha['hora_inicio'].split(':'))
             h_f, m_f = map(int, linha['hora_fim'].split(':'))
-            inicio, fim = time(h_i, m_i), time(h_f, m_f)
+            preparado.append((time(h_i, m_i), time(h_f, m_f), linha['slug']))
+        return preparado
+
+    janelas_preparadas = _preparar_catalogo(janelas)
+    sessoes_preparadas = _preparar_catalogo(sessoes)
+
+    def _primeiro_match(t, catalogo_preparado, rotulo_vazio):
+        for inicio, fim, slug in catalogo_preparado:
             # Sessões de forex cruzam meia-noite (ex: Sydney 19:00-04:00,
             # 2026-08-06) — hora_fim < hora_inicio marca "vira o dia", casa
             # se t está depois do início OU antes do fim, não entre os dois.
@@ -2312,16 +2333,16 @@ def calcular_temporal(df: pd.DataFrame, ativo: str) -> pd.DataFrame:
             # pra eles) — sem regressão no caminho já validado.
             match = (inicio <= t < fim) if inicio <= fim else (t >= inicio or t < fim)
             if match:
-                return linha['slug']
+                return slug
         return rotulo_vazio
 
     def _janela(dt):
         t = dt.time() if hasattr(dt, 'time') else dt
-        return _primeiro_match(t, janelas, 'fora_pregao')
+        return _primeiro_match(t, janelas_preparadas, 'fora_pregao')
 
     def _sessao(dt):
         t = dt.time() if hasattr(dt, 'time') else dt
-        return _primeiro_match(t, sessoes, 'fora_sessao')
+        return _primeiro_match(t, sessoes_preparadas, 'fora_sessao')
 
     df['janela_pregao'] = df['datetime'].apply(_janela)
     df['sessao']        = df['datetime'].apply(_sessao)
@@ -2337,7 +2358,14 @@ def calcular_fluxo_agregado(df: pd.DataFrame, janela: int = 20) -> pd.DataFrame:
     df = df.copy()
 
     tem_fluxo = df['fluxo_disponivel'] == True if 'fluxo_disponivel' in df.columns else pd.Series([False]*len(df))
-    delta = pd.to_numeric(df['delta'], errors='coerce')
+    # Bug real 2026-08-11 (achado via --setup-ctrader, primeira vez que
+    # features rodou pra um ativo sem tick/delta do MT5 — histórico OHLC
+    # puro da cTrader não tem essa coluna): único uso de `df['delta']`
+    # neste arquivo sem o guard `'delta' in df.columns` que todo outro
+    # ponto já usa (ver linhas 1121/1433/2041/2227) — `KeyError: 'delta'`
+    # derrubava o cálculo inteiro. Com `tem_fluxo` sempre False quando não
+    # há fluxo, o resultado já seria NaN de qualquer forma.
+    delta = pd.to_numeric(df['delta'], errors='coerce') if 'delta' in df.columns else pd.Series(np.nan, index=df.index)
     vol_c = pd.to_numeric(df.get('vol_comprador', pd.Series([np.nan]*len(df))), errors='coerce')
     vol_v = pd.to_numeric(df.get('vol_vendedor',  pd.Series([np.nan]*len(df))), errors='coerce')
 
@@ -2420,7 +2448,13 @@ def calcular_todos_features(df: pd.DataFrame, ativo: str, verbose: bool = True) 
     _attrs_zonas_sr = {}
     for nome, func in etapas:
         if verbose:
-            print(f"  → {nome}...")
+            # ASCII puro de propósito (bug real 2026-08-11, achado via
+            # --setup-ctrader) — "→" quebra com UnicodeEncodeError quando o
+            # stdout está em cp1252 (console Windows padrão, ou stdout
+            # redirecionado sem UTF-8 explícito), matando o processo no meio
+            # do cálculo de features. Ver "Known environment quirks" no
+            # CLAUDE.md.
+            print(f"  -> {nome}...")
         df = func(df)
         if nome == "Zonas S/R e bipolaridade":
             _attrs_zonas_sr = dict(df.attrs)  # snapshot — ver reaplicação abaixo

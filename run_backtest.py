@@ -16,11 +16,17 @@
 #   Só recalcular features (sem buscar dados novos):
 #       python run_backtest.py --features
 #
-#   Backfill de tick histórico (protótipo de backtesting tick a tick, sob
-#   demanda, nunca automático):
-#       python run_backtest.py --backfill-ticks
+#   Backfill de tick histórico (sob demanda — normalmente disparado pela UI
+#   de Configurações, não direto no terminal; ver dashboard.py):
+#       python run_backtest.py --backfill-ticks              # WIN/WDO via MT5
 #       python run_backtest.py --backfill-ticks --dias 30
 #       python run_backtest.py --backfill-ticks --de 2026-02-01 --ate 2026-08-01
+#       python run_backtest.py --backfill-ticks-ctrader       # XAUUSD/EURUSD via Open API
+#
+#   WIN/WDO/XAUUSD/EURUSD também capturam tick AO VIVO sozinhos enquanto
+#   dashboard.py roda (ver merge_fontes.atualizar_incremental e
+#   dashboard._drenar_ticks_ctrader) — os comandos acima são só pra
+#   catch-up de dias ANTIGOS, de antes da captura ao vivo existir.
 # =============================================================================
 
 import argparse
@@ -34,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import pandas as pd
 
 import config_backtest as cfg
+import contas_ativos
 import merge_fontes
 import features as feat
 import persistencia
@@ -45,11 +52,11 @@ import ctrader_openapi_loader
 def rodar_setup(buscar_tick: bool = True):
     print("=" * 80)
     print("  SETUP INICIAL — processamento completo da base de dados")
-    print(f"  Ativos: {cfg.ATIVOS}")
+    print(f"  Ativos: {contas_ativos.ativos_motor()}")
     print(f"  Buscar tick histórico: {buscar_tick}")
     print("=" * 80)
 
-    for ativo in cfg.ATIVOS:
+    for ativo in contas_ativos.ativos_motor():
         t0 = time.time()
         df = merge_fontes.setup_inicial(ativo, buscar_tick_historico=buscar_tick)
         t1 = time.time()
@@ -76,7 +83,7 @@ def rodar_atualizacao():
     print("  ATUALIZAÇÃO INCREMENTAL — buscando apenas dados novos")
     print("=" * 80)
 
-    for ativo in cfg.ATIVOS:
+    for ativo in contas_ativos.ativos_motor():
         if not persistencia.base_existe(ativo):
             print(f"[run] {ativo}: base não encontrada. Rode --setup primeiro.")
             continue
@@ -107,7 +114,7 @@ def rodar_features():
     print("  RECALCULAR FEATURES — sem buscar dados novos")
     print("=" * 80)
 
-    for ativo in cfg.ATIVOS:
+    for ativo in contas_ativos.ativos_motor():
         if not persistencia.base_existe(ativo):
             print(f"[run] {ativo}: base não encontrada. Rode --setup primeiro.")
             continue
@@ -211,6 +218,70 @@ def rodar_backfill_ticks(dias: int | None = None, de=None, ate=None):
     print("=" * 80)
 
 
+def rodar_backfill_ticks_ctrader(dias: int | None = None, de=None, ate=None):
+    """Backfill de tick histórico cTrader (XAUUSD/EURUSD) via
+    `ctrader_openapi_loader.buscar_tick_historico`/`backfill_tick_ctrader`
+    (Fase 2 do Replay, 2026-08-11 — `ProtoOAGetTickDataReq`, capacidade
+    nunca usada antes neste repo, validada empiricamente contra a conta
+    real 6112712). Mesmo espírito de `rodar_backfill_ticks` (escopado aos
+    dias com trade real, decoupled do resto), mas TEM que rodar num
+    processo curto/de vida única como este — NUNCA dentro de
+    `dashboard.py`, que já mantém seu PRÓPRIO reactor Twisted rodando pra
+    conexão persistente do sync ao vivo (`ReactorNotRestartable` — ver
+    aviso no topo de `ctrader_openapi_loader.py`). É por isso que a UI de
+    Configurações dispara isso via subprocess, não chamando a função
+    direto."""
+    print("=" * 80)
+    print("  BACKFILL DE TICKS cTrader — dias com trade real")
+    print("=" * 80)
+
+    trades = diario_trade.listar_trades()
+    trades = trades[trades['ativo'].isin(contas_ativos.ativos_por_corretora("cTrader"))]
+    trades = trades.dropna(subset=['ativo', 'data_op'])
+    if de is not None:
+        trades = trades[trades['data_op'] >= de]
+    if ate is not None:
+        trades = trades[trades['data_op'] <= ate]
+    if dias is not None and de is None and ate is None and not trades.empty:
+        limite = trades['data_op'].max() - dt.timedelta(days=dias)
+        trades = trades[trades['data_op'] >= limite]
+    combos = trades[['ativo', 'data_op']].drop_duplicates().sort_values('data_op')
+
+    if combos.empty:
+        print("[backfill-ticks-ctrader] Nenhum dia elegível encontrado (sem trade cTrader no período).")
+        return
+
+    ativos_dias: dict[str, list] = {}
+    pulados = 0
+    for row in combos.itertuples(index=False):
+        if persistencia.ticks_dia_existe(row.ativo, row.data_op):
+            pulados += 1
+            continue
+        ativos_dias.setdefault(row.ativo, []).append(row.data_op)
+
+    total_pedido = sum(len(v) for v in ativos_dias.values())
+    if not ativos_dias:
+        print(f"[backfill-ticks-ctrader] Todos os {pulados} dia(s) elegíveis já tinham tick salvo.")
+        return
+    print(f"[backfill-ticks-ctrader] {total_pedido} combinação(ões) ativo/dia a buscar "
+          f"({pulados} já existia(m)).")
+
+    resultado = ctrader_openapi_loader.backfill_tick_ctrader(ativos_dias)
+
+    salvos = vazios = 0
+    for (ativo, dia), df in resultado.items():
+        if df is None or df.empty:
+            print(f"[backfill-ticks-ctrader] {ativo} {dia}: nenhum tick retornado.")
+            vazios += 1
+            continue
+        persistencia.apensar_ticks_periodo(ativo, df)
+        salvos += 1
+
+    print("\n" + "=" * 80)
+    print(f"  BACKFILL cTrader CONCLUÍDO — {salvos} dia(s) salvo(s), {pulados} já existia(m), {vazios} sem tick.")
+    print("=" * 80)
+
+
 # Sem CSV/MT5 pros ativos cTrader — a Open API é fonte única, sem o merge
 # dual-fonte que `merge_fontes.py` faz pra WIN/WDO. Lookback padrão de 1 ano
 # quando `--dias` não é passado (não há "primeira base" prévia pra herdar).
@@ -220,12 +291,12 @@ _LOOKBACK_PADRAO_CTRADER_DIAS = 365
 def rodar_setup_ctrader(dias: int | None = None):
     print("=" * 80)
     print("  SETUP cTrader — histórico via Open API")
-    print(f"  Ativos: {cfg.ATIVOS_CTRADER}")
+    print(f"  Ativos: {contas_ativos.ativos_por_corretora('cTrader')}")
     print("=" * 80)
 
     ate = dt.datetime.utcnow()
     desde = ate - dt.timedelta(days=dias or _LOOKBACK_PADRAO_CTRADER_DIAS)
-    pares = [(ativo, ativo) for ativo in cfg.ATIVOS_CTRADER]
+    pares = [(ativo, ativo) for ativo in contas_ativos.ativos_por_corretora("cTrader")]
 
     t0 = time.time()
     resultado = ctrader_openapi_loader.buscar_historico(pares, desde, ate)
@@ -255,7 +326,7 @@ def rodar_atualizacao_ctrader():
     colunas_base = ['datetime', 'open', 'high', 'low', 'close', 'fonte']
     ultimo_candle = {}
     pares = []
-    for ativo in cfg.ATIVOS_CTRADER:
+    for ativo in contas_ativos.ativos_por_corretora("cTrader"):
         if not persistencia.base_existe(ativo):
             print(f"[run] {ativo}: base não encontrada. Rode --setup-ctrader primeiro.")
             continue
@@ -297,7 +368,7 @@ def carregar_base_para_dashboard() -> dict:
     Retorna dict: {'WIN': df_win, 'WDO': df_wdo}
     """
     bases = {}
-    for ativo in cfg.ATIVOS:
+    for ativo in contas_ativos.ativos_motor():
         df = persistencia.carregar_candles(ativo)
         if df is not None:
             bases[ativo] = df
@@ -314,18 +385,20 @@ if __name__ == '__main__':
     grupo.add_argument('--features',   action='store_true', help='Recalcular só features sem buscar dados')
     grupo.add_argument('--backfill-ticks', action='store_true',
                         help='Backfill de tick histórico pros dias com trade real (decoupled do --atualizar)')
+    grupo.add_argument('--backfill-ticks-ctrader', action='store_true',
+                        help='Backfill de tick histórico cTrader (XAUUSD/EURUSD) pros dias com trade real')
     grupo.add_argument('--setup-ctrader', action='store_true',
                         help='Setup inicial dos ativos cTrader (XAUUSD/EURUSD) via Open API')
     grupo.add_argument('--atualizar-ctrader', action='store_true',
                         help='Atualização incremental dos ativos cTrader via Open API')
     parser.add_argument('--sem-tick',  action='store_true', help='Com --setup: pula busca de tick histórico')
     parser.add_argument('--dias', type=int, default=None,
-                         help='Com --backfill-ticks: limita aos últimos N dias com trade. '
+                         help='Com --backfill-ticks[-ctrader]: limita aos últimos N dias com trade. '
                               'Com --setup-ctrader: dias de histórico a buscar (padrão 365)')
     parser.add_argument('--de', type=str, default=None,
-                         help='Com --backfill-ticks: data inicial YYYY-MM-DD')
+                         help='Com --backfill-ticks[-ctrader]: data inicial YYYY-MM-DD')
     parser.add_argument('--ate', type=str, default=None,
-                         help='Com --backfill-ticks: data final YYYY-MM-DD')
+                         help='Com --backfill-ticks[-ctrader]: data final YYYY-MM-DD')
 
     args = parser.parse_args()
 
@@ -339,6 +412,10 @@ if __name__ == '__main__':
         de = pd.Timestamp(args.de).date() if args.de else None
         ate = pd.Timestamp(args.ate).date() if args.ate else None
         rodar_backfill_ticks(dias=args.dias, de=de, ate=ate)
+    elif args.backfill_ticks_ctrader:
+        de = pd.Timestamp(args.de).date() if args.de else None
+        ate = pd.Timestamp(args.ate).date() if args.ate else None
+        rodar_backfill_ticks_ctrader(dias=args.dias, de=de, ate=ate)
     elif args.setup_ctrader:
         rodar_setup_ctrader(dias=args.dias)
     elif args.atualizar_ctrader:

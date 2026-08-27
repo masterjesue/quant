@@ -246,6 +246,16 @@ def atualizar_incremental(prefixo: str) -> pd.DataFrame:
     ticks_novos = mt5_loader.buscar_ticks_periodo(ticker_atual, inicio_ticks, fim_ticks)
 
     if ticks_novos is not None and not ticks_novos.empty:
+        # Persiste o histórico de tick (Fase 2, 2026-08-11) — reaproveita a
+        # MESMA busca que já roda aqui pra delta/agressor, só acrescenta a
+        # gravação em disco antes de usar o DataFrame (antes esse tick era
+        # descartado depois do cálculo abaixo). `apensar_ticks_periodo`
+        # mescla no arquivo do dia em vez de sobrescrever — ver
+        # persistencia.py, seção "TICK HISTÓRICO". Isso também cobre
+        # catch-up automático depois de dias fechado, de graça: `inicio_ticks`
+        # já vem de `ultima_data` (candle), então um gap de vários dias busca
+        # e persiste o tick inteiro do gap no mesmo ciclo.
+        persistencia.apensar_ticks_periodo(prefixo, ticks_novos)
         df_novo = _calcular_delta_por_candle(df_novo, ticks_novos)
 
     # --- Concatena com o existente, sem duplicar
