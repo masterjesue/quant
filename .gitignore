@@ -30,3 +30,12 @@ diario/
 # Parquets de rascunho das suites de testes/ (as mais antigas apagam os arquivos
 # mas deixam a pasta vazia para tras). As suites novas usam tempfile.mkdtemp.
 testes/_scratch_*/
+
+# Chaves de API reais (Gemini/OpenRouter/FRED) — mesmo motivo do
+# credenciais_ctrader.py acima
+credenciais_apis.py
+
+# Material de pesquisa do KTrader (2,4 GB de video MP4 + milhares de
+# frames PNG + transcricoes de terceiros). E insumo de estudo, nao
+# codigo — e nao passaria no limite de 100 MB por arquivo do GitHub.
+ktrader/

@@ -65,6 +65,49 @@ ATIVOS_CTRADER = ["XAUUSD", "EURUSD"]
 # igual BIT já fazia. `ATIVOS_DIARIO` passa a cobrir os dois casos.
 ATIVOS_DIARIO = ATIVOS_DIARIO + ATIVOS_CTRADER
 
+# Ativos com candle+feature de verdade prontos pro Quant Lab (Fase 4,
+# 2026-08-11) — diferente de `ATIVOS_DIARIO`, que também lista "BIT"
+# (sem pipeline de candle/feature nenhum, só cadastro manual no Diário).
+# Driver único do seletor de ativo do Quant Lab (botões + callback de
+# seleção) — nunca listar um ativo aqui sem `data/base_processada/
+# {ativo}_candles.parquet` existir de verdade.
+ATIVOS_QUANT_LAB = ATIVOS + ATIVOS_CTRADER
+
+# Ativos da conta NinjaTrader (treino pra aprovação de conta Apex Trader
+# Funding, 2026-08-12) — mesmo raciocínio do BIT/cTrader acima: sem
+# pipeline de candle/feature (não entra em `ATIVOS_QUANT_LAB`), só
+# cadastro manual + sync ao vivo no Diário. Nome usado aqui é EXATAMENTE
+# como aparece na própria interface do NinjaTrader (confirmado que a ATI
+# aceita esse formato direto, sem tradução) — atualizar quando o contrato
+# rolar (ex: "MNQ 09-26" vira "MNQ 12-26" em dezembro).
+ATIVOS_NINJATRADER = ["MNQ 09-26"]
+ATIVOS_DIARIO = ATIVOS_DIARIO + ATIVOS_NINJATRADER
+
+# Nome da conta NinjaTrader consultada pela ATI (não é segredo — diferente
+# das credenciais OAuth da cTrader, a ATI não usa token, só o nome exato da
+# conta configurada no próprio NinjaTrader). "Sim101" é a conta de
+# simulação padrão usada no treino pra aprovação da Apex — trocar pelo
+# nome real assim que a conta financiada existir.
+CONTA_NINJATRADER = "Sim101"
+
+# Quantos segundos a corretora precisa CONFIRMAR "sem posição neste
+# instrumento" antes do sync fechar à força uma linha ainda marcada
+# `aberta` (rede de segurança da reconciliação de posição órfã, 2026-08-24
+# — ver docstring de `diario_trade.sincronizar_posicoes_ninjatrader`).
+#
+# Por que existe: a detecção NORMAL de fechamento depende de um delta
+# perecível de `RealizedPnL` entre 2 ciclos consecutivos em memória. Se o
+# ciclo exato do fechamento for perdido (restart do processo, contenção de
+# trava, baseline absorvida na 1ª rodada), o fechamento some PRA SEMPRE e a
+# posição fica travada em `aberta` — aconteceu 4 vezes (2026-08-13/14/23/24).
+# Este prazo dá folga pro caminho normal resolver com o preço exato antes de
+# a rede de segurança entrar com o preço inferido do último fill.
+#
+# 45s ≈ 15 ciclos de 3s — generoso pro caminho normal (que resolve em 1
+# ciclo quando funciona), curto o bastante pro Jesué não ver a posição
+# pendurada.
+RECONCILIACAO_FLAT_SEGUNDOS = 45
+
 # Contratos pilares identificados na varredura de 30/06/2026 — usados como
 # fonte MT5 complementar (candle + tick) para o período que o CSV não cobre
 # ou para enriquecer com delta histórico onde houver tick disponível.
@@ -128,10 +171,33 @@ RETRY_TENTATIVAS = 3
 RETRY_DELAY_SEGUNDOS = 1.5
 
 # -----------------------------------------------------------------------------
+# CHAVES DE API — lidas de `credenciais_apis.py`, que NAO e versionado
+# (2026-08-27). Antes ficavam literais aqui; duas delas ja tinham ido parar
+# no historico do git assim, e a terceira (FRED) entraria no proximo commit.
+# O repo e privado, entao nao foi incidente — mas segredo em arquivo
+# versionado e questao de tempo, e o projeto ja tinha o padrao certo pronto
+# em `credenciais_ctrader.py`.
+#
+# Fallback pra string vazia de proposito: um clone limpo (sem o arquivo de
+# credenciais) precisa IMPORTAR sem quebrar. Quem depende da chave ja trata
+# ausencia como "recurso nao configurado" — o Mentor IA e o FRED ficam
+# mudos, o resto do sistema roda igual.
+# -----------------------------------------------------------------------------
+try:
+    import credenciais_apis as _credenciais_apis
+except ImportError:  # clone limpo, ou maquina sem as chaves
+    _credenciais_apis = None
+
+
+def _chave_api(nome: str) -> str:
+    return getattr(_credenciais_apis, nome, "") if _credenciais_apis else ""
+
+
+# -----------------------------------------------------------------------------
 # API GOOGLE GEMINI — Mentor IA
 # -----------------------------------------------------------------------------
 
-GEMINI_API_KEY    = "AQ.Ab8RN6I4DiAH9ryHxKxYqnxR4s8yZQncJ0xlChyBRjn89zmTwg"  # insira sua key do Google AI Studio
+GEMINI_API_KEY    = _chave_api("GEMINI_API_KEY")  # insira sua key do Google AI Studio
 GEMINI_MODEL      = "gemini-2.5-flash"   # CORRIGIDO em 2026-07-08: gemini-2.0-flash foi
                                           # descontinuado pelo Google (cota free tier caiu pra
                                           # 0 — confirmado direto na API: "limit: 0, model:
@@ -180,7 +246,34 @@ entrada já validada — não uma contradição a ela."""
 # créditos comprados) — bem mais apertado que o do Gemini, por isso a
 # rotação automática entre vários modelos gratuitos importa aqui.
 
-OPENROUTER_API_KEY = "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"
+OPENROUTER_API_KEY = _chave_api("OPENROUTER_API_KEY")
+
+# -----------------------------------------------------------------------------
+# API FRED (St. Louis Fed) — Indicador de Sentimento de Notícia, Bloco 2
+# (2026-08-07). Registro gratuito, instantâneo, em fredaccount.stlouisfed.org
+# — usada só pra buscar o valor Atual oficial de NFP/Desemprego/CPI e
+# calcular surpresa (Atual vs Previsão) real, já que nenhuma fonte de
+# calendário acessível (Forex Factory, TradingView, FinancialJuice) traz
+# esse valor.
+# -----------------------------------------------------------------------------
+FRED_API_KEY = _chave_api("FRED_API_KEY")
+
+# -----------------------------------------------------------------------------
+# VIX (CBOE Volatility Index) — gauge do Hero (2026-08-19)
+# -----------------------------------------------------------------------------
+# Índice OFICIAL do VIX (série pública do FRED, via `fred_dados.py`) — ao
+# contrário de `indice_medo_ganancia.py` (3 fatores PRÓPRIOS, "primeiro
+# palpite" adaptado), aqui é o número real que o mercado acompanha, sem
+# adaptação nenhuma. Mede a volatilidade implícita de 30 dias do S&P 500
+# (opções, metodologia CBOE) — confirmado: quanto MAIS ALTO, mais
+# volatilidade/incerteza o mercado está precificando, nunca o contrário
+# (por isso o apelido "índice do medo"). Faixas de leitura abaixo são
+# consenso de mercado/CBOE, não calibração própria deste projeto:
+#   <12 Calmaria Extrema · 12-20 Normal · 20-25 Cautela · 25-30 Medo
+#   30-40 Medo Alto · >40 Pânico (crises: 2008 ~80, mar/2020 ~82)
+VIX_SERIES_ID = 'VIXCLS'
+VIX_GAUGE_MINIMO = 10.0  # ponta vazia do anel (fear scale 0%) — abaixo disso satura
+VIX_GAUGE_MAXIMO = 45.0  # ponta cheia do anel (fear scale 100%) — acima já é pânico, satura
 
 # Ordem de tentativa no modo "Automático (grátis)": o primeiro que responder
 # sem 429/erro é usado. Lista obtida via GET /api/v1/models em 2026-07-08
@@ -598,16 +691,72 @@ JANELA_TENDENCIA_ATUAL = MME21_PERIODO  # 21 — "Tendência Atual" (Jesué, úl
 # trader, independente do tamanho da janela.
 LIMIAR_TENDENCIA_RASTREADOR_ATR = 3.0
 
+# Alinhamento de Médias (renomeado 2026-08-19 — nomenclatura de mercado
+# genérica, sem vínculo a curso/professor específico, por proteção de
+# direitos autorais; nome anterior "Método Prime") — setup próprio dentro
+# do RASTREADOR DE TENDÊNCIA, separado da MME21 (Jesué: "é um setup
+# diferente da MME21 que usamos") e do Price Action (S/R). 4 médias no
+# gráfico de 5 minutos: MME9 (exponencial), VWAP (ancorada no dia), MMA20
+# (aritmética), MMA200 (aritmética) — mais a "MME9-15m" (exponencial de 9
+# períodos do fechamento do gráfico de 15 minutos, projetada de volta pro
+# 5 minutos): leitura de onde o fluxo institucional de prazo mais longo
+# defende posição no intraday (as outras 3 médias seriam referência de
+# prazo mais curto/doméstico).
+#
+# Nomenclatura MMA/MME (2026-08-21, pedido do Jesué: "vamos colocar em
+# português. MMA (Média Móvel Aritmética) e MME (Média Móvel
+# Exponencial)") — mesma convenção que já batizava MME21 no Rastreador de
+# Tendência, agora estendida pra cá; antes usava "MA"/"ME", mistura sem
+# padrão nem em português nem em inglês.
+ALINHAMENTO_MME_CURTA = 9
+ALINHAMENTO_MMA_MEDIA = 20
+ALINHAMENTO_MMA_LONGA = 200
+ALINHAMENTO_MME9_15M_TIMEFRAME = '15min'
+ALINHAMENTO_MME9_15M_PERIODO = 9
+
+# Stop fixo do Alinhamento de Médias — "150 pontos de índice ou 5 para o
+# mercado de dólar", nunca calculado por ATR/estrutura nessa metodologia,
+# sempre esse valor fixo em pontos por ativo. WDO usa pontos de dólar (não
+# pips — este setup, diferente do cTrader, nunca toca ativos em pips).
+ALINHAMENTO_STOP_PONTOS = {'WIN': 150, 'WDO': 5}
+
+# Heurística de formato de candle do Pivô Oculto — sem número exato
+# publicado em lugar nenhum ("uma sombra muito grande"/"corpo pequeno"),
+# então estes limiares são uma formalização própria (mesmo espírito de
+# LIMIAR_TENDENCIA_RASTREADOR_ATR: um valor defensável, não uma regra
+# externa) — sombra do lado do pivô >= 2x o corpo, sombra do lado oposto
+# <= 25% do range total, corpo <= 35% do range total.
+PIVO_OCULTO_RAZAO_SOMBRA_CORPO = 2.0
+PIVO_OCULTO_SOMBRA_OPOSTA_MAX_PCT = 0.25
+PIVO_OCULTO_CORPO_MAX_PCT = 0.35
+
 # -----------------------------------------------------------------------------
 # JANELAS DO PREGÃO — confirmado por Jesué em 30/06/2026
 # -----------------------------------------------------------------------------
-
+# O slug "prime" abaixo é só uma CHAVE INTERNA — já está gravado em
+# trades/candles históricos persistidos (parquet, coluna `janela_pregao`),
+# então NUNCA muda (evita migração de dado real). O rótulo exibido pro
+# usuário vem de `NOMES_JANELA_DISPLAY` logo abaixo (2026-08-19,
+# des-vinculação de nomenclatura de curso/professor: "Prime" → "Pós-
+# Abertura" só na tela, o dado por trás continua o mesmo).
 JANELAS_PREGAO = {
     "abertura": ("09:00", "09:30"),
     "prime":    ("09:30", "11:00"),
     "almoco":   ("11:00", "13:00"),
     "tarde":    ("13:00", "15:00"),
     "final":    ("15:00", "17:00"),
+}
+
+# Override de rótulo exibido — só pra slugs onde o nome derivado
+# automaticamente (`slug.replace("_", " ").title()`, ver
+# `diario_trade.listar_janelas`) não é o nome de mercado que queremos
+# mostrar. Sem entrada aqui = usa o título automático normalmente.
+# `prime_ny` é o par ajustado ao horário de NY do próprio `prime`
+# (cadastro persistido tem os 2 conjuntos, ver `diario_janelas.parquet`
+# — 5 janelas B3 + 5 versões "(NY)"), mesmo des-vinculação de nome.
+NOMES_JANELA_DISPLAY = {
+    "prime": "Pós-Abertura",
+    "prime_ny": "Pós-Abertura (NY)",
 }
 
 # -----------------------------------------------------------------------------
@@ -630,7 +779,13 @@ PASTA_DIARIO_IMAGENS = PASTA_BASE_PROCESSADA / "diario_imagens"
 # em 2026-07-28: a operação BITG26 de 19/02 fechou -700,00 pontos e
 # -R$7,00 -> 0,01 R$/ponto. Sem esta entrada o P&L de BIT sairia ZERADO
 # (`VALOR_PONTO.get(ativo, 0.0)`), silenciosamente.
-VALOR_PONTO = {"WIN": 0.20, "WDO": 10.0, "BIT": 0.01}
+# "MNQ 09-26" (Micro Nasdaq-100, NinjaTrader/Apex, 2026-08-12): US$2 por
+# ponto de índice, confirmado na especificação de contrato da CME (não
+# assumido) — 1 tick = 0,25 pontos = US$0,50. ATENÇÃO: a chave aqui é o
+# nome EXATO do contrato (igual `ATIVOS_NINJATRADER`) — quando o contrato
+# rolar (ex: vira "MNQ 12-26"), esta entrada, `MOEDA_ATIVO` e
+# `UNIDADE_PONTUACAO_ATIVO` abaixo precisam da MESMA chave nova junto.
+VALOR_PONTO = {"WIN": 0.20, "WDO": 10.0, "BIT": 0.01, "MNQ 09-26": 2.0}
 
 # Moeda nativa de cada ativo (2026-08-05, parte mínima da Fase 4 do plano
 # de integração cTrader trazida pra agora — sem isso, um saldo em USD
@@ -640,7 +795,8 @@ VALOR_PONTO = {"WIN": 0.20, "WDO": 10.0, "BIT": 0.01}
 # `diario_trade.converter_usd_para_reais` — a visão consolidada do Diário
 # sempre converte pra BRL usando o preço do WDO como proxy de câmbio
 # (decisão do Jesué: não usa API de câmbio externa).
-MOEDA_ATIVO = {"WIN": "BRL", "WDO": "BRL", "BIT": "BRL", "XAUUSD": "USD", "EURUSD": "USD"}
+MOEDA_ATIVO = {"WIN": "BRL", "WDO": "BRL", "BIT": "BRL", "XAUUSD": "USD", "EURUSD": "USD",
+               "MNQ 09-26": "USD"}
 
 # Unidade de pontuação (Alvo/Stop/Resultado) por ativo — 2026-08-05, pedido
 # do Jesué: "o XAUUSD (cTrader) geralmente traz resultados, alvos e stops
@@ -650,7 +806,18 @@ MOEDA_ATIVO = {"WIN": "BRL", "WDO": "BRL", "BIT": "BRL", "XAUUSD": "USD", "EURUS
 # de constante única), consumido só pra ROTULAR campos na UI (Novo Trade,
 # detalhe do trade, Gerenciamento de Risco) — nunca converte o número em
 # si, é decisão do próprio dado de origem (extrato cTrader já vem em pips).
-UNIDADE_PONTUACAO_ATIVO = {"WIN": "pts", "WDO": "pts", "BIT": "pts", "XAUUSD": "pips", "EURUSD": "pips"}
+UNIDADE_PONTUACAO_ATIVO = {"WIN": "pts", "WDO": "pts", "BIT": "pts", "XAUUSD": "pips", "EURUSD": "pips",
+                            "MNQ 09-26": "pts"}  # índice futuro, não par de câmbio -- pontos, não pips
+
+# Tamanho de 1 pip por ativo (Fase 3 cTrader, 2026-08-11) — nem a FIX nem a
+# Open API da cTrader trazem o campo "Pips" pronto que o extrato importado
+# usa (evitou o bug real 2026-08-06 de preço bruto ~100x errado). O sync ao
+# vivo (`diario_trade.sincronizar_posicoes_ctrader`) calcula
+# `resultado_pontos = delta_preco / TAMANHO_PIP[ativo]` — mesma convenção/
+# escala de pips do import, decisão confirmada com o Jesué (não usar delta
+# de preço bruto, que ficaria numa escala diferente do trade importado do
+# mesmo ativo). WIN/WDO/BIT não entram aqui — usam `VALOR_PONTO` acima.
+TAMANHO_PIP = {"XAUUSD": 0.01, "EURUSD": 0.0001}
 
 # Teto de largura (px) aplicado a qualquer imagem salva no diário (upload ou
 # colar do clipboard) — sem isso o volume de `diario_imagens/` cresce sem
@@ -707,7 +874,7 @@ DIARIO_ESTRATEGIAS_SUSPENSAS = [
 
 # Contexto onde o dinheiro efetivamente apareceu: setup vencedor + WDO +
 # almoço = 22 operações, +R$ 607 (+27,59/trade), contra -R$ 1.113 em todo o
-# resto. Prime e tarde são negativos até nos melhores setups.
+# resto. Pós-abertura e tarde são negativos até nos melhores setups.
 DIARIO_JANELA_PREFERIDA = "almoco"
 DIARIO_ATIVO_PREFERIDO = "WDO"
 
@@ -793,3 +960,34 @@ TICK_VIOLINO_JANELA_MAX_SEGUNDOS = 45
 # minutos, para contar como "a tese estava certa, só o stop foi curto".
 TICK_ESTOPADO_LIMIAR_PONTOS = {"WIN": 80.0, "WDO": 1.5}
 TICK_ESTOPADO_JANELA_MINUTOS = 15
+
+
+# -----------------------------------------------------------------------------
+# REPLAY (Diário de Trade — replay de 1 operação e "Replay do Dia") —
+# reconstrução tick a tick sobre candle M5 "formando ao vivo" (ver
+# replay_tick.py). Candles fechados vêm sempre do parquet de candle já
+# persistido, nunca de tick — só o candle corrente é calculado a partir da
+# fatia de tick do bucket em formação.
+# -----------------------------------------------------------------------------
+
+# Só WIN/WDO têm pipeline de backfill de tick (mt5_loader.buscar_ticks_periodo,
+# ver run_backtest.py --backfill-ticks) — cTrader (XAUUSD/EURUSD) e BIT não têm
+# tick persistido, Replay fica indisponível pra eles (mesmo gate da aba
+# Backtesting).
+ATIVOS_COM_TICK_PERSISTENCIA = ["WIN", "WDO"]
+
+REPLAY_BUCKET_SEGUNDOS = 300  # largura do candle "vivo" = M5, mesmo padrão do resto do sistema
+
+# Janela de contexto ao redor de entrada/saída pro replay de 1 trade (o
+# scaffold de barras fechadas é sempre o DIA INTEIRO — só a janela de
+# tick/range inicial de zoom é recortada).
+REPLAY_PADDING_TRADE_MINUTOS = 10
+
+# Teto de segurança pra logar/alertar antes do limite empírico de ~166-184
+# barras do bundle vendorizado da Lightweight Charts (ver lwchart_backtest.js).
+REPLAY_MAX_BARS_SEGURANCA = 150
+
+# Ladder de velocidade do playback — multiplicador sobre o delta REAL entre
+# ticks consecutivos (não um "N ticks por frame" fixo: preserva o ritmo real
+# do mercado, rápido em notícia, lento no almoço).
+REPLAY_VELOCIDADES = [1, 2, 5, 10, 25, 50]
