@@ -1,0 +1,856 @@
+<title>Laboratório de Zonas de Preço</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+
+<style>
+/* Tokens herdados do design system do Super Quant (assets/style.css).
+   Claro no :root; escuro redefinido nos dois estados (system + explícito). */
+:root{
+  --bg:#E4E7F0; --panel:#FFFFFF; --panel-2:#F5F6FA; --border:#C7CCDC; --stroke:#AEB4C9;
+  --gold:#A87C2E; --green:#128A55; --red:#B33A3A; --blue:#3573B5;
+  --text:#14141C; --text2:#5B5B78; --text3:#9A9AB2;
+  --shadow:0 1px 2px rgba(23,28,55,.06), 0 6px 16px rgba(23,28,55,.08);
+  --z1:#3573B5; --z2:#5B7FA8; --z3:#7E8698; --z4:#93908C; --z5:#A08E78; --z6:#A87C2E;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0A0A0F; --panel:#12121A; --panel-2:#171722; --border:#1C1C28; --stroke:#2A2A3A;
+    --gold:#C8A96E; --green:#2ECC8A; --red:#E05C5C; --blue:#4A90D9;
+    --text:#E8E8F0; --text2:#8888AA; --text3:#55556A;
+    --shadow:none;
+    --z1:#4A90D9; --z2:#5E8BC0; --z3:#7B85A2; --z4:#9A8F86; --z5:#B69B76; --z6:#C8A96E;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0A0A0F; --panel:#12121A; --panel-2:#171722; --border:#1C1C28; --stroke:#2A2A3A;
+  --gold:#C8A96E; --green:#2ECC8A; --red:#E05C5C; --blue:#4A90D9;
+  --text:#E8E8F0; --text2:#8888AA; --text3:#55556A;
+  --shadow:none;
+  --z1:#4A90D9; --z2:#5E8BC0; --z3:#7B85A2; --z4:#9A8F86; --z5:#B69B76; --z6:#C8A96E;
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font-family:"IBM Plex Sans",system-ui,-apple-system,sans-serif;
+  font-size:15px; line-height:1.55; -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1180px; margin:0 auto; padding:0 24px 96px}
+h1,h2,h3{font-family:Archivo,"IBM Plex Sans",system-ui,sans-serif; text-wrap:balance; margin:0}
+.mono{font-family:"IBM Plex Mono",ui-monospace,monospace; font-variant-numeric:tabular-nums}
+.num{font-family:"IBM Plex Mono",ui-monospace,monospace; font-variant-numeric:tabular-nums; font-weight:500}
+
+/* ---------- cabeçalho ---------- */
+header{padding:56px 0 28px; border-bottom:1px solid var(--border)}
+.eyebrow{
+  font-family:"IBM Plex Mono",monospace; font-size:11px; letter-spacing:.16em;
+  text-transform:uppercase; color:var(--gold); margin-bottom:14px;
+}
+h1{font-size:clamp(30px,4.4vw,46px); font-weight:700; letter-spacing:-.02em; line-height:1.08}
+.sub{color:var(--text2); max-width:64ch; margin-top:14px; font-size:16px}
+.ledger{display:flex; flex-wrap:wrap; gap:26px; margin-top:26px}
+.ledger div{display:flex; flex-direction:column; gap:2px}
+.ledger .k{font-family:"IBM Plex Mono",monospace; font-size:10.5px; letter-spacing:.12em;
+  text-transform:uppercase; color:var(--text3)}
+.ledger .v{font-family:"IBM Plex Mono",monospace; font-size:19px; font-weight:600;
+  font-variant-numeric:tabular-nums}
+
+/* ---------- trilha de parâmetros ---------- */
+.rail{
+  position:sticky; top:0; z-index:20; background:var(--panel); border:1px solid var(--border);
+  border-radius:10px; margin:22px 0 34px; box-shadow:var(--shadow);
+}
+.rail-in{display:flex; flex-wrap:wrap; gap:22px 30px; padding:14px 18px; align-items:flex-end}
+.ctl{display:flex; flex-direction:column; gap:6px}
+.ctl > span{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.13em;
+  text-transform:uppercase; color:var(--text3)}
+.seg{display:flex; border:1px solid var(--border); border-radius:7px; overflow:hidden}
+.seg button{
+  font-family:"IBM Plex Mono",monospace; font-size:12.5px; font-weight:500;
+  background:transparent; color:var(--text2); border:0; border-right:1px solid var(--border);
+  padding:6px 11px; cursor:pointer; transition:background .12s,color .12s;
+}
+.seg button:last-child{border-right:0}
+.seg button:hover{background:var(--panel-2); color:var(--text)}
+.seg button[aria-pressed="true"]{background:var(--gold); color:var(--panel); font-weight:600}
+.seg button:focus-visible{outline:2px solid var(--blue); outline-offset:-2px}
+
+/* ---------- veredito ---------- */
+.verdict{
+  border:1px solid var(--border); border-left:3px solid var(--gold); border-radius:10px;
+  background:var(--panel); padding:26px 28px; box-shadow:var(--shadow); margin-bottom:14px;
+}
+.verdict .tag{
+  display:inline-block; font-family:"IBM Plex Mono",monospace; font-size:11px;
+  letter-spacing:.13em; text-transform:uppercase; font-weight:600;
+  padding:4px 10px; border-radius:4px; margin-bottom:14px;
+}
+.tag.neg{background:color-mix(in srgb,var(--red) 16%,transparent); color:var(--red)}
+.tag.pos{background:color-mix(in srgb,var(--green) 16%,transparent); color:var(--green)}
+.tag.mid{background:color-mix(in srgb,var(--gold) 18%,transparent); color:var(--gold)}
+.verdict h2{font-size:23px; font-weight:600; letter-spacing:-.01em; line-height:1.3}
+.verdict p{color:var(--text2); margin:12px 0 0; max-width:72ch}
+
+/* ---------- seções ---------- */
+section{margin-top:52px}
+.sec-h{display:flex; align-items:baseline; gap:14px; margin-bottom:6px}
+.sec-h h2{font-size:13px; letter-spacing:.15em; text-transform:uppercase; font-weight:600}
+.sec-h .rule{flex:1; height:1px; background:var(--border)}
+.sec-note{color:var(--text2); font-size:14px; margin:0 0 20px; max-width:74ch}
+
+/* ---------- cards da hipótese ---------- */
+.cards{display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px}
+.card{
+  background:var(--panel); border:1px solid var(--border); border-radius:10px;
+  padding:18px 20px; box-shadow:var(--shadow); display:flex; flex-direction:column; gap:2px;
+}
+.card .lbl{font-family:"IBM Plex Mono",monospace; font-size:11px; letter-spacing:.12em;
+  text-transform:uppercase; color:var(--text2)}
+.card .big{font-family:"IBM Plex Mono",monospace; font-size:34px; font-weight:600;
+  font-variant-numeric:tabular-nums; letter-spacing:-.02em; line-height:1.15; margin-top:6px}
+.card .meta{font-family:"IBM Plex Mono",monospace; font-size:12px; color:var(--text2); margin-top:2px}
+.card .foot{display:flex; gap:16px; margin-top:12px; padding-top:11px; border-top:1px solid var(--border)}
+.card .foot div{display:flex; flex-direction:column}
+.card .foot .k{font-family:"IBM Plex Mono",monospace; font-size:9.5px; letter-spacing:.1em;
+  text-transform:uppercase; color:var(--text3)}
+.card .foot .v{font-family:"IBM Plex Mono",monospace; font-size:14px; font-weight:600;
+  font-variant-numeric:tabular-nums}
+
+/* barra de intervalo de confiança */
+.ci{margin-top:13px}
+.ci-track{position:relative; height:6px; background:var(--panel-2); border:1px solid var(--border);
+  border-radius:3px; overflow:hidden}
+.ci-span{position:absolute; top:0; bottom:0; background:color-mix(in srgb,var(--gold) 45%,transparent)}
+.ci-pt{position:absolute; top:-3px; width:2px; height:12px; background:var(--text)}
+.ci-base{position:absolute; top:-2px; width:1px; height:10px; background:var(--text3)}
+.ci-cap{display:flex; justify-content:space-between; font-family:"IBM Plex Mono",monospace;
+  font-size:10px; color:var(--text3); margin-top:4px}
+
+/* ---------- tabelas ---------- */
+.tbl-wrap{overflow-x:auto; border:1px solid var(--border); border-radius:10px; background:var(--panel);
+  box-shadow:var(--shadow)}
+table{border-collapse:collapse; width:100%; min-width:660px}
+th,td{padding:10px 14px; text-align:right; border-bottom:1px solid var(--border); white-space:nowrap}
+th{
+  font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.1em; text-transform:uppercase;
+  color:var(--text3); font-weight:500; background:var(--panel-2); position:sticky; top:0;
+}
+th:first-child,td:first-child{text-align:left}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:var(--panel-2)}
+td.n{font-family:"IBM Plex Mono",monospace; font-variant-numeric:tabular-nums}
+.pos{color:var(--green)} .neg{color:var(--red)}
+.flag{
+  font-family:"IBM Plex Mono",monospace; font-size:9.5px; letter-spacing:.06em; text-transform:uppercase;
+  padding:2px 6px; border-radius:3px; border:1px solid var(--border); color:var(--text3);
+}
+.flag.warn{border-color:color-mix(in srgb,var(--red) 45%,var(--border)); color:var(--red)}
+.flag.soft{border-color:color-mix(in srgb,var(--gold) 45%,var(--border)); color:var(--gold)}
+.zchip{display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:8px;
+  vertical-align:baseline}
+
+/* ---------- gráfico de zonas finas ---------- */
+.zbars{display:flex; gap:5px; align-items:flex-end; height:190px; padding:0 2px; margin-bottom:8px}
+.zbar{flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; gap:5px;
+  height:100%}
+.zbar .fill{width:100%; border-radius:3px 3px 0 0; min-height:2px; transition:height .25s ease}
+.zbar .cap{font-family:"IBM Plex Mono",monospace; font-size:10px; color:var(--text3); text-align:center}
+.zbar .val{font-family:"IBM Plex Mono",monospace; font-size:11px; font-weight:600}
+
+/* ---------- matriz ---------- */
+.matrix{overflow-x:auto}
+.mgrid{display:grid; gap:5px; min-width:560px}
+.mcell{
+  border:1px solid var(--border); border-radius:7px; padding:11px 12px; background:var(--panel);
+  display:flex; flex-direction:column; gap:2px; min-height:80px;
+}
+.mcell.head{background:transparent; border:0; justify-content:flex-end; min-height:0; padding:0 0 4px 2px}
+.mcell.head span{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.1em;
+  text-transform:uppercase; color:var(--text3)}
+.mcell .mv{font-family:"IBM Plex Mono",monospace; font-size:19px; font-weight:600;
+  font-variant-numeric:tabular-nums}
+.mcell .mn{font-family:"IBM Plex Mono",monospace; font-size:10.5px; color:var(--text3)}
+.mcell.empty{opacity:.35}
+
+/* ---------- robustez ---------- */
+.robust{display:grid; grid-template-columns:repeat(auto-fit,minmax(168px,1fr)); gap:10px}
+.rcell{background:var(--panel); border:1px solid var(--border); border-radius:9px; padding:14px 15px;
+  box-shadow:var(--shadow)}
+.rcell.flip{border-color:color-mix(in srgb,var(--red) 55%,var(--border))}
+.rcell .rk{font-family:"IBM Plex Mono",monospace; font-size:10px; letter-spacing:.1em;
+  text-transform:uppercase; color:var(--text3)}
+.rcell .rv{font-family:"IBM Plex Mono",monospace; font-size:22px; font-weight:600;
+  font-variant-numeric:tabular-nums; margin-top:5px}
+.rcell .rs{font-family:"IBM Plex Mono",monospace; font-size:11px; color:var(--text2); margin-top:2px}
+
+/* ---------- método ---------- */
+.meth{display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:14px}
+.mbox{background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:18px 20px;
+  box-shadow:var(--shadow)}
+.mbox h3{font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--text2);
+  margin-bottom:12px; font-weight:600}
+.mbox dl{margin:0; display:grid; grid-template-columns:1fr auto; gap:7px 14px; align-items:baseline}
+.mbox dt{color:var(--text2); font-size:13.5px}
+.mbox dd{margin:0; font-family:"IBM Plex Mono",monospace; font-weight:600;
+  font-variant-numeric:tabular-nums; font-size:13.5px}
+.mbox p{color:var(--text2); font-size:13.5px; margin:0}
+.mbox p + p{margin-top:10px}
+.ok{color:var(--green)} .bad{color:var(--red)}
+
+footer{margin-top:64px; padding-top:22px; border-top:1px solid var(--border); color:var(--text3);
+  font-size:12.5px; font-family:"IBM Plex Mono",monospace}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important; animation:none!important}}
+@media (max-width:640px){
+  .wrap{padding:0 16px 72px}
+  .rail{position:static}
+  header{padding-top:34px}
+}
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">Super Quant · Estudo offline</div>
+  <h1>Laboratório de Zonas de Preço</h1>
+  <p class="sub">
+    A tese: um padrão de reversão funcionaria melhor em região extrema do range (caro ou barato)
+    do que em região neutra. Aqui ela é testada contra todo o journal, com grade de bissecção
+    binária, regra anti-lookahead e controle por tendência maior.
+  </p>
+  <div class="ledger">
+    <div><span class="k">Trades no journal</span><span class="v" id="led-total">—</span></div>
+    <div><span class="k">Analisados</span><span class="v" id="led-analisado">—</span></div>
+    <div><span class="k">Na seleção atual</span><span class="v" id="led-filtro">—</span></div>
+    <div><span class="k">Asserts anti-lookahead</span><span class="v ok" id="led-assert">—</span></div>
+    <div><span class="k">Período</span><span class="v" id="led-periodo">—</span></div>
+  </div>
+</header>
+
+<div class="rail">
+  <div class="rail-in">
+    <label class="ctl"><span>Janela do range</span>
+      <div class="seg" id="c-lookback"></div></label>
+    <label class="ctl"><span>Modo do range</span>
+      <div class="seg" id="c-modo"></div></label>
+    <label class="ctl"><span>Profundidade da grade</span>
+      <div class="seg" id="c-depth"></div></label>
+    <label class="ctl"><span>Ativo</span>
+      <div class="seg" id="c-ativo"></div></label>
+    <label class="ctl"><span>Direção</span>
+      <div class="seg" id="c-direcao"></div></label>
+    <label class="ctl"><span>Tendência maior</span>
+      <div class="seg" id="c-tend"></div></label>
+    <label class="ctl"><span>Amostra mín. p/ concluir</span>
+      <div class="seg" id="c-amostra"></div></label>
+  </div>
+</div>
+
+<div class="verdict">
+  <span class="tag" id="v-tag">—</span>
+  <h2 id="v-title">—</h2>
+  <p id="v-body">—</p>
+</div>
+
+<section>
+  <div class="sec-h"><h2>Hipótese primária</h2><div class="rule"></div></div>
+  <p class="sec-note">
+    Alinhado = venda em região cara ou compra em região barata. A tese prevê que esta coluna
+    supere a Neutra. A barra mostra o intervalo de confiança de 95% (Wilson) da taxa de acerto;
+    o traço fino marca o baseline da seleção.
+  </p>
+  <div class="cards" id="cards-hipotese"></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Por macro-região</h2><div class="rule"></div></div>
+  <p class="sec-note">Posição da entrada dentro do range, em frações fixas — as bandas não mudam
+    com a profundidade da grade.</p>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>Macro-região</th><th>N</th><th>Taxa</th><th>IC 95%</th><th>Fator lucro</th>
+      <th>Saldo</th><th>Expectativa</th><th>Amostra</th></tr></thead>
+    <tbody id="tb-macro"></tbody>
+  </table></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Por zona fina</h2><div class="rule"></div></div>
+  <p class="sec-note" id="zona-note">—</p>
+  <div class="zbars" id="zbars"></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Controle por tendência maior</h2><div class="rule"></div></div>
+  <p class="sec-note">
+    O teste que separa causa de coincidência: se o efeito da zona for real, ele sobrevive dentro
+    de cada regime de tendência. Cada célula traz o saldo e o N.
+  </p>
+  <div class="matrix"><div class="mgrid" id="matriz"></div></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Cenários "e se"</h2><div class="rule"></div></div>
+  <p class="sec-note">Cada linha é uma carteira hipotética: o que teria sobrado se a regra
+    tivesse sido aplicada como filtro de decisão.</p>
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>Cenário</th><th>N</th><th>Taxa</th><th>IC 95%</th><th>Fator lucro</th>
+      <th>Saldo</th><th>Δ vs baseline</th><th>Amostra</th></tr></thead>
+    <tbody id="tb-cenarios"></tbody>
+  </table></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Robustez do efeito</h2><div class="rule"></div></div>
+  <p class="sec-note">
+    A mesma pergunta sob as seis configurações de range, lado a lado. Cada célula mostra a
+    diferença de taxa de acerto entre Alinhado e Contra-tese. Se o efeito fosse real, o sinal se
+    manteria; célula com borda vermelha é onde ele inverte.
+  </p>
+  <div class="robust" id="robust"></div>
+</section>
+
+<section>
+  <div class="sec-h"><h2>Método e limites</h2><div class="rule"></div></div>
+  <div class="meth">
+    <div class="mbox">
+      <h3>Amostra e exclusões</h3>
+      <dl id="dl-exclusoes"></dl>
+    </div>
+    <div class="mbox">
+      <h3>Fuso horário detectado</h3>
+      <p>O alinhamento não foi assumido: para cada ativo foi escolhido o deslocamento em que o
+         preço de entrada cai dentro da candle que o contém, e o resultado é reavaliado como
+         assert a cada execução.</p>
+      <dl id="dl-fusos" style="margin-top:12px"></dl>
+    </div>
+    <div class="mbox">
+      <h3>Anexo A não reconcilia</h3>
+      <p id="p-anexo">—</p>
+    </div>
+    <div class="mbox">
+      <h3>Cenário 7 não executável</h3>
+      <p id="p-cenario7">—</p>
+    </div>
+    <div class="mbox">
+      <h3>Comparações múltiplas</h3>
+      <p>Cada mudança de parâmetro nesta tela é mais um teste sobre a mesma amostra. Com dezenas
+         de cortes sobre pouco mais de cem trades, achar algum recorte impressionante é o
+         resultado esperado do acaso, não evidência. Só os Cenários 1 e 2 são hipótese primária
+         pré-definida; todo o resto é exploratório e precisa ser revalidado em dados futuros.</p>
+    </div>
+    <div class="mbox">
+      <h3>Regra anti-lookahead</h3>
+      <p>O range de cada trade usa apenas candles que já haviam fechado antes do horário de
+         entrada, e isso é verificado por assert em cada trade e cada janela — não só por
+         convenção de código. Nenhuma execução com violação chega a gerar dados.</p>
+    </div>
+  </div>
+</section>
+
+<footer id="rodape">—</footer>
+</div>
+
+<script id="dados" type="application/json">__DADOS__</script>
+<script>
+(function(){
+"use strict";
+const D = JSON.parse(document.getElementById("dados").textContent);
+const T = D.trades, M = D.meta;
+
+// ---------- classificação (espelha estudos/zonas_preco.py) ----------
+const MACROS = ["Discount Forte","Discount","Neutra","Premium","Premium Forte"];
+function macro(p){
+  if(p < 0.25) return "Discount Forte";
+  if(p < 0.375) return "Discount";
+  if(p <= 0.625) return "Neutra";
+  if(p <= 0.75) return "Premium";
+  return "Premium Forte";
+}
+function alinhamento(dir, m){
+  if(m === "Neutra") return "Neutro";
+  const prem = m === "Premium" || m === "Premium Forte";
+  const disc = m === "Discount" || m === "Discount Forte";
+  const venda = dir === "short";
+  return ((venda && prem) || (!venda && disc)) ? "Alinhado" : "Contra-tese";
+}
+function zonaFina(p, n){
+  const passos = Math.pow(2, n);
+  return Math.min(Math.max(Math.floor(p * passos) + 1, 1), passos);
+}
+
+// ---------- métricas (mesmas convenções de diario_trade.py) ----------
+function wilson(k, n){
+  if(!n) return [0,0];
+  const z = 1.96, p = k/n, den = 1 + z*z/n, c = p + z*z/(2*n);
+  const m = z * Math.sqrt(p*(1-p)/n + z*z/(4*n*n));
+  return [(c-m)/den, (c+m)/den];
+}
+function met(rows){
+  const n = rows.length;
+  if(!n) return null;
+  const w = rows.filter(r => r.saldo > 0), l = rows.filter(r => r.saldo < 0);
+  const g = w.reduce((a,r)=>a+r.saldo,0), pr = l.reduce((a,r)=>a+r.saldo,0);
+  const taxa = w.length/n;
+  const mg = w.length ? g/w.length : 0, mp = l.length ? pr/l.length : 0;
+  return {
+    n, win:w.length, loss:l.length, be:n-w.length-l.length, taxa,
+    ic: wilson(w.length, n), pf: pr ? Math.abs(g/pr) : null,
+    saldo: g+pr, exp: taxa*mg + (1-taxa)*mp
+  };
+}
+// Seção 10 — rótulo de confiabilidade da amostra. O limiar de conclusão é
+// parâmetro (Seção 3), mas a faixa 20–30 continua marcada como "indicativo"
+// mesmo quando o limiar está em 20: baixar a régua muda o que se pode
+// declarar, não o quanto a amostra sustenta.
+function selo(n){
+  if(n < S.minAmostra) return {t:"insuficiente", c:"warn"};
+  if(n < 30) return {t:"indicativo", c:"soft"};
+  return {t:"utilizável", c:""};
+}
+
+// ---------- estado ----------
+const S = {lookback:"21", modo:"calendario", depth:3, ativo:"todos", direcao:"todas",
+           tend:"todas", minAmostra:20};
+function posKey(){ return S.modo === "calendario" ? "cal_"+S.lookback : "est_k"+S.modo.slice(-1); }
+function pos(t){ return t.pos[posKey()]; }
+
+function base(){
+  const k = posKey();
+  return T.filter(t => t.pos[k] !== undefined
+    && (S.ativo === "todos"  || t.ativo === S.ativo)
+    && (S.direcao === "todas"|| t.direcao === S.direcao)
+    && (S.tend === "todas"   || t.tend.k2 === S.tend));
+}
+
+// ---------- formatação ----------
+const pct = v => (v*100).toFixed(1) + "%";
+const pct0 = v => Math.round(v*100) + "%";
+const money = v => (v < 0 ? "−" : "+") + "R$ " + Math.abs(v).toFixed(2);
+const sinal = v => v > 0 ? "pos" : (v < 0 ? "neg" : "");
+const pf = v => v === null ? "—" : v.toFixed(2);
+const el = (tag, cls, txt) => { const e = document.createElement(tag);
+  if(cls) e.className = cls; if(txt !== undefined) e.textContent = txt; return e; };
+
+// ---------- controles ----------
+function seg(host, opts, key, onset){
+  host.innerHTML = "";
+  opts.forEach(([val, rot]) => {
+    const b = el("button", null, rot);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(S[key] === val));
+    b.onclick = () => { S[key] = val; (onset||render)(); };
+    host.appendChild(b);
+  });
+}
+function montarControles(){
+  seg(document.getElementById("c-lookback"),
+    [["10","10"],["21","21"],["30","30"],["60","60"]], "lookback");
+  seg(document.getElementById("c-modo"),
+    [["calendario","calendário"],["est_k2","estrutural k2"],["est_k3","estrutural k3"]], "modo");
+  seg(document.getElementById("c-depth"),
+    [[2,"quartis"],[3,"oitavos"],[4,"16-avos"]], "depth");
+  const ativos = ["todos"].concat([...new Set(T.map(t=>t.ativo))].sort());
+  seg(document.getElementById("c-ativo"), ativos.map(a=>[a,a]), "ativo");
+  seg(document.getElementById("c-direcao"),
+    [["todas","todas"],["long","compra"],["short","venda"]], "direcao");
+  seg(document.getElementById("c-tend"),
+    [["todas","todas"],["alta","alta"],["lateral","lateral"],["baixa","baixa"]], "tend");
+  seg(document.getElementById("c-amostra"), [[20,"20"],[30,"30"]], "minAmostra");
+}
+function refreshControles(){
+  // A janela em pregões só existe no modo calendário — no estrutural o range
+  // vem da última perna de swing, então o controle fica inerte em vez de
+  // mentir que está sendo aplicado.
+  const lb = document.getElementById("c-lookback");
+  lb.style.opacity = S.modo === "calendario" ? "1" : ".38";
+  lb.style.pointerEvents = S.modo === "calendario" ? "auto" : "none";
+}
+
+// ---------- barra de IC ----------
+function barraCI(m, baseline){
+  const box = el("div","ci");
+  const tr = el("div","ci-track");
+  const sp = el("div","ci-span");
+  sp.style.left = (m.ic[0]*100) + "%";
+  sp.style.width = Math.max((m.ic[1]-m.ic[0])*100, 1) + "%";
+  const pt = el("div","ci-pt"); pt.style.left = (m.taxa*100) + "%";
+  tr.appendChild(sp); tr.appendChild(pt);
+  if(baseline != null){
+    const bl = el("div","ci-base"); bl.style.left = (baseline*100) + "%"; tr.appendChild(bl);
+  }
+  const cap = el("div","ci-cap");
+  cap.appendChild(el("span",null,pct0(m.ic[0])));
+  cap.appendChild(el("span",null,pct0(m.ic[1])));
+  box.appendChild(tr); box.appendChild(cap);
+  return box;
+}
+
+// ---------- render ----------
+function render(){
+  montarControles();   // reconstrói com o aria-pressed correto
+  refreshControles();
+
+  const rows = base(), k = posKey();
+  const b = met(rows);
+
+  document.getElementById("led-total").textContent = M.total_journal;
+  document.getElementById("led-analisado").textContent = M.n_analisado;
+  document.getElementById("led-filtro").textContent = rows.length;
+  document.getElementById("led-assert").textContent = M.asserts_antilookahead_ok;
+  if(rows.length){
+    const ds = rows.map(r=>r.data).sort();
+    document.getElementById("led-periodo").textContent =
+      ds[0].slice(5).replace("-","/") + "–" + ds[ds.length-1].slice(5).replace("-","/");
+  }
+
+  const grupos = {};
+  ["Alinhado","Neutro","Contra-tese"].forEach(a =>
+    grupos[a] = met(rows.filter(r => alinhamento(r.direcao, macro(r.pos[k])) === a)));
+
+  renderVeredito(b, grupos, rows);
+  renderCards(grupos, b);
+  renderMacro(rows, k, b);
+  renderZonas(rows, k);
+  renderMatriz(rows, k);
+  renderCenarios(rows, k, b);
+  renderRobustez();
+  renderMetodo();
+}
+
+function renderVeredito(b, g, rows){
+  const tag = document.getElementById("v-tag");
+  const tit = document.getElementById("v-title");
+  const txt = document.getElementById("v-body");
+  const A = g["Alinhado"], N = g["Neutro"], C = g["Contra-tese"];
+
+  if(!b){
+    tag.className = "tag mid"; tag.textContent = "sem dados";
+    tit.textContent = "Nenhum trade sobra nesta seleção.";
+    txt.textContent = "Solte um dos filtros para voltar a ter amostra.";
+    return;
+  }
+  if(!A || !N){
+    // Há trades, mas falta um dos lados da comparação — dizer "sem trades"
+    // aqui seria falso; o que falta é grupo de contraste.
+    const ausente = !A ? "Alinhado" : "Neutro";
+    tag.className = "tag mid"; tag.textContent = "sem comparação";
+    tit.textContent = `Os ${b.n} trades desta seleção não incluem nenhum caso ${ausente}.`;
+    txt.textContent = `A tese compara Alinhado contra Neutro; sem os dois lados não há o que ` +
+      `comparar. O restante da tela continua válido para ler a seleção como ela é.`;
+    return;
+  }
+  const flips = contarInversoes();
+  const sobrepoe = A.ic[0] <= N.ic[1] && N.ic[0] <= A.ic[1];
+  const pequeno = A.n < S.minAmostra || N.n < S.minAmostra;
+  // Ressalva que sobrevive a baixar a régua: 20–30 continua sendo a faixa
+  // "indicativo" da Seção 10, mesmo quando o limiar de conclusão está em 20.
+  const indicativo = (A.n < 30 || N.n < 30)
+    ? ` Com N=${A.n} e N=${N.n}, a conclusão sai na faixa indicativa do roteiro (20–30), ` +
+      `não na faixa mais assertiva.`
+    : "";
+
+  let classe, rotulo, titulo, corpo;
+  if(pequeno){
+    classe = "mid"; rotulo = "inconclusiva por amostra";
+    titulo = flips > 0
+      ? "Amostra insuficiente para decidir — e o efeito já se mostra frágil."
+      : "Amostra insuficiente para decidir sobre a tese.";
+    corpo = `Alinhado tem N=${A.n} e Neutro N=${N.n}; abaixo de ${S.minAmostra} o roteiro ` +
+            `proíbe declarar validação ou refutação. ` +
+            (flips > 0
+              ? `Independente do tamanho da amostra, o sinal do efeito inverte em ${flips} das 6 ` +
+                `configurações de range — isso é fragilidade de parâmetro, e não melhora ` +
+                `coletando mais trades sob a mesma definição.`
+              : `O que dá para dizer é descritivo, não conclusivo.`);
+  } else if(sobrepoe){
+    // Duas afirmações diferentes: a estatística ("não deu para detectar efeito")
+    // e a operacional ("usar como filtro teria piorado"). A segunda é mais
+    // forte e é a que decide se a tese vira regra.
+    const kk = posKey();
+    const c2 = met(rows.filter(r => macro(r.pos[kk]) !== "Neutra"));
+    const piora = c2 && c2.saldo < b.saldo;
+    classe = "neg";
+    rotulo = piora ? "refutada como filtro" : "não sustentada";
+    titulo = piora
+      ? "A tese não se sustenta — e aplicá-la como filtro teria piorado o resultado."
+      : "A tese não se sustenta: Alinhado e Neutro são estatisticamente indistinguíveis.";
+    corpo = `Alinhado acerta ${pct(A.taxa)} (IC ${pct0(A.ic[0])}–${pct0(A.ic[1])}) contra ` +
+            `${pct(N.taxa)} da zona Neutra (IC ${pct0(N.ic[0])}–${pct0(N.ic[1])}). Os intervalos ` +
+            `se sobrepõem por inteiro, então a diferença observada cabe no acaso. ` +
+            (piora
+              ? `E o teste operacional vai além do empate: descartar a zona neutra levaria o ` +
+                `saldo de ${money(b.saldo)} para ${money(c2.saldo)}, porque justamente os ` +
+                `trades que a tese manda evitar somam ${money(b.saldo - c2.saldo)}. `
+              : "") +
+            (flips > 0
+              ? `O sinal do efeito ainda inverte em ${flips} das 6 configurações de range — ` +
+                `assinatura de artefato de parâmetro, não de padrão robusto.`
+              : `O sinal ao menos se mantém nas 6 configurações de range.`) +
+            indicativo;
+  } else if(A.taxa > N.taxa){
+    classe = "pos"; rotulo = "indício a favor";
+    titulo = "Alinhado supera a zona Neutra com intervalos separados.";
+    corpo = `${pct(A.taxa)} contra ${pct(N.taxa)}, sem sobreposição de IC. Ainda assim é um ` +
+            `recorte entre dezenas testados nesta tela — precisa de replicação em dados futuros.` +
+            indicativo;
+  } else {
+    classe = "neg"; rotulo = "refutada nesta seleção";
+    titulo = "A zona Neutra supera a Alinhada — o inverso da tese.";
+    corpo = `Neutra acerta ${pct(N.taxa)} contra ${pct(A.taxa)} da Alinhada, com IC separados.` +
+            indicativo;
+  }
+  if(C && A){
+    corpo += ` Em dinheiro, Alinhado soma ${money(A.saldo)} e Contra-tese ${money(C.saldo)}` +
+             ` (fator lucro ${pf(A.pf)} contra ${pf(C.pf)}).`;
+  }
+  tag.className = "tag " + classe; tag.textContent = rotulo;
+  tit.textContent = titulo; txt.textContent = corpo;
+}
+
+function renderCards(g, b){
+  const host = document.getElementById("cards-hipotese");
+  host.innerHTML = "";
+  ["Alinhado","Neutro","Contra-tese"].forEach(nome => {
+    const m = g[nome];
+    const c = el("div","card");
+    c.appendChild(el("div","lbl",nome));
+    if(!m){ c.appendChild(el("div","big","—")); host.appendChild(c); return; }
+    c.appendChild(el("div","big",pct(m.taxa)));
+    c.appendChild(el("div","meta",
+      `N=${m.n} · ${m.win}G / ${m.loss}P / ${m.be}BE`));
+    c.appendChild(barraCI(m, b ? b.taxa : null));
+    const foot = el("div","foot");
+    [["Fator lucro", pf(m.pf), ""],
+     ["Saldo", money(m.saldo), sinal(m.saldo)],
+     ["Expectativa", money(m.exp), sinal(m.exp)]].forEach(([kk,vv,cc]) => {
+      const d = el("div");
+      d.appendChild(el("span","k",kk));
+      d.appendChild(el("span","v " + cc, vv));
+      foot.appendChild(d);
+    });
+    c.appendChild(foot);
+    host.appendChild(c);
+  });
+}
+
+const CORES_MACRO = {"Discount Forte":"--z1","Discount":"--z2","Neutra":"--z3",
+                     "Premium":"--z5","Premium Forte":"--z6"};
+
+function renderMacro(rows, k, b){
+  const tb = document.getElementById("tb-macro");
+  tb.innerHTML = "";
+  MACROS.forEach(mr => {
+    const m = met(rows.filter(r => macro(r.pos[k]) === mr));
+    const tr = el("tr");
+    const td0 = el("td");
+    const chip = el("span","zchip");
+    chip.style.background = `var(${CORES_MACRO[mr]})`;
+    td0.appendChild(chip); td0.appendChild(document.createTextNode(mr));
+    tr.appendChild(td0);
+    if(!m){
+      const td = el("td","n"); td.colSpan = 7; td.textContent = "sem trades";
+      td.style.color = "var(--text3)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    const s = selo(m.n);
+    [[m.n,""],[pct(m.taxa),""],[`${pct0(m.ic[0])}–${pct0(m.ic[1])}`,""],
+     [pf(m.pf),""],[money(m.saldo),sinal(m.saldo)],[money(m.exp),sinal(m.exp)]]
+      .forEach(([v,c]) => tr.appendChild(el("td","n "+c, String(v))));
+    const tdf = el("td");
+    tdf.appendChild(el("span","flag "+s.c, s.t));
+    tr.appendChild(tdf);
+    tb.appendChild(tr);
+  });
+}
+
+function renderZonas(rows, k){
+  const host = document.getElementById("zbars");
+  host.innerHTML = "";
+  const nz = Math.pow(2, S.depth);
+  const buckets = Array.from({length:nz}, () => []);
+  rows.forEach(r => buckets[zonaFina(r.pos[k], S.depth) - 1].push(r));
+  const mets = buckets.map(met);
+  const maxN = Math.max(1, ...mets.map(m => m ? m.n : 0));
+  document.getElementById("zona-note").textContent =
+    `Grade de ${nz} zonas (bissecção binária, profundidade ${S.depth}). Altura é o número de ` +
+    `trades; o valor é a taxa de acerto. Cinza indica menos de 5 trades — leitura sem valor.`;
+  mets.forEach((m, i) => {
+    const frac = (i + 0.5) / nz;
+    const col = frac < 0.2 ? "--z1" : frac < 0.4 ? "--z2" : frac < 0.6 ? "--z3"
+              : frac < 0.8 ? "--z5" : "--z6";
+    const bar = el("div","zbar");
+    const val = el("div","val", m ? pct0(m.taxa) : "");
+    const fill = el("div","fill");
+    fill.style.height = m ? Math.max((m.n/maxN)*100, 2) + "%" : "2%";
+    fill.style.background = (m && m.n >= 5) ? `var(${col})` : "var(--stroke)";
+    fill.title = m ? `Zona ${i+1}: N=${m.n}, taxa ${pct(m.taxa)}, saldo ${money(m.saldo)}`
+                   : `Zona ${i+1}: sem trades`;
+    const cap = el("div","cap", `${i+1}\nn=${m ? m.n : 0}`);
+    cap.style.whiteSpace = "pre";
+    bar.appendChild(val); bar.appendChild(fill); bar.appendChild(cap);
+    host.appendChild(bar);
+  });
+}
+
+function renderMatriz(rows, k){
+  const host = document.getElementById("matriz");
+  host.innerHTML = "";
+  const cols = ["alta","lateral","baixa"], lins = ["Alinhado","Neutro","Contra-tese"];
+  host.style.gridTemplateColumns = `130px repeat(${cols.length},1fr)`;
+  host.appendChild(el("div","mcell head"));
+  cols.forEach(c => {
+    const h = el("div","mcell head"); h.appendChild(el("span",null,"tendência "+c));
+    host.appendChild(h);
+  });
+  const maxAbs = Math.max(1, ...lins.flatMap(a => cols.map(c => {
+    const m = met(rows.filter(r => alinhamento(r.direcao, macro(r.pos[k]))===a && r.tend.k2===c));
+    return m ? Math.abs(m.saldo) : 0;
+  })));
+  lins.forEach(a => {
+    const h = el("div","mcell head");
+    h.appendChild(el("span",null,a));
+    h.style.justifyContent = "center";
+    host.appendChild(h);
+    cols.forEach(c => {
+      const m = met(rows.filter(r =>
+        alinhamento(r.direcao, macro(r.pos[k])) === a && r.tend.k2 === c));
+      const cell = el("div","mcell" + (m ? "" : " empty"));
+      if(!m){ cell.appendChild(el("div","mn","—")); host.appendChild(cell); return; }
+      const intens = Math.abs(m.saldo)/maxAbs;
+      cell.style.background = `color-mix(in srgb, var(${m.saldo>=0?"--green":"--red"}) ` +
+                              `${(intens*17).toFixed(1)}%, var(--panel))`;
+      const v = el("div","mv " + sinal(m.saldo), money(m.saldo)); cell.appendChild(v);
+      cell.appendChild(el("div","mn", `N=${m.n} · taxa ${pct0(m.taxa)} · FL ${pf(m.pf)}`));
+      const s = selo(m.n);
+      if(s.c){ const f = el("span","flag "+s.c, s.t); f.style.marginTop="6px";
+               f.style.alignSelf="flex-start"; cell.appendChild(f); }
+      host.appendChild(cell);
+    });
+  });
+}
+
+function renderCenarios(rows, k, b){
+  const tb = document.getElementById("tb-cenarios");
+  tb.innerHTML = "";
+  const A = r => alinhamento(r.direcao, macro(r.pos[k]));
+  const MC = r => macro(r.pos[k]);
+  const contraTend = r => (r.tend.k2==="alta" && r.direcao==="short")
+                       || (r.tend.k2==="baixa" && r.direcao==="long");
+  const lista = [
+    ["Cenário 0 — baseline (tudo)", rows, "primária"],
+    ["Cenário 1 — só extremo alinhado",
+      rows.filter(r => A(r)==="Alinhado" && (MC(r)==="Premium Forte" || MC(r)==="Discount Forte")),
+      "primária"],
+    ["Cenário 2 — evitar zona neutra", rows.filter(r => MC(r) !== "Neutra"), "primária"],
+    ["Cenário 2b — só o que seria descartado", rows.filter(r => MC(r) === "Neutra"), "primária"],
+    ["Exploratório — evitar contra-tendência", rows.filter(r => !contraTend(r)), "exploratória"],
+    ["Exploratório — evitar tendência de alta", rows.filter(r => r.tend.k2 !== "alta"),
+      "exploratória"],
+    ["Exploratório — só venda em tendência de alta",
+      rows.filter(r => r.tend.k2==="alta" && r.direcao==="short"), "exploratória"],
+  ];
+  lista.forEach(([nome, sub, tipo]) => {
+    const m = met(sub);
+    const tr = el("tr");
+    const td0 = el("td");
+    td0.appendChild(document.createTextNode(nome));
+    if(tipo === "exploratória"){
+      const f = el("span","flag soft","exploratória");
+      f.style.marginLeft = "9px"; td0.appendChild(f);
+    }
+    tr.appendChild(td0);
+    if(!m){
+      const td = el("td","n"); td.colSpan=7; td.textContent="sem trades";
+      td.style.color="var(--text3)"; tr.appendChild(td); tb.appendChild(tr); return;
+    }
+    const delta = b ? m.saldo - b.saldo : 0;
+    const s = selo(m.n);
+    [[String(m.n),""],[pct(m.taxa),""],[`${pct0(m.ic[0])}–${pct0(m.ic[1])}`,""],
+     [pf(m.pf),""],[money(m.saldo),sinal(m.saldo)],
+     [nome.startsWith("Cenário 0") ? "—" : money(delta), nome.startsWith("Cenário 0") ? "" : sinal(delta)]]
+      .forEach(([v,c]) => tr.appendChild(el("td","n "+c, v)));
+    const tdf = el("td"); tdf.appendChild(el("span","flag "+s.c, s.t)); tr.appendChild(tdf);
+    tb.appendChild(tr);
+  });
+}
+
+// diferença Alinhado − Contra-tese sob cada configuração de range
+function deltaConfig(key){
+  const rows = T.filter(t => t.pos[key] !== undefined
+    && (S.ativo === "todos"  || t.ativo === S.ativo)
+    && (S.direcao === "todas"|| t.direcao === S.direcao)
+    && (S.tend === "todas"   || t.tend.k2 === S.tend));
+  const A = met(rows.filter(r => alinhamento(r.direcao, macro(r.pos[key])) === "Alinhado"));
+  const C = met(rows.filter(r => alinhamento(r.direcao, macro(r.pos[key])) === "Contra-tese"));
+  if(!A || !C) return null;
+  return {d: A.taxa - C.taxa, dpf: (A.pf||0) - (C.pf||0), nA:A.n, nC:C.n};
+}
+const CONFIGS = [["cal_10","10 pregões"],["cal_21","21 pregões"],["cal_30","30 pregões"],
+                 ["cal_60","60 pregões"],["est_k2","estrutural k2"],["est_k3","estrutural k3"]];
+function contarInversoes(){
+  const ds = CONFIGS.map(([kk]) => deltaConfig(kk)).filter(Boolean).map(x => x.d);
+  if(!ds.length) return 0;
+  const pos = ds.filter(d => d > 0).length, neg = ds.filter(d => d < 0).length;
+  return Math.min(pos, neg);
+}
+function renderRobustez(){
+  const host = document.getElementById("robust");
+  host.innerHTML = "";
+  const vals = CONFIGS.map(([kk,rot]) => [rot, deltaConfig(kk), kk]);
+  const positivos = vals.filter(v => v[1] && v[1].d > 0).length;
+  const maioria = positivos >= vals.filter(v=>v[1]).length / 2;
+  vals.forEach(([rot, v]) => {
+    const c = el("div","rcell");
+    c.appendChild(el("div","rk", rot));
+    if(!v){ c.appendChild(el("div","rv","—")); host.appendChild(c); return; }
+    const inverte = (v.d > 0) !== maioria && v.d !== 0;
+    if(inverte) c.classList.add("flip");
+    const rv = el("div","rv " + (v.d > 0 ? "pos" : v.d < 0 ? "neg" : ""),
+                  (v.d > 0 ? "+" : "−") + Math.abs(v.d*100).toFixed(1) + " pp");
+    c.appendChild(rv);
+    c.appendChild(el("div","rs", inverte ? "sinal inverte" : `N ${v.nA}/${v.nC}`));
+    host.appendChild(c);
+  });
+}
+
+function renderMetodo(){
+  const dl = document.getElementById("dl-exclusoes");
+  dl.innerHTML = "";
+  const ex = M.exclusoes;
+  const linhas = [
+    ["Total no journal", M.total_journal],
+    ["Sem data/hora ou preço de entrada", "−" + ex.sem_datahora_ou_preco_de_entrada],
+    ["Ativo sem base de candles", "−" + ex.ativo_sem_base_de_candles],
+    ["Fora da cobertura de candles", "−" + ex.fora_da_cobertura_de_candles],
+    ["Range não calculável", "−" + ex.range_nao_calculavel],
+    ["Analisados", M.n_analisado],
+  ];
+  linhas.forEach(([kk,vv]) => {
+    dl.appendChild(el("dt",null,kk));
+    dl.appendChild(el("dd",null,String(vv)));
+  });
+  const dlf = document.getElementById("dl-fusos");
+  dlf.innerHTML = "";
+  Object.entries(M.fusos_detectados).forEach(([a,f]) => {
+    dlf.appendChild(el("dt",null,a));
+    const dd = el("dd",null,
+      `${f.offset_horas >= 0 ? "+" : ""}${f.offset_horas}h · ${(f.taxa_validacao*100).toFixed(0)}%`);
+    dd.className = f.taxa_validacao >= 0.95 ? "ok" : "";
+    dlf.appendChild(dd);
+  });
+  document.getElementById("p-anexo").textContent =
+    M.reconciliacao_anexo_a.map(r =>
+      `${r.caso.split("—")[0].trim()}: ${r.observado}, logo ${r.implica} — o anexo classifica ` +
+      `como ${r.macro_esperada_no_anexo}.`).join(" ") +
+    " Os dois casos que motivaram a tese não reconciliam com as próprias tabelas do roteiro.";
+  document.getElementById("p-cenario7").textContent = M.cenario_7_sr_forte;
+  document.getElementById("rodape").textContent =
+    `Estudo offline · ${M.n_analisado} trades · grade de bissecção binária · ` +
+    `${M.asserts_antilookahead_ok} verificações anti-lookahead · ` +
+    `dataset em estudos/saida/dataset_zonas_preco.csv`;
+}
+
+montarControles();
+render();
+})();
+</script>

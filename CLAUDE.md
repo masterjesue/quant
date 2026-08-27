@@ -15,7 +15,11 @@ session's work, just don't let it distract from your own task. Both
 testing-focused instances have full file access to this directory —
 `LABORATORIO_CHROME.md` at the repo root is a shared context/feedback file
 both instances read and write directly (no copy/paste). Check it if Jesué
-mentions testing feedback.
+mentions testing feedback. `PENDENCIAS.md` at the repo root is the same
+idea but for pending work in general (not just Chrome test feedback) —
+**check it at the start of any session** to avoid duplicating work another
+session left in progress, and update it (mark done, add new items you
+notice but won't fix yourself) as you go.
 
 ## SQ'98 is discontinued — do not touch, consult, or compare (2026-08-04)
 

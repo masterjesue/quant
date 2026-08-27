@@ -101,6 +101,718 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
   plano em `C:\Users\jesue\.claude\plans\analise-o-bloco-de-glimmering-marble.md`
   e `MAPA_ESTRUTURA.md`, "Frentes futuras".
 
+- ~~**[Registrado, não iniciado — depende de reforma maior] Reforma do
+  Quant Lab (novo UX, rollout TradeZella)**~~ — **implementada em
+  2026-08-07** (ver entrada datada abaixo): Hero/Market View/Rastreador/
+  Traçados agora em DMC + ícones Tabler, mesmo padrão já usado no Diário.
+
+- **[Registrado, não iniciado] Painel de calendário/notícias visual +
+  relógio de sessões, DENTRO do Quant Lab já reformado.** Jesué quer: um
+  quadro de calendário econômico no formato do investing.com (tabela
+  hora/moeda/evento/importância/atual/projeção/anterior) e um quadro de
+  manchetes do FinancialJuice (só os destaques em vermelho, traduzidos pro
+  português). TradingView tem um widget de calendário econômico oficial e
+  gratuito (iframe, `tradingview.com/widget-docs/widgets/calendars/
+  economic-calendar/`) cotado como alternativa/complemento ao widget do
+  FinancialJuice — ainda não decidido qual usar. O relógio de sessões de
+  mercado (inspirado em market24hclock.com, sem widget/API oficial pra
+  embutir — a opção seria site terceiro via iframe ou componente nativo
+  com as 4 sessões de horário fixo conhecido) é "perfumaria", cotado pra
+  depois. Ver [[project_calendario_economico_fase2]]/
+  [[project_reforma_quant_lab_tradezella]] na memória.
+
+- ~~**[Bug] `parar_super_quant.py` não encontra o processo real do
+  dashboard quando iniciado via `Iniciar Super Quant.vbs` →
+  `iniciar_headless.pyw`**~~ — **corrigido em 2026-08-07** (ver entrada
+  datada abaixo): `ALVOS` ganhou `"iniciar_headless.pyw"`, validado via
+  dry-run contra o processo real em execução.
+
+---
+
+## 2026-08-27 — BUG REAL: a faixa direita de 400px morta ao clique nos DOIS apps (container de toasts)
+
+**Sintoma reportado pelo Jesué**, em duas rodadas separadas: primeiro
+"Personalizar abre mas não funciona (clico e não acontece nada)", depois
+"veja o botão personalizar no dashboard que não funciona; veja o botão editar
+do trade pendente no diário, também não funciona".
+
+**Causa raiz** — uma só, para os dois sintomas, introduzida na Fase 4.1 do
+upgrade de UX (toasts, 2026-08-26). O Mantine ancora
+`.mantine-Notifications-root` com `top` **e** `bottom`. A regra de
+posicionamento que eu escrevi em `assets/style.css` trocou só o `bottom`
+(`bottom: 16px`), deixando o `top` original de pé. Com os dois presentes, o
+container parou de abraçar o conteúdo e virou uma **coluna de 400px por
+altura inteira da tela**, `z-index: 2000`, invisível, vazia — e sólida ao
+mouse. Todo controle alinhado à direita ficou debaixo dela nos dois
+processos.
+
+Medido no DOM, com Chrome headless via CDP (o hit-test é o que fecha o
+diagnóstico, não a inspeção visual):
+
+```
+container de toasts: rect [1858, 12, 400x1076]  pointer-events: auto  z-index: 2000
+botão Personalizar:  rect [2007,  84, 115x30]
+document.elementFromPoint(2065, 99) -> DIV.mantine-Notifications-root
+```
+
+O clique nunca chegava ao botão. Vale para o botão "Personalizar", para as
+setas subir/descer de cada linha do painel, e para o "Editar" de cada
+pendência no Histórico do Diário (medido em x=2185, bem dentro da faixa).
+
+**Por que demorou pra achar**: o servidor estava 100% correto o tempo todo.
+Um POST direto em `/_dash-update-component` exercitando `alterar_layout_
+dashboard` devolvia HTTP 200 com o store certo e o toast certo — e eu tratei
+isso como prova de que a feature funcionava, concluindo que o problema era
+feedback visual fraco (e "consertei" com chip/riscado/toast, que não era o
+problema). **Callback verde não prova que o clique chega nela.** Quando o
+sintoma é "cliquei e nada aconteceu", o teste que decide é
+`elementFromPoint` no centro do controle, não o wire do callback.
+
+**Correção**, em `assets/style.css`, deliberadamente em duas camadas:
+
+- `top: auto` conserta a **geometria** — o container volta a ter altura de
+  conteúdo (zero quando não há toast).
+- `pointer-events: none` no root + `pointer-events: auto` em cada
+  notificação conserta a **classe** do bug. Geometria de overlay é frágil:
+  a regra `.diario-embutido` *precisa* forçar `height` (é o único jeito de
+  ancorar contra a fatia visível do iframe), então lá o container continua
+  sendo uma coluna de altura inteira — e agora é inofensiva por construção.
+
+Verificado com clique real hit-testado nos dois apps: Personalizar abre,
+o olho risca a linha e escreve "Alterado — falta salvar.", a seta descer
+troca a `order` de 0 para 1, esconder "Análise de Estratégia" remove o
+bloco (e seus 12 cards aninhados) do dashboard; no Diário, "Editar" de
+pendência abre o Drawer "Editar Pendência". Nenhum restart necessário —
+`style.css` é asset estático. Auditoria de acoplamento segue em 0.
+
+---
+
+## 2026-08-12 — Quant Lab: grade de 2 colunas de verdade na seção Notícias (alinhamento + Manchetes fechando o vão vazio)
+
+Jesué mandou print anotado com setas/X vermelho: os cards de "Impacto do
+Dia"/"Reação Real de Preço" (coluna esquerda) e "Próximo Evento"/
+"Manchetes em Destaque" (coluna direita) não alinhavam entre si, e sobrava
+um vão vazio grande embaixo do card de Manchetes.
+
+**Causa raiz**: a seção usava DUAS linhas `flex` empilhadas independentes
+— linha 1 (`Impacto do Dia` flex:2 / `Próximo Evento` flex:1) e linha 2
+(coluna de Reação+Surpresa+Mentor flex:1 minWidth:380 / Manchetes
+maxWidth:540). Cada linha calculava a largura das colunas do seu jeito, e
+como os valores de `flex`/`minWidth`/`maxWidth` entre as duas linhas não
+eram os MESMOS, as bordas dos cards nunca alinhavam — coincidência, não
+garantia estrutural.
+
+**Fix**: virou uma grade CSS Grid única (`gridTemplateColumns: 'minmax(0,
+1fr) 420px'`) com 2 `html.Div` filhos (cada um um `flex-column` empilhando
+seus cards) — coluna esquerda (Impacto do Dia, Reação, Surpresa, Mentor) e
+coluna direita (Próximo Evento, Manchetes) usam a MESMA largura de coluna
+em toda a seção, alinhado por construção. `alignItems: 'stretch'` (padrão
+do Grid) faz a coluna direita esticar até a altura da esquerda; dentro
+dela, o card de Manchetes ganhou `flex: '1'` pra consumir todo esse espaço
+extra. `assets/widgets_mercado.js` também mudou: em vez do width/height
+fixos em px (480×550, herança de quando o card não esticava), agora mede
+o container real (`getBoundingClientRect()`) DEPOIS do grid já ter
+esticado ele, e manda a largura/altura reais pro `FJWidgets.createWidget`
+— o widget nasce do tamanho certo em vez de deixar vão vazio dentro do
+próprio card.
+
+Verificado ao vivo (restart + browser real): cards da coluna esquerda
+(`x: 28→801`, 773px) e da coluna direita (`x: 817→1237`, 420px) idênticos
+em TODAS as linhas — zero desalinhamento. Card de Manchetes esticou até
+`bottom: 2018px` contra `2002px` da coluna esquerda (era ~676px de vão
+vazio antes, virou ~16px, arredondamento normal de grid/gap).
+
+**Módulos tocados:** `dashboard.py`, `assets/widgets_mercado.js`.
+
+---
+
+## 2026-08-08 — Quant Lab: espaços vazios e formatação da linha Hero/Notícias
+
+Follow-up pedido pelo Jesué depois de ver a reorganização (entrada
+anterior): "resolva os espaços vazios e revise as fontes e formatações".
+3 problemas reais achados e corrigidos, todos confirmados por medição via
+`getBoundingClientRect()`/`getComputedStyle()` no navegador real, não só
+inspeção de código:
+
+1. **Vão vazio na linha do Hero**: calendário (TradingView) ficou mais
+   alto que a caixa-gradiente do Hero por natureza (tabela de eventos vs.
+   5 gauges) — com `alignItems: 'flex-start'` a caixa do Hero parava aos
+   404px enquanto o calendário ia a 642px, sobrando ~238px de página
+   "nua" (fora de qualquer caixa) embaixo do Hero, ao lado do calendário
+   ainda visível. Corrigido: `alignItems: 'stretch'` (as duas colunas
+   dividem a mesma altura, 642px) + `justifyContent: 'center'` dentro da
+   caixa-gradiente (o conteúdo do Hero fica centralizado verticalmente em
+   vez de grudado no topo com vão vazio embaixo) — confirmado que o
+   espaçamento ficou simétrico (~144px em cima e embaixo do conteúdo).
+2. **Card do FinancialJuice esticado até a largura total**: o widget deles
+   tem largura FIXA em px (480px, a lib não aceita '100%' como a do
+   TradingView aceita) — o card ocupava a largura inteira da seção
+   (~1156px), sobrando ~676px de vão vazio à direita do widget. Corrigido
+   com `maxWidth: 540px` no card — agora ele abraça o conteúdo real.
+3. **News Impact / Próximo Evento fora do padrão dos demais cards da
+   seção**: usavam `radius='md'`/`p='md'` (os outros 5 cards da seção
+   usam `'lg'`) e um rótulo solto ("PRÓXIMO EVENTO" maiúsculo) em vez do
+   padrão ícone+título (`ThemeIcon` + `dmc.Text fw=600`) usado em todo o
+   resto do Quant Lab — ficava visualmente destoante bem no topo da
+   seção, logo abaixo do Hero. Corrigido pros dois: `radius='lg'`,
+   `p='lg'`, cabeçalho ícone+título (Impacto do Dia/tabler:gauge/vermelho,
+   Próximo Evento/tabler:clock/teal — cores escolhidas pra não repetir
+   nenhuma das já usadas na seção). Mesmos ids de sempre nos elementos de
+   dado (`news-impact-nivel-badge` etc.) — só a casca ao redor mudou,
+   nenhuma callback tocada.
+
+**Fontes**: revisão confirmou que `dmc.Text` já renderiza em Inter
+(`getComputedStyle` real: `"Inter, system-ui, sans-serif"`), igual ao
+resto do app (`FONTS['body']` = Inter) — não havia divergência de família
+de fonte entre componentes DMC e o texto bruto (`html.Span`/`html.Div`
+com `FONTS[...]` inline). O que destoava era mesmo formatação de card
+(item 3 acima), não a fonte em si.
+
+**Módulos tocados:** `dashboard.py` (só estilo/formatação — nenhuma
+lógica de dado nova, nenhum id renomeado).
+
+---
+
+## 2026-08-07 — Quant Lab: calendário pro Hero, blocos de notícia pra cima do Market View, cards de widget alinhados ao padrão TradeZella
+
+Reorganização pedida pelo Jesué depois de ver a tela real: a seção
+"CALENDÁRIO & NOTÍCIAS" (calendário + reação de preço + FRED + Mentor de
+IA + manchetes) ficava no FIM do Quant Lab, abaixo até de Price Action —
+enterrando justamente o alerta de risco que motivou o módulo inteiro (o
+stop real no payroll que abriu a sessão). Também apontou que a UX não
+seguia o padrão TradeZella do resto do app.
+
+**Achado revisando o UX**: os containers do widget do TradingView
+(calendário) e do FinancialJuice (manchetes) eram `html.Div` soltos, sem
+`tz-card`, sem borda, sem título — os únicos blocos do Quant Lab fora do
+padrão visual usado em todo o resto (`dmc.Card` com `className='tz-card'`,
+ícone+título no cabeçalho, borda/sombra/radius consistentes). Corrigido:
+novos `_bloco_calendario_tradingview()`/`_bloco_manchetes_financialjuice()`
+envolvem os mesmos containers vazios (ainda 100% preenchidos client-side
+por `assets/widgets_mercado.js`, nenhuma mudança de JS) no card padrão.
+
+**Reorganização**:
+- Calendário econômico (TradingView) saiu da seção de notícias e foi pro
+  HERO, ao lado dos gauges/indicadores principais (pedido: "junto com os
+  primeiros indicadores") — hero virou uma linha flex de 2 colunas
+  (caixa-gradiente do Hero + card do calendário), `alignItems: 'flex-
+  start'` (testado primeiro com `'stretch'`, esticava a caixa-gradiente
+  pra 641px com bastante espaço vazio — corrigido pro tamanho natural de
+  cada coluna).
+- O restante da seção (News Impact/Próximo Evento, Reação Real de Preço,
+  Surpresa Econômica/FRED, Mentor de IA — Notícias, manchetes do
+  FinancialJuice) virou uma seção "NOTÍCIAS" própria, movida pra logo
+  abaixo do Hero — ANTES do Market View (pedido: "acima do marketview").
+  Ordem final: Hero+Calendário → Notícias → Market View → Rastreador de
+  Tendência → Price Action.
+
+Verificado ao vivo (restart real + browser real, 1 aba só): ordem no DOM
+confirmada (`card-calendario-tradingview` → `NOTÍCIAS` → `card-
+financialjuice-noticias` → `MARKET VIEW` → `RASTREADOR DE TENDÊNCIA` →
+`PRICE ACTION`), os dois cards de widget mostraram borda/sombra/título
+reais via `getComputedStyle` (mesma classe `tz-card` dos outros
+componentes DMC), e ambos os widgets seguiram carregando normalmente
+(`dataset.wired='1'`, filhos montados). Achado à parte durante a
+verificação (não-bug): checar `getBoundingClientRect()` menos de ~2s
+depois de clicar num item do menu lateral pega o painel ainda em
+transição (React Router client-side + callback do servidor) — não é
+sinal de navegação quebrada, só checar cedo demais.
+
+**Módulos tocados:** `dashboard.py` (só reorganização/wrapping — nenhuma
+lógica de dado nova).
+
+---
+
+## 2026-08-07 — Discursos de autoridade (Fed/governo) tratados como categoria própria
+
+Quarta leva do mesmo dia. Jesué pediu explicitamente pra "implementar os
+discursos do Fed" depois de eu ter registrado isso como pendência na
+entrada anterior — o Forex Factory classifica "FOMC Member X Speaks"/
+"President X Speaks" como impacto Low (não é dado agendado, é fala), o
+que SUBESTIMA o risco real: é justamente o tipo de evento imprevisível
+(comentário fora do script move mercado sem aviso).
+
+`_eh_discurso(nome)` (`calendario_economico.py`) — heurística confirmada
+contra o feed real: título sempre termina em "Speaks". A partir disso:
+- **Pontuação própria** no News Impact (`PONTOS_POR_DISCURSO = 1`, não
+  mais 0 como Low genérico).
+- **Dia especial `discursos_fed`** quando há 2+ discursos no mesmo dia
+  (1 isolado não vira badge — quase todo dia tem 1, viraria ruído).
+- **`obter_proximo_evento_relevante`** agora inclui discursos mesmo sendo
+  Low — testado ao vivo: "FOMC Member Bowman Speaks" (antes ficava
+  escondido) agora aparece como Próximo Evento, com badge **"DISCURSO"**
+  em amarelo (não "BAIXO" — rebaixar pra baixo destruiria o propósito
+  de trazer isso à tona).
+- **Resumo pro Mentor de IA** marca esses eventos com
+  `[DISCURSO — imprevisível, sem horário de reação previsível]`, e o
+  prompt (`ai_analyst._montar_prompt_analise_noticias`) ganhou instrução
+  específica: cautela pelo PERÍODO da fala inteira, não um horário exato
+  como nos dados agendados.
+
+**Módulos tocados:** `calendario_economico.py`, `ai_analyst.py`,
+`dashboard.py`.
+
+---
+
+## 2026-08-07 — Indicador de Sentimento de Notícia, Bloco 1: Reação Real de Preço
+
+Jesué pediu um indicador de sentimento (medo/ganância) comparando com
+cenários anteriores — expectativa frustrada, picos de pânico/empolgação.
+Limite duro confirmado antes de implementar: nenhuma fonte acessível
+(Forex Factory, TradingView, FinancialJuice) traz o valor "Atual" — sem
+isso não dá pra calcular "SE surpreendeu" contra a previsão. Decisão
+(AskUserQuestion): 3 blocos SEPARADOS, pra comparar/achar incongruência:
+(1) Reação Real de Preço — implementado agora; (2) FRED (surpresa oficial
+EUA) — próximo, chave já registrada; (3) RSS + Mentor de IA — pendente.
+
+**Bloco 1** (`calendario_economico.py`): `medir_reacao_evento()` mede via
+tick REAL do MT5 (`mt5_loader.buscar_ticks_periodo`) quanto o WIN/WDO se
+moveu nos minutos seguintes a um evento — nunca depende de saber o valor
+Atual, só o efeito real no book. `comparar_reacao_historica()` compara
+contra o histórico do MESMO tipo de evento (percentil 90 = pico de
+pânico/empolgação, convenção documentada: WIN alta=empolgação/baixa=
+pânico, WDO invertido — fuga pro dólar). Nova tabela
+`data/base_processada/eventos_reacao.parquet` (`persistencia.
+salvar_reacao_evento_append`, mesmo padrão de `salvar_eventos_ordens_
+append`). `backfill_reacoes_estaticas()` popula 1x pros tipos estáticos
+recorrentes (NFP/FOMC/Copom/IPCA/PIB) usando datas já conhecidas + tick
+histórico real — botão manual na UI (nunca automático, é fetch real de
+tick, pode demorar).
+
+**3 bugs reais corridos durante a implementação** (todos achados testando
+ao vivo, não em teoria):
+1. Cache em memória (`_cache_reacoes_hoje`) guardava `None` permanentemente
+   se a 1ª medição falhasse por qualquer instabilidade transitória do
+   MT5 — nunca tentava de novo. Corrigido pra só cachear SUCESSO.
+2. Chave de cache `(datetime, tipo, ativo)` colidia quando múltiplos
+   eventos do feed dinâmico caem no mesmo minuto com o mesmo tipo
+   genérico `ff_high` (ex: NFP change/Unemployment Rate/Average Hourly
+   Earnings, todos no payroll das 09:30) — mostrava 1 evento duplicado e
+   escondia os outros. Corrigido incluindo o NOME do evento na chave.
+3. Um teste manual meu (reconstruindo a requisição HTTP à mão pra
+   depurar) bateu num erro real do Dash ("wildcard multi-output") que
+   achei que fosse bug do meu código — investigação (comparando contra
+   outros callbacks de saída única já funcionando no arquivo, e testando
+   com o formato de wire correto) confirmou que era só o MEU teste
+   malformado, não um bug real. Fica registrado como lição: nunca confiar
+   em requisição HTTP reconstruída à mão sem comparar contra o formato
+   real (mesmo aviso já existia no CLAUDE.md, reforçado aqui na prática).
+
+**Ajustes de UI do mesmo dia** (feedback do Jesué vendo a tela real):
+"Próximo Evento" ganhou uma linha com o grau de importância cru (país +
+Alto/Médio/Baixo), sempre visível mesmo quando o badge principal é
+"DISCURSO" — antes a importância original ficava escondida atrás do
+destaque. Mentor de IA — Notícias do Dia ganhou orçamento maior (~200
+tokens em vez de ~120 palavras) e um 5º ponto de análise: comenta se a
+reação real de preço (Bloco 1) parece proporcional ao evento ou destoou,
+citando o percentil histórico quando disponível — conecta os blocos 1 e
+3 de propósito, sem inventar comparação quando não há histórico
+suficiente ainda (testado ao vivo: resposta real do Gemini admitiu
+"não é possível afirmar" corretamente, em vez de forçar uma conclusão).
+
+**Módulos tocados:** `calendario_economico.py`, `persistencia.py`,
+`ai_analyst.py`, `dashboard.py`.
+
+---
+
+## 2026-08-07 — Indicador de Sentimento de Notícia, Bloco 2: Surpresa Econômica (FRED)
+
+Segundo dos 3 blocos separados (ver entrada do Bloco 1 acima). Jesué
+registrou uma chave grátis no FRED (Federal Reserve Bank of St. Louis) e
+colou no chat; salva em `config_backtest.FRED_API_KEY` seguindo o mesmo
+padrão hardcoded de `GEMINI_API_KEY`/`OPENROUTER_API_KEY` já usado no
+projeto.
+
+**Novo módulo `fred_dados.py`**: compara o valor ATUAL oficial dos EUA
+(FRED) contra a Previsão que já vem do Forex Factory (`evento['forecast']`)
+— nenhuma fonte de calendário acessível traz o Atual, por isso o FRED.
+Mapeamento pequeno e explícito, só 3 tipos confirmados (`UNRATE`,
+`PAYEMS` com `units=chg`, `CPIAUCSL` com `units=pch`/`pc1` pra m/m e y/y)
+— nunca "adivinha" série pra um título não conferido. `calcular_surpresa()`
+classifica acima/dentro/abaixo do esperado; `obter_surpresas_recentes()`
+alimenta a UI. Cache em disco por série (TTL 3h, mesmo padrão do feed do
+Forex Factory). Limitação documentada no próprio módulo: FRED reflete a
+revisão mais recente da série, não o "1º print" que o mercado viu no
+instante do release (endpoint ALFRED resolveria, não implementado).
+
+**Bug real achado e corrigido durante a implementação**: `_eventos_
+dinamicos_todos_niveis()` (Bloco Fase 2 do calendário) nunca propagava
+`forecast`/`previous` do feed bruto do FF pros eventos normalizados —
+toda surpresa calculava como `'sem_previsao'` mesmo com o FRED
+retornando o valor Atual certo. Corrigido incluindo os dois campos na
+normalização.
+
+**UI** (`dashboard.py`): novo card "Surpresa Econômica (FRED)" no Quant
+Lab, logo abaixo de "Reação Real de Preço" — mesmo padrão casca/valor,
+mas sem botão manual (ao contrário do Bloco 1): a consulta FRED já é
+cacheada em disco e o filtro de "evento de hoje com mapeamento" é barato,
+atualiza sozinho no tick de 30s (`interval-slow`).
+
+Verificado ao vivo (restart real + browser real, protocolo de cautela em
+vigor desde o incidente do FinancialJuice — 1 aba só, sem retry
+repetido): card renderizou o payroll de hoje corretamente — "Non-Farm
+Employment Change: ABAIXO DO ESPERADO, Atual: -23 · Previsão: 85" e
+"Unemployment Rate: ABAIXO DO ESPERADO, Atual: 4.1 · Previsão: 4.2" —
+batendo com o valor real do FRED checado manualmente antes.
+
+**Módulos tocados:** `fred_dados.py` (novo), `calendario_economico.py`,
+`config_backtest.py`, `dashboard.py`.
+
+---
+
+## 2026-08-07 — Indicador de Sentimento de Notícia, Bloco 3: RSS real + Mentor de IA com score estruturado
+
+Terceiro e último bloco (ver entradas dos Blocos 1/2 acima). Fecha o
+objetivo original do Jesué: "quero a reação real do preço e a informação
+que é transmitida, até para comparar, avaliar incongruências" — Bloco 1
+dá a reação, Bloco 3 dá a informação (notícia real, legível por código).
+
+**Novo módulo `noticias_rss.py`**: `obter_manchetes_investinglive()` lê o
+RSS oficial do InvestingLive (ex-ForexLive, `investinglive.com/feed/`,
+mesmo domínio redirecionado 301 — pesquisado e confirmado como feed de
+primeira parte, não scraping de terceiro). Parse com `xml.etree.
+ElementTree` (stdlib, sem dependência nova). Mesmo padrão de cache
+disco(15min)+memória(60s) do feed do Forex Factory — nunca martela a
+rede, nunca inventa manchete se a rede/cache falhar. Confirmado ao vivo
+com dado real do dia: a manchete mais recente do feed já era sobre o
+próprio payroll do incidente que motivou a sessão inteira ("...Non-farm
+payrolls turn negative, dollar drops").
+
+**`ai_analyst._montar_prompt_analise_noticias`** ganhou as manchetes reais
+(traduzidas/interpretadas pelo próprio Mentor, pedido original: "as
+notícias estão em inglês, vamos facilitar a interpretação") + um 5º ponto
+que cruza a manchete com a reação real de preço (Bloco 1) atrás de
+incongruência — e um **score estruturado** no fim da resposta, numa
+última linha separada (`SENTIMENTO_JSON: {"nivel": "medo|neutro|
+ganancia", "intensidade": 0-100, "justificativa": "..."}`).
+`_extrair_sentimento()` separa essa linha do texto exibível e VALIDA o
+JSON antes de confiar nele (nível fora do vocabulário esperado ou JSON
+malformado vira `None`, nunca quebra a UI nem inventa um nível). Testado
+isoladamente com 4 casos (formato correto, sem a linha, nível inválido,
+intensidade fora de [0,100] — clampa) antes de testar ao vivo.
+
+**UI**: badge de sentimento (`MEDO`/`NEUTRO`/`GANÂNCIA` + intensidade) no
+cabeçalho do card "Mentor de IA — Notícias do Dia" já existente — só
+aparece quando há análise gerada hoje com o campo `sentimento` presente
+(análises geradas ANTES desse bloco, no formato antigo, mostram o card
+sem badge, nunca um valor inventado).
+
+Verificado ao vivo com chamada REAL ao Gemini (restart + browser real, 1
+aba só): clicou "Gerar nova leitura", resposta real classificou o dia
+como payroll de alto impacto, badge renderizou **"MEDO 70"**, e o texto
+citou de verdade a manchete real ("Non-farm payrolls ficaram negativos e
+o dólar caiu") cruzando com a reação real do WIN (+685 a +695 pts em
+15min) — "parece congruente... sugerindo um impacto positivo para o
+índice brasileiro". Conferido no arquivo de cache em disco
+(`mentor_analise_noticias.json`) que o `texto` salvo NÃO contém a linha
+`SENTIMENTO_JSON` (extraída corretamente antes de persistir).
+
+**Módulos tocados:** `noticias_rss.py` (novo), `ai_analyst.py`,
+`dashboard.py`.
+
+Com isso, os 3 blocos do Indicador de Sentimento de Notícia (pedido
+original: "gerar um indicador de sentimento de notícia... comparar com
+cenários anteriores se houve expectativa frustrada, se houve picos de
+pânico ou de empolgação") estão implementados e verificados ao vivo.
+
+---
+
+## 2026-08-07 — News Impact do dia, Próximo Evento e Mentor de IA (Notícias)
+
+Terceira leva do mesmo dia, ainda no painel "Calendário & Notícias"
+(entrada abaixo). Pedido do Jesué: analisar quantidade+importância das
+notícias do dia num único indicador, com recomendação e sinalização de
+dias especiais; e um bloco de Mentor de IA lendo o calendário.
+
+**News Impact do dia** (`calendario_economico.calcular_news_impact_dia`):
+soma de pontos por evento do dia — High=3/Medium=1/Low=0 (base estática
+Copom/FOMC/NFP/IPCA/PIB + feed dinâmico do Forex Factory, agora em TODOS
+os níveis de impacto, não só High) — com PISO garantido pros dias
+especiais (Payroll/Super Quarta nunca caem abaixo de ALTO; FOMC ou Copom
+isolado nunca caem abaixo de MÉDIO), daí 3 faixas por threshold. Fórmula
+e lista de dias especiais (Payroll/Super Quarta/FOMC isolado/Copom
+isolado/CPI/IPCA) confirmadas com Jesué via AskUserQuestion. Escopo de
+moeda mantido só USD por decisão dele (EUR/GBP/JPY ficam de fora por
+enquanto, mesmo afetando DXY→WDO indiretamente).
+
+**Achado real ao verificar os dados**: os calendários de Copom e FOMC
+2026 batem na mesma data 6 das 8 vezes (28/jan, 18/mar, 29/abr, 17/jun,
+16/set, 9/dez) — parecia suspeito (bug de copy-paste?), mas conferido
+contra fontes primárias (federalreserve.gov + CNN Brasil) e confirmado
+como dado real: o BCB historicamente agenda o Copom pra reagir à decisão
+do Fed no mesmo dia. Não é bug — é exatamente a definição de "Super
+Quarta".
+
+**Próximo Evento** (`obter_proximo_evento_relevante`): o próximo evento
+Médio/Alto a partir de agora (Low fica de fora, é ruído — "Loan Officer
+Survey" não merece virar destaque). Achado real do próprio teste: às
+15:23 de hoje, o "próximo evento relevante" já é o PIB Trimestral do
+Brasil em 24 dias — porque o feed `thisweek` do FF já não tem mais nada
+Médio/Alto pra frente e o `nextweek` ainda não foi publicado pelo CDN
+deles. Comportamento correto, não bug (mesmo raciocínio do fix de 404 já
+registrado abaixo).
+
+**Achado de pesquisa (a pedido do Jesué)**: o feed do FF traz "FOMC
+Member X Speaks" (discursos de membros do Fed) e até "President Trump
+Speaks" — hoje contam como Low impact (não entram no Próximo Evento nem
+pesam no score), mas são exatamente o tipo de evento que move mercado de
+forma imprevisível. Fica registrado como possível refinamento futuro, não
+implementado agora.
+
+**Mentor de IA — Notícias do Dia** (`ai_analyst.gerar_analise_noticias_dia`
++ `calendario_economico.montar_resumo_para_mentor_ia`): mesmo padrão já
+existente do Mentor de IA operacional (cache diário em JSON, lock por
+arquivo, botão nunca recriado pela própria callback) — só que lendo o
+calendário econômico estruturado do dia, não o histórico de trades.
+**Limitação real, não implementada por decisão do Jesué**: não lê o
+FinancialJuice — o widget de manchetes é um iframe de outra origem, sem
+como acessar o texto de dentro dele (mesma restrição que já impediu
+traduzir o widget). Confirmado com Jesué via AskUserQuestion: escopo só
+calendário estruturado por enquanto (buscar notícia real de outra fonte
+citada como possível segunda fase, não feita agora).
+
+Testado ao vivo com chamada real ao Gemini no dia do próprio payroll: a
+leitura gerada identificou corretamente o dia como Payroll, apontou
+09:30 como o horário de cautela, e recomendou esperar a volatilidade
+baixar — o mesmo cenário exato do incidente que motivou toda a sessão.
+
+**Módulos tocados:** `calendario_economico.py`, `ai_analyst.py`,
+`dashboard.py`.
+
+---
+
+## 2026-08-07 — Painel "Calendário & Notícias" no Quant Lab (TradingView + FinancialJuice)
+
+Passo seguinte da reforma do Quant Lab (entrada abaixo): o painel visual
+que motivou tudo desde o início — calendário econômico formato
+investing.com + manchetes em destaque. Decisões confirmadas com Jesué:
+
+- **Tabela de calendário**: widget oficial gratuito do **TradingView**
+  (`embed-widget-events.js`), não o motor Forex Factory já construído —
+  o feed do FF não traz o valor "Atual" (só previsão/anterior), e o
+  TradingView mostra tudo igual ao investing.com, sem risco de ToS.
+- **Manchetes**: widget oficial do **FinancialJuice** (`widgets.js`,
+  `widgetType: NEWS`), em inglês mesmo — tradução exigiria ler conteúdo
+  de dentro de um script/iframe de outra origem, o que não dá.
+
+Implementado em `_construir_secao_mercado_externo()` (`dashboard.py`,
+nova seção estática no fim do Quant Lab, depois de ESTUDOS) +
+`assets/widgets_mercado.js` (novo) — os dois containers ficam vazios no
+Python, preenchidos 100% client-side (mesmo padrão de `lw-chart-tracados`:
+nenhum Output/callback aponta pra esses ids, então nunca são recriados
+pelo tick de 1s). Tema (claro/escuro) lido 1x de `data-theme` no
+carregamento, script tags criados via `document.createElement` (script
+via `innerHTML` não executa em React).
+
+**Bug real corrigido de brinde**: `calendario_economico.py::
+_buscar_feed_ff_da_rede()` tratava QUALQUER erro como falha total —
+inclusive um 404 normal do endpoint `nextweek.json` (o CDN do Forex
+Factory só publica o arquivo da próxima semana perto da virada; 404 é
+"ainda não publicado", não "quebrado"). Sem esse tratamento, o motor de
+aviso de notícia podia ficar sem dado dinâmico boa parte do tempo,
+silenciosamente. Corrigido pra tratar 404 como "pular esse arquivo,
+continuar com o resto" — testado com mock (sem abusar do rate-limit real
+deles de novo).
+
+**Incidente de ambiente durante a pesquisa (fica registrado, não é bug de
+código)**: ao investigar o embed code do widget do FinancialJuice, o
+navegador automatizado ficou instável e precisou ser reaberto várias
+vezes seguidas — isso coincidiu com o app do Claude travando (3
+reinstalações). Investigação (sem reabrir o site) achou 8+ processos
+`chrome.exe` acumulados sem limpeza e um pico real de `LiveKernelEvent`
+(`VIDEO_TDR_TIMEOUT_DETECTED`) no log de eventos do Windows, concentrado
+exatamente na janela do problema — GPU integrada (AMD Radeon) provavelmente
+saturada por várias instâncias simultâneas de Chrome compondo uma página
+pesada em tempo real. Ver `INVESTIGACAO_CRASH_FINANCIALJUICE_2026-08-07.md`.
+Implementação final feita com verificação cautelosa (1 aba só, monitorando
+memória de processo antes/depois de cada widget) — TradingView e
+FinancialJuice confirmados renderizando corretamente, sem pico de
+recursos (2382→2407→2328→2208 MB ao longo do teste, estável).
+
+**Módulos tocados:** `dashboard.py`, `assets/widgets_mercado.js` (novo),
+`calendario_economico.py`.
+
+**Ajuste do mesmo dia (feedback do Jesué vendo a tela real)**:
+`countryFilter: 'us,br'` no widget do TradingView — o padrão era "top 20
+economias" (ar/au/br/ca/cn/fr/de/in/id/it/jp/kr/mx/ru/sa/za/tr/gb/us/eu),
+ruído demais pro que interessa aqui. Pedido de posicionar a lista já
+rolada pro próximo evento ("Coming in") não é possível — é um iframe de
+outra origem, sem parâmetro documentado pra isso e sem como controlar
+scroll interno de iframe cross-origin pela nossa página (limitação real
+do browser, não falta de tentativa). Jesué confirmou seguir só com o
+filtro de país.
+
+**Observação registrada (mesmo dia)**: o destaque em vermelho de notícia
+importante que existe no site principal do FinancialJuice ("ÚLTIMA HORA")
+NÃO aparece no widget "Headlines" gratuito embutido aqui — as opções de
+config desse widget (Mode, Height, Width) não incluem nada de destaque/
+highlight. Provável recurso exclusivo do site principal ou do tier pago
+("GO ELITE"). Jesué confirmou manter o widget como está, sem tentar
+recriar esse destaque do nosso lado.
+
+---
+
+## 2026-08-07 — Reforma do Quant Lab: padrão TradeZella (DMC + AG Grid + Tabler)
+
+**O pedido.** Depois de fechar a Fase 2 do calendário econômico, Jesué
+apontou que o painel visual de calendário/notícias que ele queria só faz
+sentido dentro de um Quant Lab já modernizado — "precisamos abrir a caixa
+do quant lab e fazer uma reestruturação completa... ainda não fizemos o
+rollout do novo UX lá, começamos por aí" ("puxa o fio"). O Quant Lab
+(Hero/gauges, Market View, Rastreador de Tendência, Price Action +
+Traçados) era a última seção do app ainda 100% no estilo pré-TradeZella
+(`html.Div`/estilo inline/Plotly Indicator estático/glifos Unicode como
+ícone) — a decisão de escopo original do redesenho (`spec_redesenho_
+tradezella.md`) já previa isso como a etapa final ("app inteiro").
+Planejado via EnterPlanMode/ExitPlanMode, plano em
+`C:\Users\jesue\.claude\plans\frolicking-jumping-pascal.md`.
+
+**A decisão arquitetural central.** `atualizar_dashboard` (callback único,
+dispara a cada 1s via `interval-live`) reconstruía `hero-conteudo`/
+`market-view-conteudo`/`rastreador-conteudo` do zero a cada tick. Se os
+gauges/cards virassem componentes DMC animados sem mudar isso, a transição
+visual (preenchimento do anel, fade-in) reiniciaria ou quebraria a cada
+segundo — regressão real, não hipotética. Solução: separar "casca" de
+"valor" — a árvore de componentes (com ids estáveis) é montada 1x no
+layout estático; um callback de VALOR (ainda em `interval-live`) só troca
+leaf props (`sections`/`children`/`style` de nós específicos), nunca o
+`children` do wrapper Card/RingProgress em si. Confirmado ao vivo via
+marcador de teste (`data-marca-teste` injetado via JS, sobrevivendo a
+múltiplos ticks) que os nós DOM nunca são recriados.
+
+**Por bloco:**
+- **Toolbar de Traçados** (feito primeiro — estático, zero acoplamento
+  com o tick): `_botao_reset_zoom` (glifo `⟲`) → `DashIconify(tabler:
+  refresh)`; "— Nível S/R" ganhou `tabler:minus`; "+ Criar linha" virou
+  `dmc.Button`. Zero mudança nos seletores/dataset que `assets/lwchart.js`
+  usa — testado ao vivo (toggle de ferramenta, reset zoom).
+- **Market View + Rastreador de Tendência**: 5 cards de Market View + 5
+  tiers do Rastreador + card único da MME21 viraram `dmc.Card` com ids
+  estáveis (`mv-{slug}-*`/`tier-{nivel}-corpo`). MME21 tem variação
+  estrutural real (sem-dado/lateral/normal) — fica numa casca
+  (`dmc.Card`) estática com um `html.Div` interno que troca `children` a
+  cada tick sem recriar o Card externo. Setas `▲`/`▼`/`—`
+  (`_LABEL_TENDENCIA_TIER`) → `DashIconify`. Novo callback
+  `atualizar_market_view_rastreador_valores` duplica a leitura de
+  `extrair_metricas`/`analisar_rastreador_tendencia` já feita em
+  `atualizar_dashboard` (DataFrame já em memória, barato) em vez de
+  acoplar via Store extra.
+- **Hero (5 gauges)**: `gauge_cockpit()` (arco Plotly customizado, sem
+  transição nativa nenhuma — SVG não anima path sozinho) → `dmc.
+  RingProgress` (decisão confirmada com Jesué via AskUserQuestion — perde
+  a identidade visual de "agulha+arco cockpit", ganha transição de
+  preenchimento real). Cores passaram de hex literal (`PALETA_GAUGE`,
+  exigido pelo Plotly SVG) pra `C['x']` (`var(--x)`, reativo a tema de
+  graça — `dmc.RingProgress` aceita CSS var normalmente).
+  `_gauge_clicavel`/`assets/hero_gauges.js` (clique delegado, NUNCA
+  `n_clicks` — mesma causa raiz do bug histórico "WIN/WDO reverte
+  sozinho") preservado sem NENHUMA mudança de JS — testado ao vivo
+  clicando 2 gauges (estático "Força" e dinâmico "Correlação"), balão
+  explicativo abriu certo nos dois. Painel CORRELACIONADOS extraído de
+  `construir_hero` pra ficar na mesma linha flex estática dos gauges
+  (`hero-correlacionados-conteudo`, ainda reconstruído a cada tick — é
+  texto puro, sem animação, então é inofensivo). `_POSICAO_TAIL_GAUGE`
+  (posição da seta do balão) recalculada pro novo tamanho de gauge
+  (200px→150px) e conferida via `getBoundingClientRect` — bateu exato
+  (75/233/391/549/707).
+- **Limpeza (ESTUDOS)**: badges FORTE/VIOLADO/REVERSÃO DE PAPEL
+  (`_card_estudo_tracado`) → `dmc.Badge`; toggle `▾`/`▸` de "Ver histórico
+  de toques" → `DashIconify(tabler:chevron-down/chevron-right)`, id de
+  pattern-matching preservado — testado ao vivo (clique real expandiu o
+  histórico e trocou o ícone).
+
+**Achado de ambiente (de brinde, mesmo dia):** `parar_super_quant.py` não
+encontrava o processo real do dashboard quando iniciado via `Iniciar Super
+Quant.vbs` (roda `dashboard.py` via `runpy` DENTRO do próprio processo
+`pythonw.exe` de `iniciar_headless.pyw` — nunca aparece "dashboard.py" na
+`CommandLine`) — corrigido no mesmo dia, `ALVOS` ganhou
+`"iniciar_headless.pyw"`.
+
+**Verificação:** `testes/auditoria_ids_callbacks.py` em 0 acoplamentos
+depois de cada uma das 4 fases; navegador real (Browser pane) a cada
+restart — console sem erro novo, `/_dash-update-component` em 200 OK,
+dado real da base de produção em todos os blocos (não simulado). Restart
+necessário a cada mudança (processo não recarrega sozinho, achado de
+ambiente já documentado).
+
+**Pendente:** widget visual de calendário/notícias (investing.com-style +
+FinancialJuice em destaque) e relógio de sessões — próximo passo natural
+agora que o Quant Lab está no padrão novo. `gauge_cockpit()` removida
+(órfã depois da troca pra RingProgress); `_seta()` (helper não usado,
+`▲`/`▼` em texto puro) permanece — dead code pré-existente, fora do
+escopo desta reforma.
+
+**Módulos tocados:** `dashboard.py` (único arquivo — a reforma inteira
+ficou contida nele, sem mudança em `assets/*.js`/`assets/*.css`).
+
+---
+
+## 2026-08-07 — Calendário econômico Fase 2: motor dinâmico + aviso no sino de notificações
+
+**O gatilho.** Jesué deixou uma ordem pendurada e foi estopado em
+segundos quando o payroll (NFP) de 07/08/2026 saiu — ele não sabia que
+havia divulgação de alto impacto naquele horário. `calendario_economico.py`
+já existia desde a Fase 1 (2026-07-02/04), mas só cobria Copom/FOMC/NFP via
+listas fixas, **sem nenhuma chamada de rede** (restrição de design
+original). Esse incidente motivou revisitar essa restrição.
+
+**Fontes avaliadas e descartadas.** investing.com e financialjuice.com não
+têm API oficial — só scraping de terceiros (a lib `investpy` é conhecida
+por quebrar contra o Cloudflare deles; revendedores tipo Apify/Parse.bot
+cobram e carregam o mesmo risco de quebrar sem aviso). Inaceitável como
+fonte pra algo que precisa ser confiável justamente no momento em que mais
+importa.
+
+**Fonte escolhida.** Feed público do Forex Factory
+(`nfs.faireconomy.media/ff_calendar_thisweek.json` + `nextweek.json`) —
+sem chave, é o que EAs de MT4/MT5 usam oficialmente pra isso. Filtra
+eventos `country=USD` + `impact=High` (CPI, PPI, Retail Sales, ISM,
+Jobless Claims, GDP, discursos do Fed, e o próprio NFP). Confirmado ao
+vivo que o feed trazia exatamente o payroll do incidente (Non-Farm
+Employment Change / Unemployment Rate / Average Hourly Earnings, 08:30
+ET). Não cobre BRL — lado Brasil (IPCA, PIB Trimestral) virou lista
+estática nova a partir do calendário oficial do IBGE, mesmo padrão já
+usado pro Copom/BCB.
+
+**Robustez.** Cache em disco (TTL 3h, `data/calendario_ff_cache.json`,
+throttle real do FF é 2 downloads/5min — confirmado batendo nisso durante
+o próprio teste) com fallback pra cache vencido se a rede cair, e cache em
+memória (TTL 60s) — necessário porque `dashboard.py` chama
+`janela_de_noticia_ativa()`/`proximos_eventos()` a cada 1s via
+`interval-live`; sem o cache em memória seria 1 leitura de disco por
+segundo pra sempre. Nunca crasha, nunca inventa data — sem rede e sem
+cache, retorna vazio.
+
+**Sino de notificações.** O badge original (Fase 1) ficava só dentro do
+painel Quant Lab (`status-calendario`) — mas Jesué opera na aba Posição,
+não no Quant Lab, então nunca veria o aviso. Adicionado um 5º tipo de
+notificação (`aviso_noticia`) ao sistema de toggles já existente em
+`config_operacional.py` (upgrade 2026-08-04, item 1D) — o sino global no
+rodapé do menu lateral é visível em qualquer aba, incluindo Posição.
+Aproveitado pra também preencher de verdade o conteúdo do popover do sino
+(antes um placeholder fixo "Nenhuma notificação do Quant Lab ainda.",
+mesmo com pendência real) — um sino aceso sem dizer o quê não evita
+ninguém ser pego de surpresa de novo.
+
+**Módulos tocados:** `calendario_economico.py` (motor dinâmico + IPCA/PIB),
+`config_operacional.py` (`aviso_noticia` em `_NOTIFICACOES_PADRAO`),
+`dashboard.py` (`atualizar_badges_menu` liga `janela_de_noticia_ativa`, novo
+Switch em Configurações, conteúdo real do popover de notificações).
+
+**Pendente:** widget visual de calendário/notícias (investing.com-style +
+FinancialJuice em destaque) e relógio de sessões — deixados por pedido do
+Jesué pra depois da reforma do Quant Lab (ver Pendências conhecidas acima).
+
+**Addendum, mesmo dia — bug de brinde corrigido.** Ao reiniciar o dashboard
+pra aplicar essa Fase 2, `parar_super_quant.py` só matou o filho
+`diario_app_classico.py` e deixou o processo real do dashboard vivo
+(porta 8050 continuou respondendo) — precisei achar e matar o PID à mão.
+Causa: `iniciar_headless.pyw` roda `dashboard.py` via `runpy.run_path`
+DENTRO do próprio processo `pythonw.exe`, nunca como subprocess, então a
+`CommandLine` nunca contém "dashboard.py". Corrigido adicionando
+`"iniciar_headless.pyw"` a `ALVOS` — validado via dry-run (sem matar o
+processo de verdade) contra a execução real.
+
 ---
 
 ## 2026-07-30 — Classificação retroativa das estratégias, Editar no Histórico e fusão do bloco de Confiabilidade
