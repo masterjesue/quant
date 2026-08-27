@@ -10,7 +10,7 @@ import sys
 
 from twisted.internet import reactor
 
-from ctrader_open_api import Client, TcpProtocol, EndPoints
+from ctrader_open_api import Client, TcpProtocol, EndPoints, Protobuf
 from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAApplicationAuthReq,
     ProtoOAGetAccountListByAccessTokenReq,
@@ -58,6 +58,12 @@ def apos_app_auth(msg):
 
 
 def apos_lista_contas(msg):
+    # client.send() resolve com o envelope generico (ProtoMessage) — precisa
+    # de Protobuf.extract() antes de acessar campo tipado (bug real
+    # 2026-08-11, achado em ctrader_openapi_loader.py: sem isso, o acesso a
+    # .ctidTraderAccount aqui levantaria AttributeError dentro do callback,
+    # silenciosamente, sem nunca chamar parar()/reactor.stop()).
+    msg = Protobuf.extract(msg)
     for conta in msg.ctidTraderAccount:
         contas_encontradas.append({
             "ctidTraderAccountId": conta.ctidTraderAccountId,

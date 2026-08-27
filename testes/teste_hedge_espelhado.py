@@ -10,6 +10,7 @@ duas posicoes de -R$30, e a perna sem trade ficava para sempre como
 
 Reproduz os tickets REAIS achados no diario do Jesue.
 """
+import shutil
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,22 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import persistencia  # noqa: E402
+
+# `_parear_hedge_deals` (Gerenciamento de Contas e Carteiras, 2026-08-14)
+# agora chama `contas_ativos.resolver_conta_legado`/`tipo_execucao_da_conta`
+# pra filtrar por `tipo_execucao` — sem isolar esses 3 caminhos, o
+# catalogo (que lazy-seeda na 1a leitura) seria lido/escrito em producao.
+_SCRATCH_CONTAS = Path(__file__).parent / "_scratch_parquets_hedge_espelhado"
+if _SCRATCH_CONTAS.exists():
+    shutil.rmtree(_SCRATCH_CONTAS)
+_SCRATCH_CONTAS.mkdir(parents=True)
+persistencia._caminho_ativos = lambda: _SCRATCH_CONTAS / "diario_ativos.parquet"
+persistencia._caminho_ativos_lock = lambda: _SCRATCH_CONTAS / ".ativos.lock"
+persistencia._caminho_contas = lambda: _SCRATCH_CONTAS / "diario_contas.parquet"
+persistencia._caminho_contas_lock = lambda: _SCRATCH_CONTAS / ".contas.lock"
+persistencia._caminho_carteiras = lambda: _SCRATCH_CONTAS / "diario_carteiras.parquet"
+
 import diario_trade as dt  # noqa: E402
 
 falhas = []

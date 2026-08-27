@@ -12,33 +12,34 @@ diario.docx"):
    marco algum filtro (Ativo, estratégia ou janela) eu vejo que consegue
    trazer trades de meses anteriores, mas na seleção do período sem
    filtros, não mostra o histórico completo." — `_montar_tabela_historico`
-   (nos 2 skins) cortava incondicionalmente pras 50 linhas mais recentes a
-   menos que um clique no calendário estivesse ativo. Um range de datas
-   explícito no seletor não bastava pra levantar o corte, então um período
-   amplo sem NENHUM outro filtro continuava mostrando só as 50 operações
-   mais recentes (quase sempre do mês corrente) — exatamente o sintoma
-   relatado. Com outro filtro (ativo/janela/estratégia) o subconjunto ficava
-   menor e o corte passava despercebido, o que também bate com o relato.
-
-   A regra testada aqui (`_sem_filtro_nenhum`, réplica exata da condição em
-   diario_app_classico.py::_montar_tabela_historico e
-   diario_app_98.py::_montar_tabela_historico_98) decide qual TETO aplicar
-   — nunca "sem corte nenhum".
+   (nos 2 skins, versão antiga do Histórico) cortava incondicionalmente
+   pras 50 linhas mais recentes a menos que um clique no calendário
+   estivesse ativo.
 
 3. BUG REAL Nº2, achado pelo Jesué ao vivo na sequência: a primeira correção
    removeu o corte por completo pra qualquer filtro — só que sem limite
-   algum, um período amplo sem outro filtro devolve os 210 trades reais de
-   uma vez (420 `<tr>`), e isso TRAVOU o navegador de verdade, na página
-   embutida real (dashboard.py, com o gráfico candlestick ao vivo e o sync
-   em background disputando o mesmo thread de render — mesma classe de
-   problema documentada em MAPA_ESTRUTURA.md que já tinha justificado pôr o
-   Diário inteiro num iframe). Corrigido: nunca renderizar sem teto algum —
-   navegação livre continua em 50; qualquer filtro explícito ganha uma
-   margem maior (100) mas ainda finita, com aviso visível quando o corte
-   acontecer. 100, não um número maior: o travamento aconteceu com 210, e
-   não deu pra reproduzir o ambiente embutido exato daqui pra medir o
-   limiar certo — por isso a margem fica bem abaixo do que já travou, com
-   folga de sobra, em vez de só "um pouco abaixo".
+   algum, um período amplo sem outro filtro devolvia os 210 trades reais de
+   uma vez (420 `<tr>`), e isso TRAVOU o navegador de verdade (a `html.Table`
+   antiga materializava um `<tr>` real por linha, sem exceção).
+
+ATUALIZAÇÃO 2026-08-21 — o mecanismo mudou de arquitetura, não voltou a
+quebrar: `diario_app_classico.py` migrou o Histórico de `html.Table` pra
+`dag.AgGrid` (Task #37, 2026-08-01/02) com `pagination: True,
+paginationPageSize: 20`. Isso resolve a MESMA classe de problema (nunca
+materializar centenas de `<tr>` de uma vez) de um jeito estruturalmente
+melhor que o `head()`/corte manual antigo: AG-Grid só mantém no DOM as
+linhas da PÁGINA atual (≤100 mesmo se o usuário escolher o maior tamanho
+do seletor de página), não importa quantos milhares de trades existam em
+`rowData` — o velho `_sem_filtro_nenhum`/`_LIMITE_SEM_FILTRO`/
+`_LIMITE_COM_FILTRO` daquela função ANTIGA não existe mais em
+`diario_app_classico.py` DE PROPÓSITO (função inteira foi substituída,
+não é regressão). Achado ao investigar um alarme falso: este teste ainda
+checava a STRING da condição antiga no código-fonte — quebrou quando a
+função foi legitimamente removida, sem que nada de fato tivesse
+regredido. Reescrito abaixo pra verificar a proteção ATUAL (paginação
+configurada e finita) em vez do mecanismo antigo. `diario_app_98.py`
+(descontinuado, nunca tocado) ainda tem a implementação antiga — fora do
+escopo deste teste a partir de agora, não é mais comparado aqui.
 
 Roda direto: `python testes/teste_historico_filtros_estatisticas.py`.
 Sai != 0 se falhar.
@@ -53,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import persistencia  # noqa: E402
 import diario_trade as dt  # noqa: E402
+import diario_app_classico as dac  # noqa: E402
 
 falhas = []
 
@@ -63,27 +65,13 @@ def checar(cond, msg):
         falhas.append(msg)
 
 
-def _sem_filtro_nenhum(ativo, janela, estrategia, data_ini_efetivo, data_fim_efetivo, filtro_cal):
-    """Réplica EXATA da condição usada nos 2 skins — se o texto da condição
-    lá mudar sem atualizar aqui, este teste para de proteger o bug real."""
-    return not (ativo or janela or estrategia or data_ini_efetivo or data_fim_efetivo or filtro_cal)
-
-
-# Réplica dos tetos reais — se algum dos dois arquivos divergir do valor
-# aqui, o teste de "linha-fonte" abaixo pega a divergência. 100, não 300:
-# o travamento real do Jesué aconteceu com 210 trades na página embutida de
-# verdade (gráfico ao vivo competindo pelo mesmo thread de render) — não deu
-# pra reproduzir esse ambiente exato pra medir o limiar certo, então o teto
-# fica bem abaixo do que já travou, não só "abaixo".
-_LIMITE_SEM_FILTRO = 50
-_LIMITE_COM_FILTRO = 100
-
-
-def _limite_aplicavel(ativo, janela, estrategia, data_ini_efetivo, data_fim_efetivo, filtro_cal):
-    return _LIMITE_SEM_FILTRO if _sem_filtro_nenhum(
-        ativo, janela, estrategia, data_ini_efetivo, data_fim_efetivo, filtro_cal
-    ) else _LIMITE_COM_FILTRO
-
+# Teto de segurança contra o travamento real (BUG REAL Nº2 acima) — MESMO
+# limiar de referência de sempre (o travamento aconteceu com 210 `<tr>`
+# reais de uma vez; qualquer teto bem abaixo disso já resolve). O
+# MECANISMO que impõe isso hoje é a paginação nativa do AG-Grid
+# (`paginationPageSizeSelector`), não mais um `head()` manual — o maior
+# valor que o usuário pode escolher no seletor de página é o teto real.
+_TETO_MAXIMO_SEGURO = 210
 
 scratch = Path(tempfile.mkdtemp(prefix="teste_hist_filtros_"))
 persistencia._caminho_diario = lambda: scratch / "diario_trades.parquet"
@@ -95,20 +83,19 @@ persistencia._caminho_tickets_ignorados = lambda: scratch / "tickets_ignorados.p
 persistencia._caminho_reconciliacao = lambda: scratch / "reconciliacao.parquet"
 
 try:
-    print("\n=== A regra reimplementada aqui ainda existe de verdade no código-fonte ===")
-    raiz = Path(__file__).resolve().parent.parent
-    linha_fonte = (
-        "sem_filtro_nenhum = not (ativo or janela or estrategia "
-        "or data_ini_efetivo or data_fim_efetivo or filtro_cal)"
-    )
-    for arquivo in ("diario_app_classico.py", "diario_app_98.py"):
-        texto = (raiz / arquivo).read_text(encoding="utf-8")
-        checar(linha_fonte in texto, f"{arquivo} ainda contém a condição corrigida (não divergiu do teste)")
-        # BUG REAL Nº2: garante que o arquivo NUNCA volte a ter um `.head()`
-        # incondicional pra "sem filtro" só, sem um teto pro caso "com
-        # filtro" — os dois tetos de verdade precisam existir como constante.
-        checar(f"{_LIMITE_COM_FILTRO}" in texto,
-               f"{arquivo} ainda define o teto de {_LIMITE_COM_FILTRO} pro caso com filtro (nunca 'sem corte')")
+    print("\n=== Proteção ATUAL contra o travamento (paginação do AG-Grid, não mais head() manual) ===")
+    grid_vazio = dac._grid_historico([])
+    opts = grid_vazio.dashGridOptions
+    checar(opts.get('pagination') is True,
+           "grid-historico tem paginação nativa ligada (dashGridOptions['pagination'])")
+    tamanho_pagina = opts.get('paginationPageSize')
+    checar(isinstance(tamanho_pagina, int) and 0 < tamanho_pagina <= 50,
+           f"paginationPageSize é finito e razoável (<=50), veio {tamanho_pagina!r}")
+    seletor = opts.get('paginationPageSizeSelector') or []
+    maior_pagina_escolhivel = max(seletor) if seletor else tamanho_pagina
+    checar(maior_pagina_escolhivel <= _TETO_MAXIMO_SEGURO,
+           f"maior tamanho de página escolhível pelo usuário ({maior_pagina_escolhivel}) fica abaixo do "
+           f"limiar que já travou o navegador de verdade ({_TETO_MAXIMO_SEGURO}) — nunca renderiza tudo de uma vez")
 
     print("\n=== Ganho Total / Perda Total ===")
     dt.registrar_trade({"data_op": "2026-01-05", "ativo": "WIN", "tipo_operacao": "long", "saldo_operacao_reais": 100.0})
@@ -128,42 +115,12 @@ try:
     checar(vazio["ganho_total"] == 0.0 and vazio["perda_total"] == 0.0,
            "dict vazio (sem trades) tem ganho_total/perda_total = 0")
 
-    print("\n=== Regra do corte de 50 linhas do Histórico ===")
-    checar(_sem_filtro_nenhum(None, None, None, None, None, None) is True,
-           "sem NENHUM filtro -> corta em 50 (comportamento antigo preservado)")
-    checar(_sem_filtro_nenhum(None, None, None, "2026-01-01", None, None) is False,
-           "SÓ data_ini setado -> NÃO corta mais (o bug reportado: período no seletor sem efeito)")
-    checar(_sem_filtro_nenhum(None, None, None, None, "2026-12-31", None) is False,
-           "SÓ data_fim setado -> não corta")
-    checar(_sem_filtro_nenhum("WIN", None, None, None, None, None) is False,
-           "só ativo setado -> não corta (já funcionava, não pode regredir)")
-    checar(_sem_filtro_nenhum(None, "almoco", None, None, None, None) is False,
-           "só janela setada -> não corta")
-    checar(_sem_filtro_nenhum(None, None, "bounce_em_suporte", None, None, None) is False,
-           "só estratégia setada -> não corta")
-    checar(_sem_filtro_nenhum(None, None, None, None, None, "2026-07-15") is False,
-           "filtro de calendário -> não corta")
-
-    print("\n=== Contra o dado real: range amplo sem outro filtro, dentro do teto ===")
-    for i in range(60):
-        dt.registrar_trade({
-            "data_op": (date(2026, 1, 1) + timedelta(days=i)).isoformat(),
-            "ativo": "WIN", "tipo_operacao": "long", "saldo_operacao_reais": 1.0,
-        })
-    todos = dt.listar_trades(is_simulated=False, data_ini="2026-01-01", data_fim="2026-12-31")
-    checar(len(todos) == 65, f"65 trades no total no range amplo (veio {len(todos)})")
-    ordenado = todos.sort_values("data_op", ascending=False)
-    limite = _limite_aplicavel(None, None, None, "2026-01-01", "2026-12-31", None)
-    checar(limite == _LIMITE_COM_FILTRO,
-           f"range de datas explícito usa o teto do 'com filtro' ({_LIMITE_COM_FILTRO}), não 50")
-    resultado = ordenado.head(limite)
-    checar(len(resultado) == 65,
-           f"65 está dentro do teto de {limite} — mostra todas, não trunca (veio {len(resultado)})")
-
-    print("\n=== BUG REAL Nº2: mais resultados que o teto NUNCA renderiza sem limite ===")
-    # 400 trades adicionais (chegando a 465 no total) — bem acima do teto de
-    # 100 que existe EXATAMENTE pra nunca deixar o Dash tentar montar um
-    # `<table>` desse tamanho de uma vez (foi isso que travou o navegador).
+    print("\n=== Contra dado real e grande: rowData recebe TUDO, quem limita o DOM é o grid ===")
+    # 400 trades (bem acima do que já travou o navegador uma vez, 210) —
+    # diferente do mecanismo antigo, `_linhas_grid_historico` NÃO deve mais
+    # cortar nada em Python: a proteção real agora é 100% client-side
+    # (paginação do AG-Grid, já verificada acima). Cortar em Python de novo
+    # quebraria sort/filter/paginação nativos do grid pro resto dos dados.
     for i in range(400):
         dt.registrar_trade({
             "data_op": (date(2020, 1, 1) + timedelta(days=i)).isoformat(),
@@ -171,14 +128,17 @@ try:
         })
     todos2 = dt.listar_trades(is_simulated=False, data_ini="2016-01-01", data_fim="2026-12-31")
     total_real = len(todos2)
-    checar(total_real > _LIMITE_COM_FILTRO,
-           f"a base de teste tem {total_real} trades, mais que o teto de {_LIMITE_COM_FILTRO}")
-    ordenado2 = todos2.sort_values("data_op", ascending=False)
-    limite2 = _limite_aplicavel(None, None, None, "2016-01-01", "2026-12-31", None)
-    resultado2 = ordenado2.head(limite2)
-    checar(len(resultado2) == _LIMITE_COM_FILTRO,
-           f"mesmo com {total_real} trades encontrados, renderiza NO MÁXIMO {_LIMITE_COM_FILTRO} "
-           f"(veio {len(resultado2)}) — nunca 'mostrar tudo' sem teto")
+    checar(total_real > _TETO_MAXIMO_SEGURO,
+           f"a base de teste tem {total_real} trades, mais que o limiar de referência ({_TETO_MAXIMO_SEGURO})")
+    linhas = dac._linhas_grid_historico(todos2)
+    checar(len(linhas) == total_real,
+           f"_linhas_grid_historico devolve TODAS as {total_real} linhas pro rowData "
+           f"(veio {len(linhas)}) — quem decide quanto aparece na tela é a paginação do grid, não o Python")
+    grid_cheio = dac._grid_historico(linhas)
+    checar(grid_cheio.dashGridOptions.get('pagination') is True and
+           grid_cheio.dashGridOptions.get('paginationPageSize', 10**9) <= 50,
+           f"mesmo com {total_real} linhas no rowData, o grid resultante continua paginado "
+           f"(nunca renderiza as {total_real} de uma vez no DOM)")
 
 finally:
     shutil.rmtree(scratch, ignore_errors=True)

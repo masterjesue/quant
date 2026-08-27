@@ -15,15 +15,32 @@ import numpy as np
 import time
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import config_backtest as cfg
+import contas_ativos
 
 
 # -----------------------------------------------------------------------------
 # CONEXÃO
 # -----------------------------------------------------------------------------
 
-def conectar():
+# Caminho da instalação MT5 REAL (conta 13372735/BancoBTGPactual-PRD) —
+# usado como default explícito de `conectar()` desde que uma 2ª instalação
+# MT5 passou a existir na máquina (Conta 2, 2026-08-18, ver
+# `mt5_sync_conta2.py`). Achado real no dia em que a 2ª instalação entrou
+# em uso: `mt5.initialize()` SEM `path=` é ambíguo quando há mais de 1
+# terminal instalado — o auto-launch/auto-attach do pacote pode resolver
+# pra instalação errada (ex: a mais recente instalada), e a inicialização
+# headless (`iniciar_headless.pyw`) só abriu a Conta 2 visivelmente,
+# levantando a suspeita de que a conta real não subiu sozinha do jeito
+# esperado. Passar este caminho explícito nos ~20 call-sites existentes
+# (via o default abaixo, sem precisar editar nenhum deles) remove essa
+# ambiguidade de vez.
+CAMINHO_TERMINAL_REAL = r"C:\Program Files\MetaTrader 5\terminal64.exe"
+
+
+def conectar(path: str | None = None):
     """
     2026-08-02, bug real: `mt5.initialize()` sem `timeout=` usa o default
     interno do pacote (dezenas de segundos) — quando o terminal está aberto
@@ -36,8 +53,28 @@ def conectar():
     da corretora), mas limita o estrago: uma falha vira uma `ConnectionError`
     rápida (já tratada em `dashboard.py::carregar_bases`) em vez de travar o
     app inteiro por um minuto a cada ciclo de 30s.
+
+    `path` (Copa BTG 2026, 2026-08-18) — opcional, aponta pro `terminal64.exe`
+    de uma instalação MT5 ESPECÍFICA. Necessário porque o pacote `MetaTrader5`
+    só mantém 1 conexão IPC por processo Python (estado global da extensão C):
+    pra ter a conta real E uma 2ª conta MT5 (ex: simulador de competição)
+    conectadas ao mesmo tempo, cada uma precisa do seu próprio processo Python
+    apontando pro seu próprio terminal instalado em pasta separada — daí este
+    parâmetro. Sem `path` (todos os ~20 call-sites existentes hoje, todos
+    querendo a conta REAL), usa `CAMINHO_TERMINAL_REAL` explicitamente em vez
+    de deixar o pacote adivinhar sozinho — comportamento equivalente ao de
+    antes desta mudança enquanto só existia 1 terminal instalado, mas seguro
+    agora que existem 2. Se esse caminho não existir por algum motivo
+    (reinstalação futura, outra máquina), cai de volta pro auto-detect antigo
+    em vez de falhar.
     """
-    if not mt5.initialize(timeout=5_000):
+    if path:
+        ok = mt5.initialize(path=path, timeout=5_000)
+    elif Path(CAMINHO_TERMINAL_REAL).exists():
+        ok = mt5.initialize(path=CAMINHO_TERMINAL_REAL, timeout=5_000)
+    else:
+        ok = mt5.initialize(timeout=5_000)
+    if not ok:
         raise ConnectionError(f"Falha ao conectar no MT5: {mt5.last_error()}")
     print(f"[mt5_loader] Conectado ao MT5 (build {mt5.terminal_info().build})")
 
@@ -104,7 +141,9 @@ def obter_info_conta() -> dict | None:
     """Resumo da conta conectada (login/servidor/saldo/patrimônio/margem
     livre) — usado pelo cabeçalho de conexão em Posição (Playbook,
     2026-08-02). `None` se não houver conexão ativa no momento da chamada
-    (chamador deve já ter garantido `mt5.initialize()` bem-sucedido)."""
+    (chamador deve já ter garantido `mt5.initialize()` bem-sucedido).
+    `trade_mode` (2026-08-14, Gerenciamento de Contas) é o campo cru da
+    API — usar `tipo_conta_atual()` pra já traduzido em real/simulador."""
     info = mt5.account_info()
     if info is None:
         return None
@@ -112,7 +151,20 @@ def obter_info_conta() -> dict | None:
         'login': info.login, 'servidor': info.server, 'nome': info.name,
         'saldo': info.balance, 'patrimonio': info.equity,
         'margem_livre': info.margin_free, 'moeda': info.currency,
+        'trade_mode': info.trade_mode,
     }
+
+
+def tipo_conta_atual() -> str | None:
+    """`"real"`/`"simulador"` da conta MT5 atualmente conectada, via
+    `ACCOUNT_TRADE_MODE_*` (fato direto do terminal, não heurística) —
+    `None` se não houver conexão ativa agora. Usado por `carregar_bases()`
+    (`dashboard.py`) pra alimentar `contas_ativos.
+    resolver_ou_registrar_conta_ativa(..., forcar_tipo_conta=True)`."""
+    info = mt5.account_info()
+    if info is None:
+        return None
+    return "real" if info.trade_mode == mt5.ACCOUNT_TRADE_MODE_REAL else "simulador"
 
 
 def exigir_conexao_saudavel(ticker_teste: str = "WINQ26", latencia_max_ms: float = 2000):
@@ -262,8 +314,11 @@ def detectar_contrato_mais_recente(prefixo: str) -> str | None:
 
 
 # -----------------------------------------------------------------------------
-# RETRY GENÉRICO
+# RETRY GENÉRICO E CIRCUIT BREAKER IPC
 # -----------------------------------------------------------------------------
+
+_last_ipc_error_log_time = 0
+_ipc_error_log_count = 0
 
 def _com_retry(funcao, *args, tentativas=None, delay=None, **kwargs):
     """
@@ -281,6 +336,14 @@ def _com_retry(funcao, *args, tentativas=None, delay=None, **kwargs):
         if resultado is not None and len(resultado) > 0:
             return resultado
         ultimo_erro = mt5.last_error()
+        
+        # Circuit Breaker para perda de IPC (-10004)
+        if ultimo_erro and ultimo_erro[0] == -10004:
+            mt5.shutdown()
+            conectar()
+            time.sleep(1) # Dá um fôlego pro IPC
+            continue
+
         if tentativa < tentativas:
             time.sleep(delay)
 
@@ -288,7 +351,19 @@ def _com_retry(funcao, *args, tentativas=None, delay=None, **kwargs):
     # logo abaixo pro bug real que isso corrige (UnicodeEncodeError no
     # console cp1252 do Windows matando a thread de sync a cada retry
     # esgotado).
-    print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
+    if ultimo_erro and ultimo_erro[0] == -10004:
+        global _last_ipc_error_log_time, _ipc_error_log_count
+        agora = time.time()
+        if agora - _last_ipc_error_log_time > 60:
+            silenciados = f" (Erros silenciados: {_ipc_error_log_count})" if _ipc_error_log_count > 0 else ""
+            print(f"[mt5_loader] AVISO: Falha de IPC continua (-10004) apos {tentativas} tentativas.{silenciados}")
+            _last_ipc_error_log_time = agora
+            _ipc_error_log_count = 0
+        else:
+            _ipc_error_log_count += 1
+    else:
+        print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
+    
     return None
 
 
@@ -312,10 +387,18 @@ def _com_retry_permite_vazio(funcao, *args, tentativas=None, delay=None, **kwarg
         if resultado is not None:
             return resultado
         ultimo_erro = mt5.last_error()
+
+        # Circuit Breaker para perda de IPC (-10004)
+        if ultimo_erro and ultimo_erro[0] == -10004:
+            mt5.shutdown()
+            conectar()
+            time.sleep(1) # Dá um fôlego pro IPC
+            continue
+
         if tentativa < tentativas:
             time.sleep(delay)
 
-    # BUG REAL (2026-07-17): o emoji '⚠️' (U+26A0 U+FE0F) não tem mapeamento no
+    # BUG REAL (2026-07-17): o emoji (U+26A0 U+FE0F) não tem mapeamento no
     # codepage cp1252 do console do Windows — imprimir isso levantava
     # UnicodeEncodeError e MATAVA a própria thread de sincronização (rodando
     # em background a cada 3s, `interval-posicao-sync`), sempre bem no meio
@@ -328,7 +411,19 @@ def _com_retry_permite_vazio(funcao, *args, tentativas=None, delay=None, **kwarg
     # apagando a correção manual que o usuário acabou de preencher no
     # formulário "Finalizar e gravar no Diário" — explica o achado real de
     # Jesué: preencheu a correção, clicou em finalizar, nada foi salvo.
-    print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
+    if ultimo_erro and ultimo_erro[0] == -10004:
+        global _last_ipc_error_log_time, _ipc_error_log_count
+        agora = time.time()
+        if agora - _last_ipc_error_log_time > 60:
+            silenciados = f" (Erros silenciados: {_ipc_error_log_count})" if _ipc_error_log_count > 0 else ""
+            print(f"[mt5_loader] AVISO: Falha de IPC continua (-10004) apos {tentativas} tentativas.{silenciados}")
+            _last_ipc_error_log_time = agora
+            _ipc_error_log_count = 0
+        else:
+            _ipc_error_log_count += 1
+    else:
+        print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
+    
     return None
 
 
@@ -666,7 +761,7 @@ def agrupar_posicoes(df_deals: pd.DataFrame) -> pd.DataFrame:
         if profit_total == 0.0 and preco_saida is not None and preco_saida != preco_entrada:
             bruto = preco_saida - preco_entrada
             pnl_pontos = bruto if primeira_in['tipo'] == 'compra' else -bruto
-            valor_ponto = cfg.VALOR_PONTO.get(primeira_in['raiz_contrato'], 0.0)
+            valor_ponto = contas_ativos.valor_ponto(primeira_in['raiz_contrato']) or 0.0
             profit_total = pnl_pontos * valor_ponto * volume_total
 
         linhas.append({
@@ -795,7 +890,7 @@ if __name__ == '__main__':
 
     conectar()
 
-    for prefixo in cfg.ATIVOS:
+    for prefixo in contas_ativos.ativos_motor():
         ticker = detectar_contrato_mais_recente(prefixo)
         if ticker is None:
             continue

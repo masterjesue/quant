@@ -26,9 +26,27 @@
   window.SQ_CHART = {
     chart: null, series: null, mmeSeries: null,
     tracadosChart: null, tracadosSeries: null, tracadosMme: null,
+    // Gráfico dedicado do Alinhamento de Médias (2026-08-12, pedido do
+    // Jesué: "merece um gráfico exclusivo... deixe tudo bem segmentado",
+    // mesmo raciocínio que já separou Alinhamento de Médias da MME21 no
+    // card de texto — não reaproveita as linhas do gráfico de Price
+    // Action/Traçados, instância PRÓPRIA, sem ferramenta de desenho.
+    alinhamentoChart: null, alinhamentoSeries: null,
+    alinhamentoMME9: null, alinhamentoVWAP: null, alinhamentoMMA20: null, alinhamentoMMA200: null, alinhamentoMME9_15m: null,
     srLines: { principal: [], tracados: [] },
     tracados: [], ferramentaAtiva: 'cursor',  // 'cursor' = nenhuma ferramenta de desenho ativa
   };
+
+  // Estilo das 5 médias do Alinhamento de Médias (2026-08-13, pedido do
+  // Jesué) — a GEOMETRIA (espessura/estilo de traço) é fixa nos 2 temas,
+  // aplicada 1x na criação (ver initCharts). A COR de 4 das 5 reaproveita
+  // os tokens CSS do sistema (MME9=--red, MMA20=--blue, MMA200=--text
+  // "preto/branco conforme tema", MME9-15m=--gold "Dourado Anticovardia")
+  // — reage a tema sozinha via aplicarTema, mesmo princípio de
+  // bg/candles/mme21 logo abaixo. VWAP (laranja) não tem token próprio na
+  // paleta do sistema — cor fixa, não reage a tema.
+  var VWAP_COR_FIXA = '#E08E45';
+  var TITULO_ALINHAMENTO = { mme9: 'MME9', vwap: 'VWAP', mma20: 'MMA20', mma200: 'MMA200', mme9_15m: 'MME9-15m' };
 
   var COR_SR = { resistencia: '#E05C5C', suporte: '#2ECC8A', pivo: '#4A90D9' };
   var COR_TRACADO_PADRAO = '#C8A96E';   // dourado — mesma cor de destaque (C['gold']) do resto do clássico
@@ -76,7 +94,10 @@
   // linhas de S/R na escala errada (WIN ~170-190 mil vs WDO ~5 mil) por
   // cima dos candles já trocados — bug relatado em 2026-07-10.
   window.SQ_CHART.desenharNiveisSR = function (payload, visivel, ativoAtual) {
-    if (payload && ativoAtual && payload.ativo && payload.ativo !== ativoAtual) {
+    // Bug real 2026-08-15 (hard test): `payload.ativo && ...` deixava a
+    // guarda inteira ser pulada se `payload.ativo` viesse vazio/ausente —
+    // ver mesma correção em atualizarMME21Serie/Live acima.
+    if (payload && ativoAtual && payload.ativo !== ativoAtual) {
       return;  // resposta de um ativo que não é mais o selecionado — descarta
     }
     var niveis = payload && payload.niveis;
@@ -111,19 +132,85 @@
   // segundo. Mesma tag de `ativo` + descarte de resposta atrasada que já
   // corrige o mesmo risco em `desenharNiveisSR` (server threaded=True).
   window.SQ_CHART.atualizarMME21Serie = function (payload, ativoAtual) {
-    if (payload && ativoAtual && payload.ativo && payload.ativo !== ativoAtual) return;
+    // Bug real 2026-08-15 (hard test): `payload.ativo && ...` deixava a
+    // checagem inteira ser pulada se `payload.ativo` viesse vazio/ausente
+    // (a condição toda avalia falsa e o `return` nunca dispara) — mesma
+    // classe do bug já corrigido no candle vivo (ver dashboard.py). Hoje
+    // este payload SEMPRE vem com `ativo`, mas a guarda não devia depender
+    // disso pra funcionar.
+    if (payload && ativoAtual && payload.ativo !== ativoAtual) return;
     var dados = payload && payload.serie;
     if (!dados || !dados.length) return;
     if (window.SQ_CHART.mmeSeries) window.SQ_CHART.mmeSeries.setData(dados);
     if (window.SQ_CHART.tracadosMme) window.SQ_CHART.tracadosMme.setData(dados);
   };
   window.SQ_CHART.atualizarMME21Live = function (payload, ativoAtual) {
-    if (payload && ativoAtual && payload.ativo && payload.ativo !== ativoAtual) return;
+    if (payload && ativoAtual && payload.ativo !== ativoAtual) return;
     var ponto = payload && payload.ponto;
     if (!ponto) return;
     if (window.SQ_CHART.mmeSeries) window.SQ_CHART.mmeSeries.update(ponto);
     if (window.SQ_CHART.tracadosMme) window.SQ_CHART.tracadosMme.update(ponto);
   };
+  // MÉTODO PRIME (2026-08-12) — gráfico dedicado, candles + 5 médias.
+  // Candles reaproveitam store-candles-grafico (mesmo tick de 30s que já
+  // alimenta Price Action/Traçados, sem I/O novo — ver
+  // atualizarCandlesCompletos acima). As 5 médias vêm de
+  // store-alinhamento-medias-historico (payload {ativo, medias: {mme9:[...],
+  // ...}}), mesma cadência de 30s (não recalcula em cada tick de 1s —
+  // EMA/VWAP/SMA não mudam candle a candle o bastante pra justificar o
+  // custo). Mesma checagem de resposta atrasada de atualizarMME21Serie.
+  // Zoom padrão dos gráficos de candle — 84 barras (7h de pregão M5:
+  // 5min × 84 = 420min), pedido do Jesué 2026-08-13: quer os 300 candles
+  // carregados (histórico pras médias/S/R terem base), mas o ZOOM inicial
+  // mais próximo, não o histórico inteiro de cara. Primeiro só no gráfico
+  // do Alinhamento de Médias, depois estendido pro Price Action/Traçados
+  // (mesmo pedido, "aplique isso no gráfico do price action também") —
+  // mesma função pros dois, só troca o par chart/series.
+  var BARRAS_VISIVEIS_PADRAO = 84;
+  function aplicarZoomPadrao(chart, series, numBarras) {
+    if (!chart || !series) return;
+    try {
+      chart.priceScale('right').applyOptions({ autoScale: true });
+      var total = series.data().length;
+      if (total > numBarras) {
+        chart.timeScale().setVisibleLogicalRange({ from: total - numBarras, to: total - 1 });
+      } else {
+        chart.timeScale().fitContent();
+      }
+    } catch (e) { /* chart ainda não pronto */ }
+  }
+
+  window.SQ_CHART.atualizarAlinhamentoCandles = function (candles, ativoAtual) {
+    if (!window.SQ_CHART.alinhamentoSeries || !candles || !candles.length) return;
+    var resizou = sincronizarTamanho(window.SQ_CHART.alinhamentoChart, 'lw-chart-alinhamento');
+    var deveResetar = ultimoAtivoAlinhamento === null || ultimoAtivoAlinhamento !== ativoAtual || resizou;
+    ultimoAtivoAlinhamento = ativoAtual;
+    var range = deveResetar ? null : capturarRangeVisivel(window.SQ_CHART.alinhamentoChart);
+    if (deveResetar) aplicarPriceFormat(ativoAtual);
+    window.SQ_CHART.alinhamentoSeries.setData(candles);
+    if (deveResetar) {
+      aplicarZoomPadrao(window.SQ_CHART.alinhamentoChart, window.SQ_CHART.alinhamentoSeries, BARRAS_VISIVEIS_PADRAO);
+    } else {
+      restaurarRangeVisivel(window.SQ_CHART.alinhamentoChart, range);
+    }
+  };
+  window.SQ_CHART.atualizarAlinhamentoCandleLive = function (candle) {
+    if (window.SQ_CHART.alinhamentoSeries && candle) window.SQ_CHART.alinhamentoSeries.update(candle);
+  };
+  var CHAVE_SERIE_ALINHAMENTO = {
+    mme9: 'alinhamentoMME9', vwap: 'alinhamentoVWAP', mma20: 'alinhamentoMMA20', mma200: 'alinhamentoMMA200', mme9_15m: 'alinhamentoMME9_15m',
+  };
+  window.SQ_CHART.atualizarAlinhamentoMedias = function (payload, ativoAtual) {
+    // Mesma correção 2026-08-15 de atualizarMME21Serie/Live acima.
+    if (payload && ativoAtual && payload.ativo !== ativoAtual) return;
+    var medias = payload && payload.medias;
+    if (!medias) return;
+    Object.keys(CHAVE_SERIE_ALINHAMENTO).forEach(function (nome) {
+      var serie = window.SQ_CHART[CHAVE_SERIE_ALINHAMENTO[nome]];
+      if (serie && medias[nome] && medias[nome].length) serie.setData(medias[nome]);
+    });
+  };
+
   // Ícone de olho — esconder/mostrar sem destruir a série (mais barato que
   // remover/recriar, já que é uma linha única, não N linhas de preço).
   window.SQ_CHART.toggleMME21 = function (visivel) {
@@ -140,12 +227,41 @@
   // usado como "voltar ao zoom padrão" (troca de ativo, 1ª carga, ou
   // botão de reset — ver window.SQ_CHART.resetarZoom).
   window.SQ_CHART.refitEscala = function () {
-    [window.SQ_CHART.chart, window.SQ_CHART.tracadosChart].forEach(function (chart) {
-      if (!chart) return;
+    // `window.SQ_CHART.chart`/`series` ficam permanentemente `null` (chart
+    // "mini" removido, ver comentário no topo do arquivo) — aplicarZoomPadrao
+    // já é null-safe, chamado mesmo assim por uniformidade.
+    aplicarZoomPadrao(window.SQ_CHART.chart, window.SQ_CHART.series, BARRAS_VISIVEIS_PADRAO);
+    aplicarZoomPadrao(window.SQ_CHART.tracadosChart, window.SQ_CHART.tracadosSeries, BARRAS_VISIVEIS_PADRAO);
+    aplicarZoomPadrao(window.SQ_CHART.alinhamentoChart, window.SQ_CHART.alinhamentoSeries, BARRAS_VISIVEIS_PADRAO);
+  };
+
+  // Achado real 2026-08-07: o container `lw-chart-tracados` nasce com
+  // `display:none` (painel Quant Lab começa escondido, `store-aba-ativa`
+  // default é 'dashboard') — `criarChart()` roda no boot da página via
+  // MutationObserver, ANTES de qualquer clique no menu, então
+  // `el.clientWidth/clientHeight` são 0 nesse instante. O ResizeObserver
+  // amarrado ao container (ver `criarChart`) deveria pegar o resize
+  // quando o painel fica visível, mas na prática o gráfico fica preso no
+  // tamanho 0x0 pra sempre (confirmado ao vivo: candles espremidos numa
+  // borda, resto do container vazio — o sintoma que o Jesué reportou).
+  // Corrige forçando um resize+refit explícito toda vez que o painel
+  // Quant Lab REALMENTE fica visível (ver clientside_callback em
+  // dashboard.py amarrado em store-aba-ativa) — não depende só do
+  // ResizeObserver convergir sozinho.
+  window.SQ_CHART.refitContainer = function () {
+    [
+      { containerId: 'lw-chart-tracados', chart: window.SQ_CHART.tracadosChart, series: window.SQ_CHART.tracadosSeries },
+      { containerId: 'lw-chart-alinhamento', chart: window.SQ_CHART.alinhamentoChart, series: window.SQ_CHART.alinhamentoSeries },
+    ].forEach(function (item) {
+      var el = document.getElementById(item.containerId);
+      var chart = item.chart;
+      if (!el || !chart) return;
+      var r = el.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) return; // ainda escondido — próxima chamada tenta de novo
       try {
-        chart.priceScale('right').applyOptions({ autoScale: true });
-        chart.timeScale().fitContent();
-      } catch (e) { /* chart ainda não pronto — próximo ciclo tenta de novo */ }
+        chart.resize(Math.round(r.width), Math.round(r.height), true);
+      } catch (e) { return; /* chart ainda não pronto */ }
+      aplicarZoomPadrao(chart, item.series, BARRAS_VISIVEIS_PADRAO);
     });
   };
 
@@ -164,6 +280,41 @@
   // =========================================================================
 
   var ultimoAtivoCandles = null;
+  var ultimoAtivoAlinhamento = null;
+
+  // Sincroniza o tamanho REAL do chart com o container antes de qualquer
+  // desenho — achado real 2026-08-13 (bug reportado com print: candles
+  // amontoados numa fatia estreita à direita do gráfico, resto vazio).
+  // Causa raiz: o container nasce `display:none` (painel Quant Lab
+  // escondido no boot), então `criarChart()` cria o chart em 0×0; o único
+  // reflow automático dependia do clique no `rail-lab` (tentarRefitChart
+  // em dashboard.py, loop de retry de ~2s) — se os primeiros dados
+  // chegam ANTES desse retry "vencer" (ou o clique nunca dispara esse
+  // retry a tempo), o range visível é calculado pra um canvas de 0px e
+  // NUNCA se corrige sozinho depois: `setData()`/restaurarRangeVisivel só
+  // preservam esse range ruim indefinidamente. `chart.options().width`
+  // não serve pra detectar isso (fica sempre travado no valor de criação,
+  // mesmo depois de um `.resize()` real — confirmado testando ao vivo) —
+  // por isso o tamanho aplicado é rastreado aqui, não lido de volta da
+  // lib. Chamado no INÍCIO de toda atualização de candles (30s), então
+  // corrige sozinho no próximo ciclo mesmo se o clique/observer perderem
+  // a janela — não depende mais de um único timing.
+  var ultimoTamanhoAplicado = {};
+  function sincronizarTamanho(chart, containerId) {
+    if (!chart) return false;
+    var el = document.getElementById(containerId);
+    if (!el) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return false;  // ainda escondido — nada a fazer
+    var w = Math.round(r.width), h = Math.round(r.height);
+    var anterior = ultimoTamanhoAplicado[containerId];
+    var mudouMuito = !anterior || Math.abs(anterior.w - w) > 5 || Math.abs(anterior.h - h) > 5;
+    if (mudouMuito) {
+      chart.resize(w, h, true);
+      ultimoTamanhoAplicado[containerId] = { w: w, h: h };
+    }
+    return mudouMuito;
+  }
 
   function capturarRangeVisivel(chart) {
     if (!chart) return null;
@@ -174,17 +325,37 @@
     try { chart.timeScale().setVisibleLogicalRange(range); } catch (e) { /* candles ainda não prontos */ }
   }
 
+  // Casas decimais/passo mínimo por ativo (Fase 4, 2026-08-11) — sem isso
+  // o Lightweight Charts usa o default {precision:2, minMove:0.01} pra
+  // TODO ativo, que é tolerável pra WIN/WDO/XAUUSD (variam em unidades
+  // inteiras/centavos) mas ERRADO pra EURUSD (variação típica tipo
+  // 1.09234 -> 1.09241, menor que o minMove default — quase todo
+  // candle-a-candle arredondaria pro mesmo valor, achatando o gráfico).
+  var PRICE_FORMATS = {
+    EURUSD: { type: 'price', precision: 5, minMove: 0.00001 },
+  };
+  var PRICE_FORMAT_PADRAO = { type: 'price', precision: 2, minMove: 0.01 };
+
+  function aplicarPriceFormat(ativoAtual) {
+    var formato = PRICE_FORMATS[ativoAtual] || PRICE_FORMAT_PADRAO;
+    if (window.SQ_CHART.series) window.SQ_CHART.series.applyOptions({ priceFormat: formato });
+    if (window.SQ_CHART.tracadosSeries) window.SQ_CHART.tracadosSeries.applyOptions({ priceFormat: formato });
+    if (window.SQ_CHART.alinhamentoSeries) window.SQ_CHART.alinhamentoSeries.applyOptions({ priceFormat: formato });
+  }
+
   // Único ponto de entrada do clientside_callback de store-candles-grafico
   // em dashboard.py — histórico completo (300 candles), tick de 30s ou
   // troca de ativo.
   window.SQ_CHART.atualizarCandlesCompletos = function (candles, ativoAtual) {
     if (!candles || !candles.length) return;
-    var deveResetar = ultimoAtivoCandles === null || ultimoAtivoCandles !== ativoAtual;
+    var resizouTracados = sincronizarTamanho(window.SQ_CHART.tracadosChart, 'lw-chart-tracados');
+    var deveResetar = ultimoAtivoCandles === null || ultimoAtivoCandles !== ativoAtual || resizouTracados;
     ultimoAtivoCandles = ativoAtual;
 
     var rangePrincipal = deveResetar ? null : capturarRangeVisivel(window.SQ_CHART.chart);
     var rangeTracados = deveResetar ? null : capturarRangeVisivel(window.SQ_CHART.tracadosChart);
 
+    if (deveResetar) aplicarPriceFormat(ativoAtual);
     if (window.SQ_CHART.series) window.SQ_CHART.series.setData(candles);
     if (window.SQ_CHART.tracadosSeries) window.SQ_CHART.tracadosSeries.setData(candles);
 
@@ -401,13 +572,16 @@
       return val || fallback;
     }
     var bg = v('--bg', '#0A0A0F');
+    var text = v('--text', '#E8E8F0');
     var text2 = v('--text2', '#8888AA');
     var border = v('--border', '#1C1C28');
     var green = v('--green', '#2ECC8A');
     var red = v('--red', '#E05C5C');
+    var blue = v('--blue', '#4A90D9');
+    var gold = v('--gold', '#C8A96E');
     var mme21 = v('--mme21', '#1B4F5C');
 
-    [window.SQ_CHART.chart, window.SQ_CHART.tracadosChart].forEach(function (chart) {
+    [window.SQ_CHART.chart, window.SQ_CHART.tracadosChart, window.SQ_CHART.alinhamentoChart].forEach(function (chart) {
       if (!chart) return;
       chart.applyOptions({
         layout: { background: { color: bg }, textColor: text2 },
@@ -416,7 +590,7 @@
         timeScale: { borderColor: border },
       });
     });
-    [window.SQ_CHART.series, window.SQ_CHART.tracadosSeries].forEach(function (serie) {
+    [window.SQ_CHART.series, window.SQ_CHART.tracadosSeries, window.SQ_CHART.alinhamentoSeries].forEach(function (serie) {
       if (!serie) return;
       serie.applyOptions({
         upColor: green, downColor: red,
@@ -427,6 +601,12 @@
     [window.SQ_CHART.mmeSeries, window.SQ_CHART.tracadosMme].forEach(function (serie) {
       if (serie) serie.applyOptions({ color: mme21 });
     });
+    // Alinhamento de Médias (2026-08-13) — MME9/MMA20/MMA200/MME9-15m
+    // reagem a tema (VWAP é cor fixa, aplicada só na criação — ver initCharts).
+    if (window.SQ_CHART.alinhamentoMME9) window.SQ_CHART.alinhamentoMME9.applyOptions({ color: red });
+    if (window.SQ_CHART.alinhamentoMMA20) window.SQ_CHART.alinhamentoMMA20.applyOptions({ color: blue });
+    if (window.SQ_CHART.alinhamentoMMA200) window.SQ_CHART.alinhamentoMMA200.applyOptions({ color: text });
+    if (window.SQ_CHART.alinhamentoMME9_15m) window.SQ_CHART.alinhamentoMME9_15m.applyOptions({ color: gold });
   };
 
   function criarChart(containerId, opcoesExtra) {
@@ -499,6 +679,43 @@
         var el = document.getElementById('lw-chart-tracados');
         wireFerramentaDesenho(el, tracadosChart.chart, tracadosChart.series);
         wireBotoesToolbar();
+      }
+    }
+    // Gráfico dedicado do Alinhamento de Médias (2026-08-12) — instância
+    // própria, sem ferramenta de desenho (`criarChart` já devolve
+    // candle+1 linha, aqui reaproveitada pra MME9-15m; as outras 4 médias
+    // são `addLineSeries` extras na mesma instância).
+    if (!window.SQ_CHART.alinhamentoSeries) {
+      var alinhamentoChart = criarChart('lw-chart-alinhamento');
+      if (alinhamentoChart) {
+        window.SQ_CHART.alinhamentoChart = alinhamentoChart.chart;
+        window.SQ_CHART.alinhamentoSeries = alinhamentoChart.series;
+        // MME9-15m reaproveita a linha "mme" que criarChart já cria — só a
+        // GEOMETRIA é fixada aqui (pontilhada, espessura 3); a COR
+        // (--gold, "Dourado Anticovardia") é aplicada por aplicarTema,
+        // já chamado logo abaixo via repintarChartsNoTemaAtual().
+        window.SQ_CHART.alinhamentoMME9_15m = alinhamentoChart.mme;
+        alinhamentoChart.mme.applyOptions({
+          lineWidth: 3, lineStyle: LightweightCharts.LineStyle.Dotted, title: TITULO_ALINHAMENTO.mme9_15m,
+        });
+        window.SQ_CHART.alinhamentoMME9 = alinhamentoChart.chart.addLineSeries({
+          lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Solid, title: TITULO_ALINHAMENTO.mme9,
+          priceLineVisible: false, lastValueVisible: false,
+        });
+        window.SQ_CHART.alinhamentoMMA20 = alinhamentoChart.chart.addLineSeries({
+          lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Solid, title: TITULO_ALINHAMENTO.mma20,
+          priceLineVisible: false, lastValueVisible: false,
+        });
+        window.SQ_CHART.alinhamentoMMA200 = alinhamentoChart.chart.addLineSeries({
+          lineWidth: 3, lineStyle: LightweightCharts.LineStyle.Solid, title: TITULO_ALINHAMENTO.mma200,
+          priceLineVisible: false, lastValueVisible: false,
+        });
+        // VWAP tem cor FIXA (sem token na paleta do sistema) — aplicada
+        // direto aqui, nunca tocada por aplicarTema.
+        window.SQ_CHART.alinhamentoVWAP = alinhamentoChart.chart.addLineSeries({
+          color: VWAP_COR_FIXA, lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed,
+          title: TITULO_ALINHAMENTO.vwap, priceLineVisible: false, lastValueVisible: false,
+        });
       }
     }
     wireBotaoResetZoom();

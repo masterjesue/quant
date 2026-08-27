@@ -26,6 +26,7 @@ import math
 # aqui reaproveita o handler existente sem reconfigurar nada.
 _log_sync = logging.getLogger('sync_posicoes')
 from datetime import datetime, date, time, timedelta
+from time import monotonic
 from pathlib import Path
 
 import pandas as pd
@@ -34,6 +35,7 @@ from PIL import Image
 import config_backtest as cfg
 import persistencia
 import mt5_loader
+import contas_ativos
 
 # -----------------------------------------------------------------------------
 # VOCABULÁRIOS CANÔNICOS
@@ -188,12 +190,17 @@ COLUNAS_CHECKLIST_PRETRADE = [
     "limite_trades_dia", "limite_critico_trades_dia", "limite_stops_dia",
     # 2026-08-06 — 3 requisitos pedidos junto (ver [[project_reorg_cadastro_
     # checklist_pretrade]] na memória): (1) limite de trades/dia por ATIVO
-    # (dict {ativo: limite}; a soma vira `limite_trades_dia` quando
-    # preenchido — ver `status_do_dia`); (2)/(3) metas em R$ do dia —
-    # prejuízo (peso MÁXIMO de alerta, sobrepõe os outros motivos) e ganho
-    # (conquista, não é alerta). `None`/`{}` em qualquer um destes cai pro
-    # comportamento anterior (sem essas metas ativas).
+    # (dict {ativo: limite} — TETO PRÓPRIO por ativo, checado JUNTO com
+    # `limite_trades_dia`, não mais em vez dele — ver `status_do_dia`.
+    # Corrigido 2026-08-07: até então a soma substituía o limite geral,
+    # pedido do Jesué pra virarem duas coisas independentes); (2)/(3) metas
+    # em R$ do dia — prejuízo (peso MÁXIMO de alerta, sobrepõe os outros
+    # motivos) e ganho (conquista, não é alerta). `None`/`{}` em qualquer
+    # um destes cai pro comportamento anterior (sem essas metas ativas).
     "limite_trades_por_ativo", "meta_prejuizo_dia", "meta_ganho_dia",
+    # Metas semanais (2026-08-07, mesmo pedido, janela domingo-a-sábado —
+    # ver `status_da_semana`) — mesma convenção de opt-in por `None`.
+    "meta_prejuizo_semanal", "meta_ganho_semanal",
 ]
 
 # Gerenciamento de Risco (Playbook, 2026-08-02; corrigido 2026-08-03) —
@@ -233,22 +240,49 @@ def _proximo_id(df: pd.DataFrame | None) -> int:
     return int(df["id"].max()) + 1
 
 
+# Cache curto (TTL, mesmo padrão de contas_ativos.py) — bug real
+# 2026-08-15 (hard test): `_construir_diario_estrategias` chama
+# `listar_estrategias` 6x num único render (tabela, mapa de nomes, mapa de
+# categorias x2, score de confiabilidade, tags a pontuar) — cada chamada
+# relia o parquet do disco E refazia `reindex`/filtro/`sort_values` do
+# zero. Medido: ~95ms cumulativos só nisso. `_invalidar_cache_estrategias`
+# é chamado pelos 3 escritores (seed/criar/editar) — quem acabou de
+# escrever vê o resultado na hora; TTL curto cobre o resto.
+_CACHE_TTL_ESTRATEGIAS_S = 5.0
+_cache_estrategias: dict[bool, tuple[float, pd.DataFrame]] = {}
+
+
+def _invalidar_cache_estrategias():
+    _cache_estrategias.clear()
+
+
 def listar_estrategias(somente_ativas: bool = True) -> pd.DataFrame:
     """Cadastro de estratégias — semeia a partir de `ESTRATEGIA_TAGS_
     CANONICAS` na 1ª chamada (tabela ainda não existe em disco)."""
+    agora = monotonic()
+    cache = _cache_estrategias.get(somente_ativas)
+    if cache is not None and (agora - cache[0]) < _CACHE_TTL_ESTRATEGIAS_S:
+        # `.copy()` por segurança (mesmo cuidado aplicado em
+        # persistencia.carregar_diario, 2026-08-15) — nenhum chamador atual
+        # muta o df em memória, mas devolver o objeto cacheado cru deixaria
+        # qualquer mutação futura vazar pros outros 6+ call-sites que
+        # compartilham este cache dentro da mesma janela de TTL.
+        return cache[1].copy()
     df = persistencia.carregar_estrategias()
     if df is None:
-        agora = datetime.now()
+        criado_em = datetime.now()
         df = pd.DataFrame([
             {"id": i + 1, "slug": slug, "nome": slug.replace("_", " ").title(),
-             "descricao": "", "checklist": [], "categoria": None, "ativo": True, "criado_em": agora}
+             "descricao": "", "checklist": [], "categoria": None, "ativo": True, "criado_em": criado_em}
             for i, slug in enumerate(ESTRATEGIA_TAGS_CANONICAS)
         ], columns=COLUNAS_ESTRATEGIAS)
         persistencia.salvar_estrategias(df)
     df = df.reindex(columns=COLUNAS_ESTRATEGIAS)
     if somente_ativas:
         df = df[df["ativo"].astype(bool)]
-    return df.sort_values("nome").reset_index(drop=True)
+    resultado = df.sort_values("nome").reset_index(drop=True)
+    _cache_estrategias[somente_ativas] = (agora, resultado)
+    return resultado.copy()
 
 
 def criar_estrategia(nome: str, descricao: str = "", checklist: list[str] | None = None,
@@ -266,6 +300,7 @@ def criar_estrategia(nome: str, descricao: str = "", checklist: list[str] | None
         }
         df = pd.concat([df, pd.DataFrame([nova])], ignore_index=True)
         persistencia.salvar_estrategias(df.reindex(columns=COLUNAS_ESTRATEGIAS))
+        _invalidar_cache_estrategias()
         return nova["id"]
 
 
@@ -281,6 +316,7 @@ def editar_estrategia(id_estrategia: int, **campos) -> bool:
             if chave in COLUNAS_ESTRATEGIAS:
                 df.at[idx, chave] = valor
         persistencia.salvar_estrategias(df)
+        _invalidar_cache_estrategias()
         return True
 
 
@@ -330,16 +366,20 @@ def criar_checklist_pretrade(nome: str, itens: list[str] | None = None, padrao: 
                               limite_stops_dia: int | None = None,
                               limite_trades_por_ativo: dict | None = None,
                               meta_prejuizo_dia: float | None = None,
-                              meta_ganho_dia: float | None = None) -> int | None:
+                              meta_ganho_dia: float | None = None,
+                              meta_prejuizo_semanal: float | None = None,
+                              meta_ganho_semanal: float | None = None) -> int | None:
     """`limite_*` em branco cai pro default de `config_backtest.py` — só
     existe pra quem quiser um plano diferente do default do sistema.
 
-    `limite_trades_por_ativo` ({ativo: limite}, 2026-08-06): quando tem
-    pelo menos 1 entrada com valor, a SOMA dessas entradas substitui
-    `limite_trades_dia` — ver `status_do_dia`. `meta_prejuizo_dia`/`meta_
-    ganho_dia` (R$, sempre positivos aqui — o sinal de prejuízo é aplicado
-    na comparação, não no cadastro) ficam `None` por padrão (metas
-    opcionais, sem essas o guarda-corpo se comporta como antes)."""
+    `limite_trades_por_ativo` ({ativo: limite}, 2026-08-06): teto PRÓPRIO
+    por ativo, checado JUNTO com `limite_trades_dia` — não é mais uma
+    substituição da soma (corrigido 2026-08-07, pedido do Jesué: são duas
+    coisas independentes). `meta_prejuizo_dia`/`meta_ganho_dia`/
+    `meta_prejuizo_semanal`/`meta_ganho_semanal` (R$, sempre positivos
+    aqui — o sinal de prejuízo é aplicado na comparação, não no cadastro)
+    ficam `None` por padrão (metas opcionais, sem essas o guarda-corpo se
+    comporta como antes)."""
     with persistencia.lock_estrategias() as adquirida:
         if not adquirida:
             return None
@@ -350,12 +390,12 @@ def criar_checklist_pretrade(nome: str, itens: list[str] | None = None, padrao: 
         if padrao or eh_primeiro:
             df["padrao"] = False
         limite_por_ativo_limpo = {k: int(v) for k, v in (limite_trades_por_ativo or {}).items() if v}
+        _num_ou_none = lambda v: float(v) if v not in (None, "") else None
         nova = {
             "id": _proximo_id(df), "slug": _slugificar(nome), "nome": nome.strip(),
             "itens": list(itens or []), "padrao": bool(padrao or eh_primeiro),
             "ativo": True, "criado_em": datetime.now(),
-            "limite_trades_dia": (sum(limite_por_ativo_limpo.values()) if limite_por_ativo_limpo
-                                   else (limite_trades_dia if limite_trades_dia is not None else cfg.DIARIO_LIMITE_TRADES_DIA)),
+            "limite_trades_dia": limite_trades_dia if limite_trades_dia is not None else cfg.DIARIO_LIMITE_TRADES_DIA,
             "limite_critico_trades_dia": limite_critico_trades_dia if limite_critico_trades_dia is not None else cfg.DIARIO_TRADES_DIA_CRITICO,
             "limite_stops_dia": limite_stops_dia if limite_stops_dia is not None else cfg.DIARIO_LIMITE_STOPS_DIA,
             # `None` (não `{}`) quando vazio — um dict vazio em TODAS as
@@ -363,8 +403,10 @@ def criar_checklist_pretrade(nome: str, itens: list[str] | None = None, padrao: 
             # struct type with no child field"), já que não há nenhuma
             # chave em lugar nenhum pra inferir o schema da coluna.
             "limite_trades_por_ativo": limite_por_ativo_limpo or None,
-            "meta_prejuizo_dia": float(meta_prejuizo_dia) if meta_prejuizo_dia not in (None, "") else None,
-            "meta_ganho_dia": float(meta_ganho_dia) if meta_ganho_dia not in (None, "") else None,
+            "meta_prejuizo_dia": _num_ou_none(meta_prejuizo_dia),
+            "meta_ganho_dia": _num_ou_none(meta_ganho_dia),
+            "meta_prejuizo_semanal": _num_ou_none(meta_prejuizo_semanal),
+            "meta_ganho_semanal": _num_ou_none(meta_ganho_semanal),
         }
         df = pd.concat([df, pd.DataFrame([nova])], ignore_index=True)
         persistencia.salvar_checklist_pretrade(df.reindex(columns=COLUNAS_CHECKLIST_PRETRADE))
@@ -764,7 +806,14 @@ def desativar_sessao(id_sessao: int) -> bool:
 def listar_janelas(somente_ativas: bool = True, ativo: str | None = None) -> pd.DataFrame:
     """Semeia as 5 janelas de `cfg.JANELAS_PREGAO` na 1ª chamada (tabela
     ainda não existe em disco), escopadas a WIN/WDO/BIT — mesmo padrão de
-    `listar_estrategias`."""
+    `listar_estrategias`.
+
+    O rótulo (`nome`) sempre passa por `cfg.NOMES_JANELA_DISPLAY` DEPOIS de
+    carregar — não só no momento do seed (2026-08-19, des-vinculação de
+    nomenclatura de curso: "prime" → "Pós-Abertura"). Necessário porque o
+    `nome` já foi gravado em disco por chamadas anteriores desta função
+    (antes desse override existir); aplicar na leitura, não só na escrita,
+    corrige o rótulo exibido sem precisar migrar o parquet já salvo."""
     df = persistencia.carregar_janelas()
     if df is None:
         agora = datetime.now()
@@ -776,6 +825,8 @@ def listar_janelas(somente_ativas: bool = True, ativo: str | None = None) -> pd.
         ], columns=COLUNAS_JANELAS)
         persistencia.salvar_janelas(df)
     df = df.reindex(columns=COLUNAS_JANELAS)
+    if not df.empty:
+        df["nome"] = df["slug"].map(cfg.NOMES_JANELA_DISPLAY).fillna(df["nome"])
     if somente_ativas:
         df = df[df["ativo"].astype(bool)]
     return _filtrar_por_ativo(df, ativo).sort_values("hora_inicio").reset_index(drop=True)
@@ -816,6 +867,54 @@ def editar_janela(id_janela: int, **campos) -> bool:
 
 def desativar_janela(id_janela: int) -> bool:
     return editar_janela(id_janela, ativo=False)
+
+
+def _excluir_registro(carregar_fn, salvar_fn, colunas: list, id_registro: int) -> bool:
+    """Hard-delete genérico (2026-08-06, pedido do Jesué: nos cadastros que
+    só tinham "Desativar", o novo botão "Excluir" apaga de vez — sem
+    checagem de uso prévio, decisão explícita dele, não "só se nunca foi
+    usado"). Estratégias fica DE FORA — continua só Editar/Desativar, não
+    foi pedido trocar essa (é referenciada por muito mais trades que os
+    outros 6 cadastros)."""
+    with persistencia.lock_estrategias() as adquirida:
+        if not adquirida:
+            return False
+        df = carregar_fn()
+        if df is None or id_registro not in set(df["id"]):
+            return False
+        df = df[df["id"] != id_registro]
+        salvar_fn(df.reindex(columns=colunas))
+        return True
+
+
+def excluir_gerenciamento_risco(id_gerenciamento: int) -> bool:
+    return _excluir_registro(persistencia.carregar_gerenciamento_risco, persistencia.salvar_gerenciamento_risco,
+                              COLUNAS_GERENCIAMENTO_RISCO, id_gerenciamento)
+
+
+def excluir_checklist_pretrade(id_checklist: int) -> bool:
+    return _excluir_registro(persistencia.carregar_checklist_pretrade, persistencia.salvar_checklist_pretrade,
+                              COLUNAS_CHECKLIST_PRETRADE, id_checklist)
+
+
+def excluir_tag_setup_erro(id_tag: int) -> bool:
+    return _excluir_registro(persistencia.carregar_tags_setup_erro, persistencia.salvar_tags_setup_erro,
+                              COLUNAS_TAGS_SETUP_ERRO, id_tag)
+
+
+def excluir_tag_emocional(id_tag: int) -> bool:
+    return _excluir_registro(persistencia.carregar_tags_emocionais, persistencia.salvar_tags_emocionais,
+                              COLUNAS_TAGS_EMOCIONAIS, id_tag)
+
+
+def excluir_sessao(id_sessao: int) -> bool:
+    return _excluir_registro(persistencia.carregar_sessoes, persistencia.salvar_sessoes,
+                              COLUNAS_SESSOES, id_sessao)
+
+
+def excluir_janela(id_janela: int) -> bool:
+    return _excluir_registro(persistencia.carregar_janelas, persistencia.salvar_janelas,
+                              COLUNAS_JANELAS, id_janela)
 
 
 # -----------------------------------------------------------------------------
@@ -1171,6 +1270,13 @@ FONTE_IMPORTADO_CTRADER = "importado_ctrader"
 # WIN/WDO já é sincronizado ao vivo via MT5 hoje, então este caminho serve
 # pra backfill/reconciliação manual, não é o fluxo do dia a dia.
 FONTE_IMPORTADO_PROFIT = "importado_profit"
+# Sync ao vivo cTrader (Fase 3, 2026-08-11) — via Open API
+# (`ctrader_openapi_loader.escutar_execucoes`), distinto de
+# `FONTE_IMPORTADO_CTRADER` (extrato importado manualmente em lote).
+FONTE_SYNC_CTRADER = "sync_ctrader"
+
+# Idem, pro sync ao vivo via ATI do NinjaTrader (treino Apex, 2026-08-12).
+FONTE_SYNC_NINJATRADER = "sync_ninjatrader"
 
 # Ordem canônica de colunas de `diario_trades.parquet` — mantém o schema
 # estável entre migração e lançamento manual.
@@ -1188,6 +1294,13 @@ COLUNAS_DIARIO = [
     # moeda; esta coluna só preserva o valor original em dólar. None pra
     # todo trade BRL (WIN/WDO/BIT).
     "saldo_operacao_usd",
+    # Auto-cadastro de ativo (2026-08-15) — congelado no momento da escrita
+    # (nunca recomputado sozinho depois, ver contas_ativos.ativo_pendente_
+    # revisao/garantir_ativo_conhecido). True quando o ativo do trade era
+    # desconhecido/pendente de revisão no catálogo — usado pra excluir
+    # este trade das somas financeiras (calcular_estatisticas etc) até o
+    # Jesué aprovar o ativo e um recálculo explícito zerar a flag.
+    "ativo_pendente_revisao",
     "resumo_operacional", "obs",
     "imagem_arquivo",
     "nivel_sr_referencia", "nivel_sr_tipo", "nivel_sr_forte",
@@ -1204,6 +1317,24 @@ COLUNAS_DIARIO = [
     "emo_equilibrio", "emo_disciplina",
     "tags_emocionais", "sentimento_mercado",
     "conta", "data_replay",
+    # BUG REAL corrigido 2026-08-23 (Jesué: filtro de Carteira "Tradeify"
+    # no calendário do Dashboard mostrava trades de 13/08, dias antes de
+    # ele sequer ter aberto a conta Tradeify) — `Carteira.ativos` é só uma
+    # lista de nomes de ativo; quando 2 Contas da MESMA corretora operam o
+    # MESMO instrumento (aqui: Sim101/treino Apex e Tradeify, ambas "MNQ
+    # 09-26"), filtrar só por ativo devolve os trades das DUAS contas
+    # misturados — não tem como saber de qual Conta um trade específico
+    # veio, já que a coluna `conta` acima significa "real vs simulado",
+    # sem relação nenhuma com qual conexão gerou o trade. `id_conta_origem`
+    # resolve isso: o `id` da Conta (catálogo `contas_ativos.py`) no
+    # momento em que o trade foi finalizado, quando conhecível
+    # (`contas_ativos.id_conta_por_login`, a partir do `conta` — login —
+    # gravado no rascunho em `posicoes_abertas.parquet`). `None`/NaN pra
+    # todo trade anterior a este fix ou de corretora sem ambiguidade
+    # (MT5/cTrader continuam single-connection-por-vez hoje) — nesses
+    # casos o filtro de Carteira continua só por ativo, comportamento
+    # idêntico a antes.
+    "id_conta_origem",
     "fonte_registro", "criado_em",
     # PLAYBOOK — snapshot de aderência no momento do save (2026-08-02).
     # Congelado, nunca uma referência viva ao cadastro (reordenar/editar um
@@ -1214,6 +1345,12 @@ COLUNAS_DIARIO = [
     "checklist_estrategia_slug", "checklist_estrategia_marcados", "checklist_estrategia_total",
     "checklist_pretrade_marcados_dia", "checklist_pretrade_total_dia",
     "risco_gerenciamento_seguido", "coaching_checkin_feito",
+    # Item D do pacote de vitórias rápidas vs. KTrader (2026-08-21) —
+    # fallback manual do Pós-Breakeven (`replay_tick.avaliar_pos_breakeven`)
+    # pros casos sem tick disponível pro cálculo automático (ativo fora de
+    # ATIVOS_COM_TICK_PERSISTENCIA, dia sem backfill, etc). Valores:
+    # 'BE_SL'/'BE_TP'/None — só editável quando tipo_saida=='breakeven'.
+    "resultado_pos_be",
 ]
 
 # Tabela separada da principal (não colunas extras em COLUNAS_DIARIO) —
@@ -1246,6 +1383,23 @@ def _proximo_id_trade(df: pd.DataFrame | None) -> int:
     return int(df["id_trade"].max()) + 1
 
 
+def _corretora_provavel(trade: dict) -> str:
+    """Heurística (não fato) usada só pelo gancho universal de auto-
+    cadastro de ativo em `novo_trade` — a maioria dos caminhos que
+    escrevem `ativo` diretamente (sync MT5/cTrader) já sabem a corretora
+    de verdade e chamam `garantir_ativo_conhecido` antes de chegar aqui;
+    esta função só cobre o resto (trade manual — nunca tem ativo
+    desconhecido, o dropdown já é fechado — e import de extrato, que
+    pode). Corretora errada aqui só afeta o campo cosmético `corretora`
+    de um ativo `pendente_revisao`, corrigível na aprovação."""
+    fonte = trade.get("fonte_registro")
+    if fonte in (FONTE_SYNC_CTRADER, FONTE_IMPORTADO_CTRADER):
+        return "cTrader"
+    if fonte == FONTE_SYNC_NINJATRADER:
+        return "NinjaTrader"
+    return "MT5"
+
+
 def novo_trade(**campos) -> dict:
     """
     Monta um dict com todas as colunas do schema (default None/valor neutro
@@ -1268,6 +1422,26 @@ def novo_trade(**campos) -> dict:
         "criado_em": datetime.now(),
     })
     trade.update(campos)
+    # Bug real 2026-08-13: um trade MANUAL de "MNQ 09-26" (Novo Trade,
+    # `fonte_registro='manual'`) ficou com `is_simulated=False` — a
+    # exclusividade NinjaTrader→simulado só existia no caminho de sync
+    # (`finalizar_posicao`), não aqui. Como não existe caminho de trade
+    # NENHUM que não passe por aqui (manual, import futuro), força depois
+    # do `campos.update` pra nenhum escapar.
+    #
+    # Gerenciamento de Contas e Carteiras (2026-08-14) — generaliza o
+    # hardcode antigo (`ativo in cfg.ATIVOS_NINJATRADER`) pra qualquer
+    # corretora que algum dia tenha conta simulador/demo, não só
+    # NinjaTrader: resolve via Carteira→Conta→`tipo_conta`
+    # (`contas_ativos.tipo_conta_por_ativo`). Um trade MANUAL só tem
+    # `ativo`, nunca `conta` explícita — se a resolução for ambígua
+    # (nenhuma Carteira cadastrada ainda pra esse ativo, ou carteiras
+    # conflitantes), cai no comportamento antigo pra não regredir.
+    tipo_conta_resolvido = contas_ativos.tipo_conta_por_ativo(trade.get("ativo"))
+    if tipo_conta_resolvido == contas_ativos.TIPO_CONTA_SIMULADOR:
+        trade["is_simulated"] = True
+    elif tipo_conta_resolvido is None and trade.get("ativo") in cfg.ATIVOS_NINJATRADER:
+        trade["is_simulated"] = True
     # `dcc.Input(type='date')` devolve string ISO ('YYYY-MM-DD'), mas as
     # linhas migradas do xlsm têm `datetime.date` de verdade nessa coluna —
     # concatenar os dois tipos misturados quebra a inferência de schema do
@@ -1277,6 +1451,13 @@ def novo_trade(**campos) -> dict:
         valor = trade.get(campo_data)
         if isinstance(valor, str):
             trade[campo_data] = date.fromisoformat(valor)
+    # Auto-cadastro de ativo (2026-08-15) — rede de segurança universal:
+    # cobre importação de extrato (não passa por rascunho de posição,
+    # onde o gancho já roda antes) e qualquer outro caminho que chegue
+    # até aqui sem ter passado por sincronizar_posicoes_abertas/ctrader.
+    if trade.get("ativo") and trade.get("ativo_pendente_revisao") is None:
+        contas_ativos.garantir_ativo_conhecido(trade["ativo"], _corretora_provavel(trade))
+        trade["ativo_pendente_revisao"] = contas_ativos.ativo_pendente_revisao(trade["ativo"])
     return trade
 
 
@@ -1362,33 +1543,50 @@ def converter_usd_para_reais(valor_usd, momento) -> float | None:
     return round(float(valor_usd) * taxa, 2)
 
 
+def _faixas_horarias(catalogo: pd.DataFrame) -> list[tuple[str, time, time]]:
+    """Materializa um catálogo de Janela/Sessão numa lista simples de
+    (slug, inicio, fim) — parseado UMA vez, pra não repetir `split(':')` +
+    `iterrows()` a cada timestamp testado. Ver `_match_faixa` abaixo."""
+    faixas = []
+    for _, linha in catalogo.iterrows():
+        h_i, m_i = map(int, linha['hora_inicio'].split(':'))
+        h_f, m_f = map(int, linha['hora_fim'].split(':'))
+        faixas.append((linha['slug'], time(h_i, m_i), time(h_f, m_f)))
+    return faixas
+
+
+def _match_faixa(faixas: list[tuple[str, time, time]], t: time) -> str | None:
+    """Primeira faixa que contém `t`, ou None. Sessões de forex cruzam
+    meia-noite (Sydney 19:00-04:00 etc, 2026-08-06) — mesmo tratamento de
+    wraparound de `features.calcular_temporal._primeiro_match`."""
+    for slug, inicio, fim in faixas:
+        if (inicio <= t < fim) if inicio <= fim else (t >= inicio or t < fim):
+            return slug
+    return None
+
+
 def resolver_janela_sessao(ativo: str, momento) -> tuple[str | None, str | None]:
     """Mesmo casamento hora_inicio<=t<hora_fim de `features.calcular_temporal`,
     mas pra um único timestamp — usado pela Importação de extrato (que já
     tem o horário exato de fechamento do trade, ao contrário do Novo Trade
     manual, que só pede a Janela por dropdown). Duplica a lógica de matching
     em vez de importar `features.py` aqui (import circular: `features.py`
-    já importa `diario_trade`). (None, None) se `momento` for None."""
-    if momento is None:
+    já importa `diario_trade`). (None, None) se `momento` for None/NaT
+    (bug real corrigido 2026-08-24: `pd.Timestamp(NaT).time()` levanta
+    `ValueError`, não vira uma comparação "falsy" — trade real sem
+    `datetime_entrada` derrubava o processo inteiro no startup, não só a
+    chamada).
+
+    ATENÇÃO ao chamar isto em laço: cada chamada relê os DOIS catálogos do
+    disco. Pra varrer um DataFrame inteiro, resolva o catálogo por ativo
+    UMA vez e use `_faixas_horarias`/`_match_faixa` direto — foi o que
+    `analise_por_sessao` passou a fazer em 2026-08-25 (2.000 ms -> ~30 ms
+    sobre 287 trades; era o maior custo isolado do startup do dashboard)."""
+    if momento is None or pd.isna(momento):
         return None, None
     t = pd.Timestamp(momento).time()
-    janelas = listar_janelas(ativo=ativo)
-    sessoes = listar_sessoes(ativo=ativo)
-
-    def _match(catalogo):
-        for _, linha in catalogo.iterrows():
-            h_i, m_i = map(int, linha['hora_inicio'].split(':'))
-            h_f, m_f = map(int, linha['hora_fim'].split(':'))
-            inicio, fim = time(h_i, m_i), time(h_f, m_f)
-            # Sessões de forex cruzam meia-noite (Sydney 19:00-04:00 etc,
-            # 2026-08-06) — mesmo tratamento de wraparound de
-            # `features.calcular_temporal._primeiro_match`.
-            match = (inicio <= t < fim) if inicio <= fim else (t >= inicio or t < fim)
-            if match:
-                return linha['slug']
-        return None
-
-    return _match(janelas), _match(sessoes)
+    return (_match_faixa(_faixas_horarias(listar_janelas(ativo=ativo)), t),
+            _match_faixa(_faixas_horarias(listar_sessoes(ativo=ativo)), t))
 
 
 # ---------------------------------------------------------------------------
@@ -1484,10 +1682,78 @@ CAMPOS_EDITAVEIS_TRADE = (
     # justificativa do porquê esta allowlist existe) — é um anexo do
     # usuário, seguro de reescrever a qualquer momento.
     "imagem_arquivo",
+    # 2026-08-06, pedido do Jesué ("ao selecionar a estratégia [no editar
+    # trade], carregue o checklist do setup, assim como acontece em
+    # posição") — normalmente um snapshot CONGELADO no momento do
+    # finalize (ver `_snapshot_playbook_trade`), nunca reescrito depois.
+    # Editar Trade já reescreve `estrategia_tags` pra reclassificação
+    # retroativa (pedido de 2026-07-30); se a estratégia muda, o
+    # checklist antigo (de OUTRO setup) ficaria com dado errado grudado
+    # no trade pra sempre sem isto — mesmo precedente de "correção
+    # manual explícita do usuário", não escrita automática do motor.
+    "checklist_estrategia_slug", "checklist_estrategia_marcados", "checklist_estrategia_total",
+    # Item D do pacote de vitórias rápidas vs. KTrader (2026-08-21) —
+    # classificação manual do Pós-Breakeven quando o cálculo automático
+    # (`replay_tick.avaliar_pos_breakeven`) não tem tick disponível.
+    "resultado_pos_be",
 )
 
 # Subconjunto de `CAMPOS_EDITAVEIS_TRADE` guardado como lista no parquet.
-COLUNAS_LISTA_TRADE = ("estrategia_tags", "tags_setup_erro", "tags_emocionais")
+COLUNAS_LISTA_TRADE = ("estrategia_tags", "tags_setup_erro", "tags_emocionais", "checklist_estrategia_marcados")
+
+
+def recalcular_trades_ativo_aprovado(nome_broker: str) -> int:
+    """Auto-cadastro de ativo (2026-08-15) — recalcula `saldo_operacao_
+    reais`/`saldo_operacao_usd` dos trades gravados com `ativo_pendente_
+    revisao=True` pro ativo `nome_broker`, a partir de `resultado_pontos`
+    (sempre preenchido, nunca dependeu do catálogo) + o `valor_ponto`/
+    `moeda` AGORA completos (`contas_ativos.valor_ponto`/`moeda_ativo`).
+
+    NUNCA automático — só roda quando o Jesué aprova o ativo pela UI
+    (`gerenciar_ativos` em diario_app_classico.py), mesma filosofia de
+    `corrigir_saida_rascunho`: nunca reescreve histórico sozinho. Só toca
+    as 2 colunas de dinheiro + a flag, nunca preço/data/pontos. Trade cujo
+    `resultado_pontos` ainda esteja vazio, ou cujo ativo continue sem
+    `valor_ponto` (aprovação incompleta), fica como está — não conta no
+    retorno. Retorna quantos trades foram corrigidos de fato.
+    """
+    with persistencia.lock_diario(
+            tentativas=cfg.DIARIO_LOCK_USUARIO_TENTATIVAS,
+            espera_segundos=cfg.DIARIO_LOCK_USUARIO_ESPERA_S) as adquirida:
+        if not adquirida:
+            return 0
+        df = persistencia.carregar_diario()
+        if df is None or df.empty:
+            return 0
+        df = df.reindex(columns=COLUNAS_DIARIO)
+        if "ativo_pendente_revisao" not in df.columns:
+            return 0
+        alvo = df.index[(df["ativo"] == nome_broker) & (df["ativo_pendente_revisao"] == True)]  # noqa: E712
+        if len(alvo) == 0:
+            return 0
+
+        valor_ponto = contas_ativos.valor_ponto(nome_broker)
+        moeda = contas_ativos.moeda_ativo(nome_broker)
+        corrigidos = 0
+        for idx in alvo:
+            pontos = df.at[idx, "resultado_pontos"]
+            if valor_ponto is None or pd.isna(pontos):
+                continue
+            lote = df.at[idx, "lote"]
+            lote = float(lote) if pd.notna(lote) else 1.0
+            valor_nativo = round(float(pontos) * valor_ponto * lote, 2)
+            if moeda == "USD":
+                df.at[idx, "saldo_operacao_usd"] = valor_nativo
+                df.at[idx, "saldo_operacao_reais"] = converter_usd_para_reais(
+                    valor_nativo, df.at[idx, "datetime_saida"])
+            else:
+                df.at[idx, "saldo_operacao_usd"] = None
+                df.at[idx, "saldo_operacao_reais"] = valor_nativo
+            df.at[idx, "ativo_pendente_revisao"] = False
+            corrigidos += 1
+        if corrigidos:
+            persistencia.salvar_diario(df)
+        return corrigidos
 
 
 def atualizar_trade(id_trade: int, campos: dict) -> bool:
@@ -1572,8 +1838,16 @@ def listar_trades(
     data_ini=None,
     data_fim=None,
     is_simulated: bool | None = None,
+    ativos: list[str] | None = None,
 ) -> pd.DataFrame:
-    """Carrega o diário e aplica filtros opcionais. DataFrame vazio se nada existir ainda."""
+    """Carrega o diário e aplica filtros opcionais. DataFrame vazio se nada existir ainda.
+
+    `ativos` (Filtro por Carteira, 2026-08-18) é ADITIVO a `ativo` — mesmo
+    campo, versão multi-valor, pra suportar o MultiSelect do Histórico
+    (`diario-hist-ativo`). Os ~10 call sites existentes que passam `ativo`
+    (string única) continuam funcionando idênticos; passar os dois ao
+    mesmo tempo aplica ambos os filtros (interseção), caso incomum, nunca
+    disparado pela UI."""
     df = persistencia.carregar_diario()
     if df is None:
         return pd.DataFrame(columns=COLUNAS_DIARIO)
@@ -1588,6 +1862,8 @@ def listar_trades(
 
     if ativo is not None:
         df = df[df["ativo"] == ativo]
+    if ativos:
+        df = df[df["ativo"].isin(ativos)]
     if janela is not None:
         df = df[df["janela_pregao"] == janela]
     if estrategia_tag is not None:
@@ -1626,12 +1902,18 @@ def _maior_sequencia(sinais: pd.Series, alvo: int) -> int:
     return maior
 
 
-def sequencia_atual(df: pd.DataFrame | None = None) -> dict:
+def sequencia_atual(df: pd.DataFrame | None = None, ativos: list[str] | None = None) -> dict:
     """Sequência ATUAL de win/loss, contando de trás pra frente a partir do
     trade mais recente — distinto de `maior_sequencia_win/loss`
     (`calcular_estatisticas`), que é o MÁXIMO histórico. Usado no card
     "Current Streak" do redesenho TradeZella (item F). Breakeven quebra a
     sequência (nem conta como win nem como loss).
+
+    Deliberadamente ALL-TIME em relação a período (nunca cortado por mês/
+    ano — um streak real pode atravessar a virada do mês), mas RESPEITA
+    `ativos` (2026-08-06, achado real do Jesué: filtrar "Ativo" pra um
+    subconjunto e ver o streak GLOBAL, incluindo ativos que nem estavam
+    selecionados, contradizia o resto da tela).
 
     Retorna `{'tipo': 'win'|'loss'|None, 'trades': n, 'dias': n_dias}` —
     `dias` é a contagem de dias de pregão DISTINTOS cobertos pela
@@ -1641,10 +1923,25 @@ def sequencia_atual(df: pd.DataFrame | None = None) -> dict:
     if df is None:
         df = listar_trades()
     reais = df[~df["is_simulated"].astype(bool)].copy()
+    if ativos:
+        reais = reais[reais["ativo"].isin(ativos)]
     if reais.empty:
         return {"tipo": None, "trades": 0, "dias": 0}
 
-    reais = reais.sort_values("data_op")
+    # BUG REAL corrigido 2026-08-06 (achado pelo Jesué, "Sequência Atual me
+    # parece errado"): ordenar só por `data_op` (DATA, sem hora) deixa
+    # todo trade do MESMO DIA empatado — `sort_values` não é estável por
+    # padrão (`kind='quicksort'`), então a ordem relativa entre trades do
+    # mesmo dia não é garantida bater com a ordem real de fechamento (crítico
+    # justamente pra "qual foi o ÚLTIMO trade", a base inteira do cálculo).
+    # Ordena por `datetime_saida` de verdade quando existe (import
+    # cTrader/Profit/manual recente sempre têm); cai pra `data_op` só pra
+    # linhas antigas sem hora (import xlsm legado). `id_trade` como
+    # desempate final — 2 trades fechados no MESMO instante (par de hedge
+    # fechado por uma única ordem) mantêm a ordem real de inserção.
+    chave_tempo = pd.to_datetime(reais["datetime_saida"], errors="coerce")
+    chave_tempo = chave_tempo.fillna(pd.to_datetime(reais["data_op"], errors="coerce"))
+    reais = reais.assign(_chave_ordem_streak=chave_tempo).sort_values(["_chave_ordem_streak", "id_trade"])
     saldo = reais["saldo_operacao_reais"].astype(float)
     sinais = saldo.apply(lambda v: 1 if v > 0 else (-1 if v < 0 else 0)).tolist()
     dias = reais["data_op"].astype(str).tolist()
@@ -1677,6 +1974,44 @@ def r_multiple_trade(trade) -> float | None:
     if stop is None or resultado is None or pd.isna(stop) or pd.isna(resultado) or stop == 0:
         return None
     return float(resultado) / float(stop)
+
+
+def avaliou_saida_antecipada(trade) -> dict | None:
+    """
+    "Abortou o Plano" por trade (Item G da Fase 2 vs. KTrader, 2026-08-24)
+    — distinto de `calcular_playbook_adherence_trade`/`calcular_
+    discipline_score` (checklist de PROCESSO, nunca leem resultado). Aqui é
+    puro RESULTADO: `tipo_saida=='manual'` já é, por definição do próprio
+    enum (`TIPO_SAIDA`), "saiu antes de bater stop ou alvo, e não foi
+    breakeven" — não precisa de campo novo.
+
+    `resultado_pontos` já vem com o sinal do resultado (positivo=lucro,
+    negativo=prejuízo, independente de compra/venda — mesma convenção de
+    `r_multiple_trade`), então a direção não precisa de `tipo_operacao`.
+
+    Retorna `None` quando não é saída manual, ou quando falta o dado pra
+    calcular (`alvo_pontos`/`stop_pontos`/`resultado_pontos`). Caso
+    contrário: `{'a_favor': bool, 'pct_capturado': float | None}` —
+    `a_favor=True` = saiu no lucro antes do alvo (`pct_capturado` = quanto
+    do alvo levou); `a_favor=False` = saiu no prejuízo antes do stop
+    (`pct_capturado` = quanto do stop evitou — dado bruto, não julga se foi
+    bom ou ruim, quem interpreta é o agregado)."""
+    get = trade.get if hasattr(trade, "get") else lambda k: trade[k]
+    if get("tipo_saida") != "manual":
+        return None
+    alvo, stop, resultado = get("alvo_pontos"), get("stop_pontos"), get("resultado_pontos")
+    if resultado is None or pd.isna(resultado):
+        return None
+    resultado = float(resultado)
+    if resultado > 0:
+        if alvo is None or pd.isna(alvo) or alvo == 0:
+            return None
+        return {"a_favor": True, "pct_capturado": resultado / float(alvo)}
+    if resultado < 0:
+        if stop is None or pd.isna(stop) or stop == 0:
+            return None
+        return {"a_favor": False, "pct_capturado": abs(resultado) / float(stop)}
+    return None
 
 
 def duracao_minutos_trade(trade) -> float | None:
@@ -1788,7 +2123,8 @@ def feedback_progress_tracker(por_dia: dict) -> dict:
 
 def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
                                  ano: int | None = None, mes: int | None = None,
-                                 ativo: str | None = None) -> dict:
+                                 ativos: list[str] | None = None,
+                                 is_simulated: bool = False, id_carteira: int | None = None) -> dict:
     """Evolução dia-a-dia (janela EXPANSIVA — cada ponto usa todos os
     trades até aquele dia inclusive, dentro do recorte ano/mês) de Payoff/
     Fator de Recuperação/Expectativa — pro mini-gráfico + variação % dos
@@ -1800,10 +2136,15 @@ def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
     `calcular_estatisticas` (mesmo recorte do período selecionado no
     calendário), pra sparkline e número grande sempre falarem do mesmo
     período. `saldo_total` não precisa disso — já usa
-    `stats['evolucao_saldo_acumulado']`, que já é expansivo."""
+    `stats['evolucao_saldo_acumulado']`, que já é expansivo.
+
+    `is_simulated` (2026-08-13, "Modo simulador" — toggle irmão do de
+    `calcular_estatisticas`): `False` (padrão) mantém só trades reais;
+    `True` inverte pra só trades simulados (NinjaTrader/Sim101 ou legado
+    do import XLSM) — nunca mistura os dois."""
     if df is None:
         df = listar_trades()
-    reais = df[~df["is_simulated"].astype(bool)].copy()
+    reais = df[df["is_simulated"].astype(bool) == is_simulated].copy()
     if ano is not None or mes is not None:
         data_op_dt = pd.to_datetime(reais["data_op"], errors="coerce")
         mascara = pd.Series(True, index=reais.index)
@@ -1813,12 +2154,30 @@ def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
             mascara &= data_op_dt.dt.month == mes
         reais = reais[mascara]
     col_valor = "saldo_operacao_reais"
-    if ativo:
-        reais = reais[reais["ativo"] == ativo]
-        if cfg.MOEDA_ATIVO.get(ativo) == "USD":
+    if ativos:
+        reais = reais[reais["ativo"].isin(ativos)]
+        moedas_selecionadas = {cfg.MOEDA_ATIVO.get(a, "BRL") for a in ativos}
+        if len(moedas_selecionadas) == 1 and moedas_selecionadas == {"USD"}:
             col_valor = "saldo_operacao_usd"
+    # Mesmo fix de `calcular_estatisticas` (2026-08-23, ver docstring de
+    # `contas_ativos.id_conta_por_login`).
+    if id_carteira is not None and "id_conta_origem" in reais.columns:
+        carteiras_df = contas_ativos.listar_carteiras(somente_ativas=False)
+        candidatas = carteiras_df[carteiras_df["id"] == id_carteira]
+        if not candidatas.empty:
+            conta_id_carteira = candidatas.iloc[0].get("conta_id")
+            if pd.notna(conta_id_carteira):
+                mask_outra_conta = reais["id_conta_origem"].notna() & (reais["id_conta_origem"] != conta_id_carteira)
+                reais = reais[~mask_outra_conta]
+    # Auto-cadastro de ativo (2026-08-15) — mesmo motivo de
+    # calcular_estatisticas: saldo None de um ativo pendente_revisao vira
+    # 0.0 silencioso no `.where(is_win, 0.0)` abaixo (não crasha, mas
+    # reintroduz o mesmo R$0,00 enganoso), e ainda infla o denominador de
+    # taxa_acerto_cum sem nunca contar como win nem loss.
+    if "ativo_pendente_revisao" in reais.columns:
+        reais = reais[reais["ativo_pendente_revisao"] != True]  # noqa: E712
     if reais.empty:
-        return {"datas": [], "payoff": [], "fator_recuperacao": [], "expectativa": []}
+        return {"datas": [], "payoff": [], "fator_recuperacao": [], "expectativa": [], "profit_factor": []}
 
     # 2026-08-02, bug real de performance: a versão anterior chamava
     # `calcular_estatisticas()` UMA VEZ POR DIA distinto do período — cada
@@ -1851,6 +2210,11 @@ def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
 
     payoff_cum = (media_ganho_cum / media_perda_cum.replace(0, pd.NA)).abs()
     expectativa_cum = taxa_acerto_cum * media_ganho_cum + (1 - taxa_acerto_cum) * media_perda_cum
+    # Fator de Lucro (2026-08-06, pedido do Jesué: seta de variação % no
+    # card "Fator de Lucro", mesmo padrão de Payoff/Fator de Recuperação
+    # acima) — mesma fórmula de `calcular_estatisticas` (soma dos
+    # vencedores / |soma dos perdedores|), só que expansiva dia a dia.
+    profit_factor_cum = (soma_ganhos_cum / soma_perdas_cum.replace(0, pd.NA)).abs()
 
     saldo_acumulado = saldo.cumsum()
     pico_corrente = saldo_acumulado.cummax()
@@ -1874,6 +2238,7 @@ def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
     reais = reais.assign(
         _dia=reais["data_op"].dt.date,
         _payoff=payoff_cum, _fator_recuperacao=fator_recuperacao_cum, _expectativa=expectativa_cum,
+        _profit_factor=profit_factor_cum,
     )
     # Um ponto por dia — snapshot no ÚLTIMO trade daquele dia (mesma
     # semântica do loop original: "todos os trades até aquele dia
@@ -1889,6 +2254,7 @@ def evolucao_metricas_expandida(df: pd.DataFrame | None = None,
         "payoff": [_ou_none(v) for v in ultimo_por_dia["_payoff"]],
         "fator_recuperacao": [_ou_none(v) for v in ultimo_por_dia["_fator_recuperacao"]],
         "expectativa": [float(v) for v in ultimo_por_dia["_expectativa"]],
+        "profit_factor": [_ou_none(v) for v in ultimo_por_dia["_profit_factor"]],
     }
 
 
@@ -1950,6 +2316,159 @@ def feedback_duracao_performance(linhas: list[dict]) -> dict:
         cor = "yellow"
     return {"tem_dado": True, "media_vencedores": media_venc, "media_perdedores": media_perd,
             "acao_texto": acao, "cor_acao": cor}
+
+
+def avaliar_expectativa_risco_retorno(taxa_acerto: float | None, payoff: float | None) -> dict:
+    """
+    Posição do operador na matriz Risco×Retorno×Taxa de Acerto — mesmo
+    espírito de `feedback_duracao_performance`/`feedback_progress_
+    tracker`: veredito DINÂMICO calculado do dado real, nunca texto fixo.
+
+    Referência de mercado: uma tabela LOSS/0x0/GAIN cruzando "Risco x
+    Retorno" (ex: 4x1, 3x1, 2x1, 1x1, 1x2, 1x3, 1x4, 1x5) contra "Taxa de
+    Acerto" (20% a 90%). A fronteira de equilíbrio de cada linha bate
+    exatamente com a fórmula fechada de equilíbrio risco:retorno:
+
+        taxa_equilibrio = risco / (risco + retorno)
+
+    (ex: linha "4 x 1" → 4/(4+1) = 80% = exatamente onde a tabela marca
+    0x0; linha "1 x 1" → 50%; linha "1 x 4" → 20%). Como `payoff` (ver
+    `calcular_estatisticas`) já é "retorno por 1 unidade de risco" —
+    |média ganho ÷ média perda| — normalizar risco=1 dá:
+
+        taxa_equilibrio = 1 / (1 + payoff)
+
+    Uso da fórmula fechada em vez de encaixar numa das 8 linhas fixas da
+    tabela de referência é deliberado: dá a taxa de acerto (ou o payoff)
+    EXATO necessário pra virar positivo, não só "está entre a linha 1x1 e
+    a 1x2". Retorna `tem_dado=False` sem payoff calculável (precisa de
+    ganhos E perdas registrados no período) — nunca inventa um payoff."""
+    if taxa_acerto is None or payoff is None or payoff <= 0:
+        return {"tem_dado": False,
+                "mensagem": "Sem payoff calculável ainda (precisa de operações com ganho E com perda no período)."}
+
+    taxa_equilibrio = 1.0 / (1.0 + payoff)
+    # payoff_equilibrio: resolvendo taxa_acerto = 1/(1+payoff_equilibrio) pra
+    # payoff_equilibrio -- bug real encontrado testando contra dado real
+    # (2026-08-13): a primeira versão tinha essa fração invertida
+    # (taxa/(1-taxa) em vez de (1-taxa)/taxa), recomendando REDUZIR o
+    # payoff quando o operador precisava AUMENTAR — conferido de novo com
+    # round-trip (taxa_equilibrio(payoff_equilibrio) tem que devolver a
+    # taxa_acerto original).
+    payoff_equilibrio = ((1.0 - taxa_acerto) / taxa_acerto) if taxa_acerto > 0.001 else None
+    expectativa_r = taxa_acerto * payoff - (1.0 - taxa_acerto)
+    folga_pp = (taxa_acerto - taxa_equilibrio) * 100.0
+
+    if expectativa_r > 0.02:
+        zona, cor = "positiva", "green"
+        acao = (f"Taxa de acerto de {taxa_acerto * 100:.0f}% com payoff {payoff:.2f}:1 rende expectativa de "
+                f"{expectativa_r:+.2f}R por trade — {folga_pp:+.0f} p.p. acima do equilíbrio "
+                f"({taxa_equilibrio * 100:.0f}%). Faixa positiva, mantenha o gerenciamento atual.")
+    elif expectativa_r < -0.02:
+        zona, cor = "negativa", "red"
+        complemento = (f" ou o payoff pra {payoff_equilibrio:.2f}:1 (mantendo a taxa de acerto)"
+                       if payoff_equilibrio is not None else "")
+        acao = (f"Taxa de acerto de {taxa_acerto * 100:.0f}% com payoff {payoff:.2f}:1 rende expectativa de "
+                f"{expectativa_r:+.2f}R por trade — {abs(folga_pp):.0f} p.p. abaixo do equilíbrio. Pra virar "
+                f"positivo: suba a taxa de acerto pra {taxa_equilibrio * 100:.0f}% (mantendo o payoff){complemento}.")
+    else:
+        zona, cor = "neutra", "yellow"
+        acao = (f"Taxa de acerto de {taxa_acerto * 100:.0f}% com payoff {payoff:.2f}:1 está bem em cima do "
+                f"equilíbrio ({taxa_equilibrio * 100:.0f}%) — expectativa perto de zero, qualquer piora pequena "
+                f"empurra pra negativo.")
+
+    return {
+        "tem_dado": True, "zona": zona, "cor_acao": cor, "acao_texto": acao,
+        "taxa_acerto": taxa_acerto, "payoff": payoff,
+        "taxa_equilibrio": taxa_equilibrio, "payoff_equilibrio": payoff_equilibrio,
+        "expectativa_r": expectativa_r, "folga_pp": folga_pp,
+    }
+
+
+# Grade visual Risco×Retorno×Taxa de Acerto (2026-08-21, pedido do Jesué
+# depois de ver a 1ª versão: "você acabou repetindo alguns indicadores que
+# já existiam no dashboard, e eu esperava uma representação gráfica,
+# parecida com essa tabela que o professor mostrou" — a 1ª versão só
+# mostrava a posição calculada em mini-stats de texto, repetindo Taxa de
+# Acerto/Payoff que já têm card próprio no Dashboard/Diário). Réplica
+# fiel da tabela de referência (8 razões de risco:retorno × 8 faixas de
+# taxa de acerto, LOSS/0x0/GAIN, conferida célula a célula contra a
+# fórmula fechada) — mas com a linha e a coluna REAIS do operador
+# inseridas na posição ordenada certa entre as 8 canônicas de cada eixo,
+# marcadas como destaque. Não é um ponto solto fora da grade: aparece
+# exatamente onde ficaria se fosse mais uma linha/coluna da tabela
+# original, e a célula onde as duas se cruzam é a posição real do
+# operador agora.
+_RAZOES_RISCO_RETORNO_CANONICAS = [(4, 1), (3, 1), (2, 1), (1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]
+_TAXAS_ACERTO_CANONICAS_PCT = [20, 30, 40, 50, 60, 70, 80, 90]
+_TOLERANCIA_MERGE_PAYOFF = 0.02   # payoff real praticamente IGUAL a uma razão canônica não vira linha duplicada
+_TOLERANCIA_MERGE_TAXA_PP = 0.5   # idem pra taxa de acerto (pontos percentuais)
+
+
+def _estado_celula_risco_retorno(taxa_acerto: float, payoff: float) -> str:
+    """'loss'/'0x0'/'gain' de 1 célula da grade — MESMA fórmula fechada de
+    `avaliar_expectativa_risco_retorno` (taxa_equilibrio = 1/(1+payoff)),
+    nunca uma tabela de valores fixos: cada célula é recalculada, então a
+    grade inteira sai correta pra qualquer combinação, não só as 64
+    conferidas manualmente contra a aula."""
+    taxa_equilibrio = 1.0 / (1.0 + payoff)
+    diff = taxa_acerto - taxa_equilibrio
+    if abs(diff) < 0.001:
+        return '0x0'
+    return 'gain' if diff > 0 else 'loss'
+
+
+def montar_grade_risco_retorno(taxa_acerto: float | None, payoff: float | None) -> dict | None:
+    """Monta a grade completa pra render visual (réplica estilizada da
+    tabela de referência) — `None` se não houver payoff calculável (mesmo
+    critério de `avaliar_expectativa_risco_retorno`). Retorna
+    `{'colunas': [{'label','taxa','destaque'}], 'linhas': [{'label',
+    'payoff','destaque','celulas': [{'estado','destaque'}]}]}` — puro
+    dado, sem nenhum componente Dash (cada front-end renderiza do seu
+    jeito, mesmo padrão de `avaliar_expectativa_risco_retorno`).
+
+    A linha/coluna REAL do operador é inserida ORDENADA entre as
+    canônicas (nunca anexada no fim) — se o payoff/taxa real cair muito
+    perto de uma razão/faixa já existente (ver `_TOLERANCIA_*`), funde
+    nela (marca a canônica como destaque) em vez de duplicar uma
+    linha/coluna quase idêntica lado a lado."""
+    if taxa_acerto is None or payoff is None or payoff <= 0:
+        return None
+
+    linhas_base = [
+        {'label': f'{r}x{s}', 'payoff': s / r, 'destaque': False}
+        for r, s in _RAZOES_RISCO_RETORNO_CANONICAS
+    ]
+    mais_proxima = min(linhas_base, key=lambda l: abs(payoff - l['payoff']))
+    if abs(payoff - mais_proxima['payoff']) < _TOLERANCIA_MERGE_PAYOFF:
+        mais_proxima['destaque'] = True
+    else:
+        linhas_base.append({'label': f'{payoff:.2f}:1', 'payoff': payoff, 'destaque': True})
+    linhas_base.sort(key=lambda l: l['payoff'])
+
+    colunas_base = [
+        {'label': f'{c}%', 'taxa': c / 100.0, 'destaque': False}
+        for c in _TAXAS_ACERTO_CANONICAS_PCT
+    ]
+    taxa_pct = taxa_acerto * 100.0
+    mais_proxima_col = min(colunas_base, key=lambda c: abs(taxa_pct - c['taxa'] * 100.0))
+    if abs(taxa_pct - mais_proxima_col['taxa'] * 100.0) < _TOLERANCIA_MERGE_TAXA_PP:
+        mais_proxima_col['destaque'] = True
+    else:
+        rotulo_taxa = f'{taxa_pct:.0f}%' if abs(taxa_pct - round(taxa_pct)) < 0.05 else f'{taxa_pct:.1f}%'
+        colunas_base.append({'label': rotulo_taxa, 'taxa': taxa_acerto, 'destaque': True})
+    colunas_base.sort(key=lambda c: c['taxa'])
+
+    linhas = []
+    for linha in linhas_base:
+        celulas = [
+            {'estado': _estado_celula_risco_retorno(coluna['taxa'], linha['payoff']),
+             'destaque': linha['destaque'] and coluna['destaque']}
+            for coluna in colunas_base
+        ]
+        linhas.append({'label': linha['label'], 'destaque': linha['destaque'], 'celulas': celulas})
+
+    return {'colunas': colunas_base, 'linhas': linhas}
 
 
 # Caps do Anticovardia Score (item F, redesenho TradeZella) — primeiro
@@ -2162,36 +2681,67 @@ def calcular_estatisticas(
     df: pd.DataFrame | None = None,
     ano: int | None = None,
     mes: int | None = None,
-    ativo: str | None = None,
+    ativos: list[str] | None = None,
+    is_simulated: bool = False,
+    incluir_simulados: bool = False,
+    id_carteira: int | None = None,
 ) -> dict:
     """
     Estatísticas agregadas equivalentes à aba "Dashboard" da planilha
     original — win rate, payoff, expectância matemática, sequências,
-    breakdowns por ativo/janela/sala/estratégia, evolução de saldo. Trades
-    simulados (`is_simulated=True`) são SEMPRE excluídos, mesmo critério da
-    planilha (`COUNTIFS(...,"<>Simulador")`) — estatística real de
-    performance não deve incluir prática/replay.
+    breakdowns por ativo/janela/sala/estratégia, evolução de saldo. Por
+    padrão (`is_simulated=False`), trades simulados são SEMPRE excluídos,
+    mesmo critério da planilha (`COUNTIFS(...,"<>Simulador")`) —
+    estatística real de performance não deve incluir prática/replay.
+
+    `is_simulated=True` ("Modo simulador", 2026-08-13 — toggle na aba
+    Estatísticas do Dashboard, espelhando o do Histórico do Diário)
+    INVERTE o filtro pra mostrar só os trades simulados isolados (hoje:
+    treino NinjaTrader/Sim101 pra aprovação Apex + legado do import XLSM)
+    — nunca uma mistura real+simulado no mesmo número.
+
+    `incluir_simulados=True` (2026-08-21, toggle "Real + Simulador" do
+    módulo Estratégias) é um eixo DIFERENTE do `is_simulated` acima — em
+    vez de trocar QUAL grupo aparece (real xor simulado), inclui os DOIS
+    juntos no mesmo agregado (ignora `is_simulated` quando `True`). Único
+    lugar hoje que pede essa mistura de propósito: a análise de
+    confiabilidade por estratégia se beneficia de mais amostra, e o
+    Jesué decide explicitamente se quer incluir prática/treino ali.
 
     `ano`/`mes` filtram `data_op` antes de agregar (usado pelo seletor de
     mês do calendário e pelo toggle "Ano Corrente" da aba Estatísticas).
     Sem os dois, o cálculo é sobre o histórico inteiro (comportamento
     anterior, preservado).
 
-    `ativo` (novo, Fase 4 da integração cTrader — 2026-08-06) filtra pra um
-    único ativo. Quando esse ativo é nativo em USD (`cfg.MOEDA_ATIVO`), TODA
-    a agregação monetária passa a somar `saldo_operacao_usd` em vez de
-    `saldo_operacao_reais` — o dict de retorno ganha `"moeda"` ("BRL" ou
-    "USD") pra quem renderiza saber qual símbolo usar. Sem `ativo` (visão
-    "Todos", default), o comportamento é idêntico ao de antes: sempre BRL
-    via `saldo_operacao_reais`, que já é homogêneo entre ativos (conversão
-    feita no momento do trade — ver `converter_usd_para_reais`).
+    `ativos` (Fase 4 da integração cTrader — 2026-08-06; generalizado de um
+    único ativo pra uma LISTA no mesmo dia, pedido do Jesué: seletor de
+    ativo virou multi-select com checkbox) filtra pra qualquer subconjunto.
+    A moeda da agregação é decidida pelo subconjunto:
+    - Vazio/`None` ("Todos") ou uma mistura de ativos BRL+USD (ex:
+      WIN+XAUUSD junto): cai no consolidado de sempre, tudo em BRL via
+      `saldo_operacao_reais` (já homogêneo entre ativos — conversão travada
+      no momento de cada trade, ver `converter_usd_para_reais`).
+    - Um único ativo, ou vários do MESMO lado (ex: WIN+WDO, ou
+      XAUUSD+EURUSD): agrega direto na moeda nativa deles (`saldo_operacao_
+      usd` pro lado USD), sem passar pela conversão — mais preciso que cair
+      no consolidado quando não precisa.
+    Em qualquer um dos casos, `saldo_usd_nativo`/`saldo_brl_nativo` (soma
+    nativa de cada lado, sempre calculada) deixam a quebra visível pra quem
+    renderiza, mesmo quando o resultado principal já está em BRL.
 
     Se `df` não for passado, carrega o diário inteiro via `listar_trades()`.
+
+    `id_carteira` (Item C do pacote de vitórias rápidas vs. KTrader,
+    2026-08-21) só alimenta `risco_retorno_minimo` no retorno — a meta de
+    R:R CADASTRADA na carteira (`contas_ativos.COLUNAS_CARTEIRAS`), não uma
+    média calculada. Comparado contra `media_r_win`/`media_r_loss`
+    (R EXECUTADO real, via `r_multiple_trade` por trade) — mesmo trio de
+    números que a KTrader mostra no card "Risco Retorno".
     """
     if df is None:
         df = listar_trades()
 
-    reais = df[~df["is_simulated"].astype(bool)].copy()
+    reais = df.copy() if incluir_simulados else df[df["is_simulated"].astype(bool) == is_simulated].copy()
 
     if ano is not None or mes is not None:
         data_op_dt = pd.to_datetime(reais["data_op"], errors="coerce")
@@ -2203,12 +2753,65 @@ def calcular_estatisticas(
         reais = reais[mascara]
 
     moeda = "BRL"
-    if ativo:
-        reais = reais[reais["ativo"] == ativo]
-        moeda = cfg.MOEDA_ATIVO.get(ativo, "BRL")
+    if ativos:
+        reais = reais[reais["ativo"].isin(ativos)]
+        moedas_selecionadas = {cfg.MOEDA_ATIVO.get(a, "BRL") for a in ativos}
+        if len(moedas_selecionadas) == 1:
+            moeda = moedas_selecionadas.pop()
+        # len > 1 (mistura BRL+USD) mantém moeda="BRL" (consolidado) de propósito.
     col_valor = "saldo_operacao_usd" if moeda == "USD" else "saldo_operacao_reais"
 
+    # BUG REAL corrigido 2026-08-23 (Jesué: calendário filtrado pela
+    # Carteira "Tradeify" mostrava trade de dias ANTES da conta Tradeify
+    # existir) — `ativos` sozinho não basta quando 2 Contas da MESMA
+    # corretora compartilham o mesmo instrumento (Sim101/treino e
+    # Tradeify, ambas "MNQ 09-26"): filtrar só por ativo devolve as duas
+    # misturadas. Exclui aqui um trade cujo `id_conta_origem` é CONHECIDO
+    # e DIFERENTE da conta desta carteira — nunca exclui um trade com
+    # origem desconhecida (`None`/NaN, ex: qualquer trade anterior a este
+    # campo existir), então carteiras sem ambiguidade real (hoje: B3/
+    # Forex, cada uma com ativos exclusivos) continuam se comportando
+    # exatamente como antes.
+    linha_carteira = None
+    if id_carteira is not None:
+        carteiras_df = contas_ativos.listar_carteiras(somente_ativas=False)
+        candidatas = carteiras_df[carteiras_df["id"] == id_carteira]
+        if not candidatas.empty:
+            linha_carteira = candidatas.iloc[0]
+            conta_id_carteira = linha_carteira.get("conta_id")
+            if pd.notna(conta_id_carteira) and "id_conta_origem" in reais.columns:
+                mask_outra_conta = reais["id_conta_origem"].notna() & (reais["id_conta_origem"] != conta_id_carteira)
+                reais = reais[~mask_outra_conta]
+
+    # Auto-cadastro de ativo (2026-08-15) — trade num ativo ainda
+    # pendente_revisao tem saldo_operacao_reais/usd = None (ver
+    # finalizar_posicao). Excluído inteiro daqui, não só da soma: um None
+    # no meio da série faria `cumsum()` (evolução de saldo) propagar NaN
+    # pro resto do gráfico a partir dali. Volta a contar normalmente
+    # depois que o Jesué aprovar o ativo (`recalcular_trades_ativo_
+    # aprovado` zera a flag).
+    if "ativo_pendente_revisao" in reais.columns:
+        reais = reais[reais["ativo_pendente_revisao"] != True]  # noqa: E712
+
+    # Quebra nativa USD/BRL (2026-08-06, pedido do Jesué pra visão "Todos os
+    # Ativos": ver o saldo USD puro, o saldo BRL puro (WIN/WDO/BIT) e a soma
+    # consolidada em R$ lado a lado — não só o consolidado sozinho). Sempre
+    # calculada, mesmo com `ativo` filtrado pra um único ativo (aí um dos
+    # dois lados fica trivialmente zero, sem problema).
+    mask_usd_nativo = reais["ativo"].map(cfg.MOEDA_ATIVO) == "USD"
+    tem_usd_nativo = bool(mask_usd_nativo.any())
+    saldo_usd_nativo = float(reais.loc[mask_usd_nativo, "saldo_operacao_usd"].sum())
+    saldo_brl_nativo = float(reais.loc[~mask_usd_nativo, "saldo_operacao_reais"].sum())
+
     n = len(reais)
+
+    # Item C do pacote de vitórias rápidas vs. KTrader (2026-08-21) — a meta
+    # de R:R é lida do CADASTRO da carteira, nunca calculada; independe de
+    # `n` (uma carteira sem trade nenhum ainda mostra sua meta cadastrada).
+    risco_retorno_minimo = None
+    if linha_carteira is not None:
+        valor_rr = linha_carteira.get("risco_retorno_minimo")
+        risco_retorno_minimo = float(valor_rr) if pd.notna(valor_rr) else None
 
     vazio = {
         "num_operacoes": 0, "saldo_total": 0.0, "max_gain": 0.0, "max_loss": 0.0,
@@ -2222,6 +2825,11 @@ def calcular_estatisticas(
         "drawdown_maximo_reais": 0.0, "fator_recuperacao": None,
         "evolucao_data": [], "evolucao_saldo_acumulado": [],
         "moeda": moeda,
+        "saldo_usd_nativo": saldo_usd_nativo, "saldo_brl_nativo": saldo_brl_nativo,
+        "tem_usd_nativo": tem_usd_nativo,
+        "media_r_win": None, "media_r_loss": None, "risco_retorno_minimo": risco_retorno_minimo,
+        "n_saida_antecipada": 0, "pct_saida_antecipada": 0.0,
+        "media_pct_alvo_capturado": None, "media_pct_stop_evitado": None,
     }
     if n == 0:
         return vazio
@@ -2243,7 +2851,31 @@ def calcular_estatisticas(
     soma_ganhos = float(vencedoras[col_valor].sum()) if n_win else 0.0
     soma_perdas = float(perdedoras[col_valor].sum()) if n_loss else 0.0
     profit_factor = abs(soma_ganhos / soma_perdas) if soma_perdas else None
+
+    # Item C do pacote de vitórias rápidas vs. KTrader (2026-08-21) — R
+    # EXECUTADO real (não digitado, calculado de `resultado_pontos`/
+    # `stop_pontos` via `r_multiple_trade`), separado por vitória/derrota
+    # igual ao "RR Win"/"RR Loss" da KTrader. `.dropna()` explícito, nunca
+    # 0 — falta stop_pontos em ~30% da base (ver docstring de
+    # `r_multiple_trade`), tratar como 0 derrubaria a média artificialmente.
+    r_vencedoras = vencedoras.apply(r_multiple_trade, axis=1).dropna() if n_win else pd.Series(dtype=float)
+    r_perdedoras = perdedoras.apply(r_multiple_trade, axis=1).dropna() if n_loss else pd.Series(dtype=float)
+    media_r_win = float(r_vencedoras.mean()) if len(r_vencedoras) else None
+    media_r_loss = float(r_perdedoras.mean()) if len(r_perdedoras) else None
     expectativa = taxa_acerto * media_ganho + (1 - taxa_acerto) * media_perda
+
+    # Item G da Fase 2 vs. KTrader (2026-08-24) — "Abortou o Plano": saída
+    # manual (não bateu stop/alvo, não foi breakeven), medida por resultado
+    # real, não por checklist de processo (ver `avaliou_saida_antecipada`).
+    # Filtro explícito (não `.dropna()`) — a Series é de dict|None, evita
+    # depender de como `isna()` trataria objetos não-escalares.
+    saidas_antecipadas = [d for d in reais.apply(avaliou_saida_antecipada, axis=1) if d is not None]
+    n_saida_antecipada = len(saidas_antecipadas)
+    pct_saida_antecipada = (n_saida_antecipada / n) if n else 0.0
+    pcts_a_favor = [d["pct_capturado"] for d in saidas_antecipadas if d["a_favor"]]
+    pcts_contra = [d["pct_capturado"] for d in saidas_antecipadas if not d["a_favor"]]
+    media_pct_alvo_capturado = float(pd.Series(pcts_a_favor).mean()) if pcts_a_favor else None
+    media_pct_stop_evitado = float(pd.Series(pcts_contra).mean()) if pcts_contra else None
 
     sinais = saldo.apply(lambda v: 1 if v > 0 else (-1 if v < 0 else 0))
 
@@ -2311,6 +2943,12 @@ def calcular_estatisticas(
         "evolucao_data": evolucao["data_op"].astype(str).tolist(),
         "evolucao_saldo_acumulado": evolucao["saldo_acumulado"].tolist(),
         "moeda": moeda,
+        "saldo_usd_nativo": saldo_usd_nativo, "saldo_brl_nativo": saldo_brl_nativo,
+        "tem_usd_nativo": tem_usd_nativo,
+        "media_r_win": media_r_win, "media_r_loss": media_r_loss,
+        "risco_retorno_minimo": risco_retorno_minimo,
+        "n_saida_antecipada": n_saida_antecipada, "pct_saida_antecipada": pct_saida_antecipada,
+        "media_pct_alvo_capturado": media_pct_alvo_capturado, "media_pct_stop_evitado": media_pct_stop_evitado,
     }
 
 
@@ -2349,7 +2987,8 @@ def _tags_para_pontuar() -> list[str]:
     return ativas
 
 
-def calcular_score_confiabilidade(df: pd.DataFrame | None = None, min_amostra: int = SCORE_MIN_AMOSTRA) -> dict:
+def calcular_score_confiabilidade(df: pd.DataFrame | None = None, min_amostra: int = SCORE_MIN_AMOSTRA,
+                                   incluir_simulados: bool = False) -> dict:
     """
     Score de Confiabilidade 0-100 por `estrategia_tags` (não por conta
     inteira, como o Zella Score original que inspirou isso — ver
@@ -2365,10 +3004,17 @@ def calcular_score_confiabilidade(df: pd.DataFrame | None = None, min_amostra: i
     NÃO inclui "disciplina/aderência a regras" (6º componente do Zella
     Score original) — não há Playbook/regra formal cadastrada ainda,
     fabricar esse componente sem dado real seria pior que omiti-lo.
-    """
+
+    Por padrão (`incluir_simulados=False`) só conta trades REAIS — nunca
+    contou simulado antes disso ser configurável (2026-08-21, pedido do
+    Jesué: "verifique se está contabilizando todos os trades... coloque
+    um toggle"). `incluir_simulados=True` inclui real+simulado JUNTOS no
+    mesmo cálculo (mais amostra, não uma troca de grupo como o toggle
+    "Modo Simulador" do resto do app — ver docstring de `calcular_
+    estatisticas`)."""
     if df is None:
         df = listar_trades()
-    reais = df[~df["is_simulated"].astype(bool)].copy()
+    reais = df.copy() if incluir_simulados else df[~df["is_simulated"].astype(bool)].copy()
     reais = reais.sort_values("data_op")
     tags_explodidas = reais.explode("estrategia_tags")
     tags_explodidas = tags_explodidas[tags_explodidas["estrategia_tags"].notna()]
@@ -2429,7 +3075,8 @@ def calcular_score_confiabilidade(df: pd.DataFrame | None = None, min_amostra: i
 
 
 def detalhe_dias_calendario(df: pd.DataFrame | None = None, ano: int | None = None,
-                             mes: int | None = None, ativo: str | None = None) -> dict:
+                             mes: int | None = None, ativos: list[str] | None = None,
+                             is_simulated: bool = False, id_carteira: int | None = None) -> dict:
     """Detalhe por dia pro calendário configurável (item F, fase 4,
     `spec_redesenho_tradezella.md`) — além do saldo que `calcular_estatisticas
     ()['por_dia']` já dá, calcula R-multiple médio do dia, taxa de acerto do
@@ -2437,12 +3084,25 @@ def detalhe_dias_calendario(df: pd.DataFrame | None = None, ano: int | None = No
     do dia. `ano`/`mes` filtram igual a `calcular_estatisticas`.
 
     Retorna `{'YYYY-MM-DD': {'n', 'saldo', 'taxa_acerto', 'r_multiple_medio',
-    'pontos_total'}}`. `r_multiple_medio` é `None` quando NENHUM trade do dia
-    tem `stop_pontos` utilizável (ver `r_multiple_trade`) — não confundir com
-    0.0 (que seria um dia real de R-multiple médio zero)."""
+    'pontos_dia'}}`. `r_multiple_medio` é `None` quando NENHUM trade do dia
+    tem `stop_pontos` utilizável (ver `r_multiple_trade`) — não confundir
+    com 0.0 (que seria um dia real de R-multiple médio zero).
+
+    Bug real 2026-08-06 (reportado com print do Calendário, 2 rodadas):
+    1ª rodada corrigiu uma soma ÚNICA e sem sentido de `resultado_pontos`
+    do dia inteiro (WIN/WDO/BIT contam em PONTOS, XAUUSD/EURUSD em PIPS,
+    ver `cfg.UNIDADE_PONTUACAO_ATIVO`) agrupando por unidade. Pedido do
+    Jesué na 2ª rodada foi além: "quando tem vários ativos não mostre pts
+    nem pips" — mesmo 2 ativos DA MESMA unidade (ex: WIN+WDO, ambos "pts")
+    não são comparáveis entre si (10pts de WDO != 10pts de WIN, valores de
+    ponto diferentes) — só faz sentido mostrar uma pontuação do dia quando
+    o dia INTEIRO é 1 único ativo. `pontos_dia` é `None` quando o dia tem
+    2+ ativos distintos; senão `{'ativo', 'unidade', 'total'}` do ativo
+    único daquele dia. `is_simulated` — mesma convenção de
+    `calcular_estatisticas`."""
     if df is None:
         df = listar_trades()
-    reais = df[~df["is_simulated"].astype(bool)].copy()
+    reais = df[df["is_simulated"].astype(bool) == is_simulated].copy()
 
     if ano is not None or mes is not None:
         data_op_dt = pd.to_datetime(reais["data_op"], errors="coerce")
@@ -2453,8 +3113,20 @@ def detalhe_dias_calendario(df: pd.DataFrame | None = None, ano: int | None = No
             mascara &= data_op_dt.dt.month == mes
         reais = reais[mascara]
 
-    if ativo:
-        reais = reais[reais["ativo"] == ativo]
+    if ativos:
+        reais = reais[reais["ativo"].isin(ativos)]
+
+    # Mesmo fix de `calcular_estatisticas` (2026-08-23, ver docstring de
+    # `contas_ativos.id_conta_por_login`) — exclui só trade com origem
+    # CONHECIDA e de OUTRA conta, nunca um com origem desconhecida.
+    if id_carteira is not None and "id_conta_origem" in reais.columns:
+        carteiras_df = contas_ativos.listar_carteiras(somente_ativas=False)
+        candidatas = carteiras_df[carteiras_df["id"] == id_carteira]
+        if not candidatas.empty:
+            conta_id_carteira = candidatas.iloc[0].get("conta_id")
+            if pd.notna(conta_id_carteira):
+                mask_outra_conta = reais["id_conta_origem"].notna() & (reais["id_conta_origem"] != conta_id_carteira)
+                reais = reais[~mask_outra_conta]
 
     if reais.empty:
         return {}
@@ -2466,13 +3138,89 @@ def detalhe_dias_calendario(df: pd.DataFrame | None = None, ano: int | None = No
         n_win = int((saldo > 0).sum())
         r_multiples_validos = [r for r in (r_multiple_trade(row) for _, row in grupo.iterrows())
                                 if r is not None]
+        ativos_no_dia = grupo["ativo"].unique()
+        if len(ativos_no_dia) == 1:
+            ativo_unico = ativos_no_dia[0]
+            pontos_dia = {
+                "ativo": ativo_unico,
+                "unidade": cfg.UNIDADE_PONTUACAO_ATIVO.get(ativo_unico, "pts"),
+                "total": float(grupo["resultado_pontos"].fillna(0).astype(float).sum()),
+            }
+        else:
+            pontos_dia = None
+
         resultado[str(data_iso)] = {
             "n": n,
             "saldo": float(saldo.sum()),
             "taxa_acerto": n_win / n if n else 0.0,
             "r_multiple_medio": (sum(r_multiples_validos) / len(r_multiples_validos)
                                   if r_multiples_validos else None),
-            "pontos_total": float(grupo["resultado_pontos"].fillna(0).astype(float).sum()),
+            "pontos_dia": pontos_dia,
+        }
+    return resultado
+
+
+def pontuacao_por_ativo(df: pd.DataFrame | None = None, ano: int | None = None,
+                         mes: int | None = None, ativos: list[str] | None = None,
+                         is_simulated: bool = False, id_carteira: int | None = None) -> dict:
+    """Total de pontos/pips por ativo no período/filtro dado — pedido do
+    Jesué 2026-08-06, na sequência do bug de `detalhe_dias_calendario`
+    (calendário nunca soma pts com pips, nem entre ativos diferentes da
+    MESMA unidade): "mostre a pontuação de cada ativo em um novo bloco".
+
+    Cada ativo é uma linha PRÓPRIA, nunca combinada com outro — a mesma
+    razão de `detalhe_dias_calendario['pontos_dia']` ser `None` quando o
+    dia tem 2+ ativos (10pts de WDO != 10pts de WIN, e WIN/WDO contam em
+    pontos enquanto XAUUSD/EURUSD contam em pips, ver `cfg.
+    UNIDADE_PONTUACAO_ATIVO`). Aqui não há esse problema por construção —
+    o agrupamento já É por ativo.
+
+    `df` (opcional) permite passar uma base JÁ filtrada por outros
+    critérios (ex: `diario_app_classico.py::atualizar_historico` já filtra
+    por ativo/janela/estratégia/data antes de chamar) — mesmo padrão de
+    `df`/`ano`/`mes`/`ativos` que `calcular_estatisticas`/`detalhe_dias_
+    calendario` já usam; `ano`/`mes`/`ativos` só se aplicam quando `df`
+    não é passado.
+
+    Retorna `{ativo: {'unidade', 'total', 'n', 'media'}}`."""
+    if df is None:
+        df = listar_trades()
+        reais = df[df["is_simulated"].astype(bool) == is_simulated].copy()
+        if ano is not None or mes is not None:
+            data_op_dt = pd.to_datetime(reais["data_op"], errors="coerce")
+            mascara = pd.Series(True, index=reais.index)
+            if ano is not None:
+                mascara &= data_op_dt.dt.year == ano
+            if mes is not None:
+                mascara &= data_op_dt.dt.month == mes
+            reais = reais[mascara]
+        if ativos:
+            reais = reais[reais["ativo"].isin(ativos)]
+        # Mesmo fix de `calcular_estatisticas` (2026-08-23, ver docstring
+        # de `contas_ativos.id_conta_por_login`).
+        if id_carteira is not None and "id_conta_origem" in reais.columns:
+            carteiras_df = contas_ativos.listar_carteiras(somente_ativas=False)
+            candidatas = carteiras_df[carteiras_df["id"] == id_carteira]
+            if not candidatas.empty:
+                conta_id_carteira = candidatas.iloc[0].get("conta_id")
+                if pd.notna(conta_id_carteira):
+                    mask_outra_conta = reais["id_conta_origem"].notna() & (reais["id_conta_origem"] != conta_id_carteira)
+                    reais = reais[~mask_outra_conta]
+    else:
+        reais = df[df["is_simulated"].astype(bool) == is_simulated].copy()
+
+    if reais.empty:
+        return {}
+
+    resultado = {}
+    for ativo, grupo in reais.groupby("ativo"):
+        pontos = grupo["resultado_pontos"].fillna(0).astype(float)
+        n = len(grupo)
+        resultado[ativo] = {
+            "unidade": cfg.UNIDADE_PONTUACAO_ATIVO.get(ativo, "pts"),
+            "total": float(pontos.sum()),
+            "n": n,
+            "media": float(pontos.mean()) if n else 0.0,
         }
     return resultado
 
@@ -2555,6 +3303,153 @@ def analise_estrategia(df: pd.DataFrame | None = None, min_amostra: int = ANALIS
         "vencedora": vencedora,
         "perdedora": perdedora,
     }
+
+
+# Amostra mínima pro breakdown de sentimento por tag emocional (Item B do
+# pacote de vitórias rápidas vs. KTrader, 2026-08-21) — mesmo valor e mesmo
+# raciocínio de ANALISE_ESTRATEGIA_MIN_AMOSTRA acima (evita "100% de acerto"
+# baseado em 1 trade isolado).
+ANALISE_TAGS_EMOCIONAIS_MIN_AMOSTRA = 3
+
+
+def analise_tags_emocionais(df: pd.DataFrame | None = None,
+                             min_amostra: int = ANALISE_TAGS_EMOCIONAIS_MIN_AMOSTRA) -> dict:
+    """
+    Taxa de acerto e resultado por tag emocional (Item B do pacote de
+    vitórias rápidas vs. KTrader, 2026-08-21 — a KTrader chama isso de
+    "Sentimento" no dashboard: quais emoções te fazem ganhar/perder).
+
+    Mesmo padrão explode+groupby de `analise_estrategia`: só entra no
+    resultado quem tem pelo menos `min_amostra` trades naquela tag — uma
+    tag com 1 trade e 100% de acerto seria ruído, não insight.
+    """
+    if df is None:
+        df = listar_trades()
+    reais = df[~df["is_simulated"].astype(bool)].copy()
+    explodido = reais.explode("tags_emocionais")
+    explodido = explodido[explodido["tags_emocionais"].notna()]
+    if explodido.empty:
+        return {}
+
+    mapa_nomes = {str(r["slug"]): r["nome"] for _, r in listar_tags_emocionais(somente_ativas=False).iterrows()}
+    resultado = {}
+    for tag, grupo in explodido.groupby("tags_emocionais"):
+        n = len(grupo)
+        if n < min_amostra:
+            continue
+        saldo = grupo["saldo_operacao_reais"].astype(float)
+        n_win = int((saldo > 0).sum())
+        resultado[str(tag)] = {
+            "nome": mapa_nomes.get(str(tag), str(tag)),
+            "n": n,
+            "n_win": n_win,
+            "taxa_acerto": n_win / n,
+            "saldo_total": float(saldo.sum()),
+            "saldo_medio": float(saldo.mean()),
+        }
+    return resultado
+
+
+def analise_por_sessao(df: pd.DataFrame | None = None,
+                        min_amostra: int = ANALISE_TAGS_EMOCIONAIS_MIN_AMOSTRA) -> dict:
+    """
+    Taxa de acerto e resultado por Sessão de mercado (Ásia/Londres/NY/etc —
+    Item E da Fase 2 vs. KTrader, 2026-08-24). Distinto de "Janela" (recorte
+    tático B3, `por_janela` em `calcular_estatisticas`) — Sessão é o
+    catálogo internacional (`listar_sessoes`), cadastrado pelo Jesué via UI
+    (aba Estratégias). Fica vazio por padrão de propósito (ver comentário
+    em `_JANELAS_SEED_ATIVOS` acima) — não é a este código inventar
+    horário de sessão por ele, então sem sessão cadastrada devolve `{}`
+    (a UI orienta a cadastrar, isso não é um erro).
+    """
+    sessoes = listar_sessoes(somente_ativas=True)
+    if sessoes.empty:
+        return {}
+    if df is None:
+        df = listar_trades()
+    reais = df[~df["is_simulated"].astype(bool)].copy()
+    if reais.empty:
+        return {}
+    # Catálogo resolvido UMA vez por ativo distinto, não por trade
+    # (2026-08-25): `resolver_janela_sessao` relê os DOIS catálogos do disco
+    # a cada chamada — com 287 trades isso eram 574 leituras e ~2.000 ms,
+    # o maior custo isolado do startup do dashboard. Aqui só a Sessão
+    # interessa (a Janela é outro recorte, vive em `calcular_estatisticas`),
+    # e ativos distintos são meia dúzia.
+    faixas_por_ativo: dict[str, list] = {}
+
+    def _sessao_do_trade(row):
+        momento = row["datetime_entrada"]
+        if momento is None or pd.isna(momento):
+            return None
+        ativo = row["ativo"]
+        if ativo not in faixas_por_ativo:
+            faixas_por_ativo[ativo] = _faixas_horarias(listar_sessoes(ativo=ativo))
+        return _match_faixa(faixas_por_ativo[ativo], pd.Timestamp(momento).time())
+
+    reais["_sessao_slug"] = reais.apply(_sessao_do_trade, axis=1)
+    reais = reais[reais["_sessao_slug"].notna()]
+    if reais.empty:
+        return {}
+
+    mapa_nomes = {str(r["slug"]): r["nome"] for _, r in listar_sessoes(somente_ativas=False).iterrows()}
+    resultado = {}
+    for slug, grupo in reais.groupby("_sessao_slug"):
+        n = len(grupo)
+        if n < min_amostra:
+            continue
+        saldo = grupo["saldo_operacao_reais"].astype(float)
+        n_win = int((saldo > 0).sum())
+        resultado[str(slug)] = {
+            "nome": mapa_nomes.get(str(slug), str(slug)),
+            "n": n,
+            "n_win": n_win,
+            "taxa_acerto": n_win / n,
+            "saldo_total": float(saldo.sum()),
+            "saldo_medio": float(saldo.mean()),
+        }
+    return resultado
+
+
+def analise_tags_erros(df: pd.DataFrame | None = None,
+                        min_amostra: int = ANALISE_TAGS_EMOCIONAIS_MIN_AMOSTRA) -> dict:
+    """
+    Ranking de "Erros Técnicos" por frequência e custo (Item F da Fase 2
+    vs. KTrader, 2026-08-24) — reaproveita o catálogo único Setup/Erro
+    (`tags_setup_erro`), filtrado às tags com `tipo` in ('erro','ambos').
+    Evita 2ª fonte de verdade quase idêntica a `por_tags_setup_erro`
+    (mesmo cuidado do Item C, que evitou duplicar R executado).
+
+    Ordenado por `n` desc de propósito — o objetivo é achar o erro mais
+    RECORRENTE pra revisar primeiro, não o "pior" em taxa de acerto (um
+    erro raro que sempre dá certo por sorte não é prioridade de revisão).
+    """
+    catalogo = listar_tags_setup_erro(somente_ativas=False)
+    slugs_erro = set(catalogo[catalogo["tipo"].isin(["erro", "ambos"])]["slug"].astype(str))
+    if not slugs_erro:
+        return {}
+    if df is None:
+        df = listar_trades()
+    reais = df[~df["is_simulated"].astype(bool)].copy()
+    explodido = reais.explode("tags_setup_erro")
+    explodido = explodido[explodido["tags_setup_erro"].isin(slugs_erro)]
+    if explodido.empty:
+        return {}
+
+    mapa_nomes = {str(r["slug"]): r["nome"] for _, r in catalogo.iterrows()}
+    resultado = {}
+    for tag, grupo in explodido.groupby("tags_setup_erro"):
+        n = len(grupo)
+        if n < min_amostra:
+            continue
+        saldo = grupo["saldo_operacao_reais"].astype(float)
+        resultado[str(tag)] = {
+            "nome": mapa_nomes.get(str(tag), str(tag)),
+            "n": n,
+            "saldo_total": float(saldo.sum()),
+            "saldo_medio": float(saldo.mean()),
+        }
+    return dict(sorted(resultado.items(), key=lambda kv: -kv[1]["n"]))
 
 
 def detalhe_estrategia(tag: str, df: pd.DataFrame | None = None) -> dict:
@@ -2709,6 +3604,20 @@ def status_do_dia(data=None, df: pd.DataFrame | None = None) -> dict:
     saldo = float(do_dia["saldo_operacao_reais"].fillna(0).sum()) if n else 0.0
     stops = int((do_dia["tipo_saida"] == TIPO_SAIDA_STOP).sum()) if n else 0
 
+    # Teto por ativo (2026-08-06, corrigido 2026-08-07 — pedido do Jesué:
+    # deixou de SUBSTITUIR `limite_trades_dia` e virou uma checagem
+    # INDEPENDENTE, checada junto — "serão duas coisas diferentes, o
+    # limite de trade do ativo e o limite geral"). `limite_trades_dia`
+    # continua contando TODOS os ativos somados, como sempre contou.
+    limite_por_ativo = checklist.get("limite_trades_por_ativo") if checklist else None
+    limite_por_ativo = limite_por_ativo if isinstance(limite_por_ativo, dict) else {}
+    contagem_por_ativo = do_dia["ativo"].value_counts().to_dict() if n else {}
+    ativos_estourados = [
+        (ativo, contagem_por_ativo.get(ativo, 0), int(teto))
+        for ativo, teto in limite_por_ativo.items()
+        if teto and contagem_por_ativo.get(ativo, 0) >= teto
+    ]
+
     # Meta de prejuízo tem peso MÁXIMO — "isso sim é motivo de alerta
     # máximo, tem mais peso do que o número de trades no dia" (palavras do
     # Jesué): sobrepõe o `estado` calculado por contagem, e o motivo lidera
@@ -2718,7 +3627,7 @@ def status_do_dia(data=None, df: pd.DataFrame | None = None) -> dict:
 
     if prejuizo_estourado or n >= limite_critico or stops >= limite_stops:
         estado = "critico"
-    elif n >= limite_trades_dia:
+    elif n >= limite_trades_dia or ativos_estourados:
         estado = "atencao"
     else:
         estado = "livre"
@@ -2740,6 +3649,8 @@ def status_do_dia(data=None, df: pd.DataFrame | None = None) -> dict:
         motivos.append(
             f"Limite de {limite_trades_dia} operações/dia (definido no seu plano) atingido."
         )
+    for ativo, contagem, teto in ativos_estourados:
+        motivos.append(f"{contagem} operações em {ativo} hoje — seu limite por ativo pra {ativo} é {teto}.")
 
     # Conquista: meta de ganho batida é positiva, nunca um "motivo" de
     # alerta — só registrada pra consulta futura (gamificação), sem afetar
@@ -2763,6 +3674,127 @@ def status_do_dia(data=None, df: pd.DataFrame | None = None) -> dict:
         "meta_ganho_dia": meta_ganho,
         "prejuizo_estourado": prejuizo_estourado,
         "ganho_batido": ganho_batido,
+        "ativos_estourados": ativos_estourados,
+    }
+
+
+def avaliar_alerta_conta(id_conta: int) -> dict | None:
+    """
+    Alertas de limite de mesa proprietária (Item I da Fase 2 vs. KTrader,
+    2026-08-24) — lê `contas_ativos.regras_prop_firm`, até aqui puro
+    cadastro sem nenhum motor consumindo. `None` quando a conta não tem
+    `regras_prop_firm` preenchido (a maioria hoje) — a UI simplesmente não
+    mostra o bloco, isso não é um erro.
+
+    Cada `*_pct` devolvido é `valor_atual / limite` (>=1.0 = estourou),
+    mesma convenção nos 3 — `None` quando aquele limite específico não está
+    cadastrado (nem toda mesa define os 3).
+
+    "Consistência": regra citada no material fonte mas sem definição
+    detalhada — adotada a leitura padrão de mesa proprietária (a mesma que
+    o nome da chave já cadastrada `percentual_consistencia` sugere):
+    nenhum dia isolado do período pode responder por mais que X% do lucro
+    TOTAL do período, pra evitar que 1 dia de sorte carregue a aprovação.
+
+    Drawdown/saldo são calculados sobre TODO o histórico de trades da
+    conta (via `ativos` das Carteiras vinculadas) — não escopado a "desde o
+    início da avaliação/financiamento" (a conta não guarda essa data hoje).
+    """
+    contas = contas_ativos.listar_contas(somente_ativas=False)
+    linha = contas[contas["id"] == id_conta]
+    if linha.empty:
+        return None
+    regras = linha.iloc[0].get("regras_prop_firm")
+    if not isinstance(regras, dict) or not regras:
+        return None
+
+    carteiras = contas_ativos.listar_carteiras(somente_ativas=False, conta_id=id_conta)
+    ativos_da_conta = sorted({a for lista in carteiras["ativos"] for a in (lista or [])}) if not carteiras.empty else []
+
+    stats = calcular_estatisticas(ativos=ativos_da_conta or None)
+    drawdown_maximo_reais = stats["drawdown_maximo_reais"]
+
+    df_trades = listar_trades(is_simulated=False)
+    if ativos_da_conta:
+        df_trades = df_trades[df_trades["ativo"].isin(ativos_da_conta)]
+
+    hoje = date.today()
+    datas = df_trades["data_op"].apply(lambda d: pd.Timestamp(d).date() if d is not None else None)
+    df_hoje = df_trades[datas == hoje]
+    stats_hoje = calcular_estatisticas(df=df_hoje, ativos=ativos_da_conta or None) if not df_hoje.empty else None
+    saldo_hoje = stats_hoje["saldo_total"] if stats_hoje else 0.0
+
+    if df_trades.empty:
+        saldo_por_dia = pd.Series(dtype=float)
+    else:
+        saldo_por_dia = df_trades.groupby("data_op")["saldo_operacao_reais"].sum()
+    saldo_total_periodo = float(saldo_por_dia.sum()) if len(saldo_por_dia) else 0.0
+    positivos = saldo_por_dia[saldo_por_dia > 0]
+    maior_dia_positivo = float(positivos.max()) if len(positivos) else 0.0
+
+    valor_drawdown_maximo = regras.get("valor_drawdown_maximo")
+    limite_perda_diaria = regras.get("limite_perda_diaria")
+    percentual_consistencia = regras.get("percentual_consistencia")
+
+    drawdown_pct = (abs(drawdown_maximo_reais) / float(valor_drawdown_maximo)) if valor_drawdown_maximo else None
+    daily_loss_pct = None
+    if limite_perda_diaria:
+        daily_loss_pct = (abs(saldo_hoje) / float(limite_perda_diaria)) if saldo_hoje < 0 else 0.0
+    consistencia_pct = None
+    if percentual_consistencia and saldo_total_periodo > 0:
+        consistencia_pct = (maior_dia_positivo / saldo_total_periodo) / (float(percentual_consistencia) / 100)
+
+    return {
+        "moeda": stats.get("moeda", "BRL"),
+        "tipo_drawdown": regras.get("tipo_drawdown"),
+        "drawdown_maximo_reais": drawdown_maximo_reais,
+        "valor_drawdown_maximo": valor_drawdown_maximo,
+        "drawdown_pct": drawdown_pct,
+        "saldo_hoje": saldo_hoje,
+        "limite_perda_diaria": limite_perda_diaria,
+        "daily_loss_pct": daily_loss_pct,
+        "percentual_consistencia": percentual_consistencia,
+        "consistencia_pct": consistencia_pct,
+    }
+
+
+def status_da_semana(data_ref=None, df: pd.DataFrame | None = None) -> dict:
+    """Mesma ideia de `status_do_dia`, mas pra semana (domingo-a-sábado,
+    mesma convenção de `_intervalo_ultima_semana` em diario_app_classico.py)
+    — metas semanais são independentes das diárias (2026-08-07, pedido do
+    Jesué). Só cobre saldo/metas por ora, sem limite de operações/semana
+    (não pedido) — mesma filosofia de aviso não-bloqueante do guarda-corpo
+    diário."""
+    ref = pd.Timestamp(data_ref).date() if data_ref is not None else date.today()
+    inicio_semana = ref - timedelta(days=(ref.weekday() + 1) % 7)
+    fim_semana = inicio_semana + timedelta(days=6)
+    if df is None:
+        df = listar_trades(is_simulated=False)
+    if df.empty:
+        da_semana = df
+    else:
+        datas = df["data_op"].apply(lambda d: pd.Timestamp(d).date() if d is not None else None)
+        da_semana = df[(datas >= inicio_semana) & (datas <= fim_semana)]
+
+    checklist = obter_checklist_pretrade()
+    def _meta(chave):
+        valor = checklist.get(chave) if checklist else None
+        return float(valor) if valor is not None and not (isinstance(valor, float) and pd.isna(valor)) else None
+    meta_prejuizo = _meta("meta_prejuizo_semanal")
+    meta_ganho = _meta("meta_ganho_semanal")
+
+    n = len(da_semana)
+    saldo = float(da_semana["saldo_operacao_reais"].fillna(0).sum()) if n else 0.0
+    prejuizo_estourado = meta_prejuizo is not None and saldo <= -meta_prejuizo
+    ganho_batido = meta_ganho is not None and saldo >= meta_ganho
+    if ganho_batido:
+        registrar_conquista_dia(ref, "meta_ganho_semanal", valor_referencia=saldo)
+
+    return {
+        "inicio": str(inicio_semana), "fim": str(fim_semana),
+        "n_trades": n, "saldo": saldo,
+        "meta_prejuizo_semanal": meta_prejuizo, "meta_ganho_semanal": meta_ganho,
+        "prejuizo_estourado": prejuizo_estourado, "ganho_batido": ganho_batido,
     }
 
 
@@ -2798,7 +3830,7 @@ def avaliar_contexto_operacao(estrategias, ativo=None, janela=None) -> list[dict
     if janela and janela != cfg.DIARIO_JANELA_PREFERIDA:
         avisos.append({
             "nivel": "info",
-            "texto": f"Fora da janela do {cfg.DIARIO_JANELA_PREFERIDA} — prime e tarde "
+            "texto": f"Fora da janela do {cfg.DIARIO_JANELA_PREFERIDA} — pós-abertura e tarde "
                      f"somaram -R$ 259 na amostra, inclusive nos melhores setups.",
         })
     if ativo and ativo != cfg.DIARIO_ATIVO_PREFERIDO and vencedoras:
@@ -2903,7 +3935,33 @@ def montar_resumo_para_mentor_ia(ate_data: date | None = None) -> str:
     return "\n".join(linhas)
 
 
-def _parear_hedge_deals(posicoes: pd.DataFrame) -> pd.DataFrame:
+def _filtrar_por_tipo_execucao(df_posicoes: pd.DataFrame, tipo_execucao: str) -> pd.DataFrame:
+    """Gerenciamento de Contas e Carteiras (2026-08-14) — substitui o
+    filtro hardcoded antigo (`df["conta"].fillna("MT5") == "MT5"`,
+    espalhado em 3 lugares: `_parear_hedge_deals`, `detectar_pares_hedge`,
+    `detectar_scale_in`) por um filtro genérico por `tipo_execucao`
+    (hedging/netting), lido da Conta real via `contas_ativos.
+    resolver_conta_legado`. Isso é o que de fato diferencia MT5 (hedging
+    — stop/alvo abre posição OPOSTA em vez de fechar) de cTrader/
+    NinjaTrader (netting) hoje; MT5 continua sendo a única corretora
+    hedging, então o comportamento observável não muda — mas fica pronto
+    pra qualquer corretora nova sem precisar editar este código de novo.
+
+    A coluna `conta` guarda strings LEGADAS ("MT5"/"cTrader"/
+    "NinjaTrader"/None), não o id da Conta — resolve cada valor distinto
+    1x (poucos valores, nunca 1 por linha) via `resolver_conta_legado`."""
+    if "conta" not in df_posicoes.columns:
+        return df_posicoes
+    valores_legado = df_posicoes["conta"].fillna("MT5").unique()
+    mapa_tipo_execucao = {
+        v: contas_ativos.tipo_execucao_da_conta(contas_ativos.resolver_conta_legado(v))
+        for v in valores_legado
+    }
+    mascara = df_posicoes["conta"].fillna("MT5").map(mapa_tipo_execucao) == tipo_execucao
+    return df_posicoes[mascara]
+
+
+def _parear_hedge_deals(posicoes: pd.DataFrame, conta_alvo: str | None = None) -> pd.DataFrame:
     """
     Funde pares de posições opostas (long+short, mesmo `raiz_contrato` e
     mesmo `volume`) que vieram de `mt5_loader.agrupar_posicoes` SEM perna
@@ -2922,6 +3980,20 @@ def _parear_hedge_deals(posicoes: pd.DataFrame) -> pd.DataFrame:
     impossível pra day trade real, confirmou o diagnóstico antes de mexer
     no código). Posições que JÁ têm perna OUT própria (`preco_saida`
     preenchido, profit_total real vindo do MT5) não são tocadas aqui.
+
+    `conta_alvo` (2ª conta MT5 — "Conta 2", 2026-08-18) — quando
+    informado, filtra `posicoes["conta"] == conta_alvo` diretamente,
+    IGNORANDO o filtro por `tipo_execucao` abaixo. Quando `None` (todo
+    call-site hoje, ~10 pontos espalhados por `diario_trade.py`/
+    `diario_app_classico.py` que NUNCA escoparam por conta porque só
+    existiu 1 conta hedging na vida do sistema), e mais de 1 conta hedging
+    estiver presente no df (MT5 real + `CONTA_MT5_CONTA2`, por exemplo),
+    esta função se auto-protege:
+    resolve cada conta ISOLADAMENTE (recursão com `conta_alvo` explícito) e
+    funde os resultados — nunca casa uma perna REAL com uma perna do
+    SIMULADOR como se fossem o mesmo hedge, sem precisar tocar em nenhum
+    call-site existente. Com exatamente 1 conta hedging presente (hoje),
+    comportamento idêntico ao anterior a esta mudança.
     """
     if posicoes.empty:
         return posicoes
@@ -2931,7 +4003,24 @@ def _parear_hedge_deals(posicoes: pd.DataFrame) -> pd.DataFrame:
     # fica aqui só pra não formar par por engano se esta função um dia
     # passar a receber deals de outra conta.
     if "conta" in posicoes.columns:
-        posicoes = posicoes[posicoes["conta"] == "MT5"]
+        if conta_alvo is not None:
+            posicoes = posicoes[posicoes["conta"].fillna("MT5") == conta_alvo]
+        else:
+            # Gerenciamento de Contas e Carteiras (2026-08-14) — antes
+            # `.fillna("MT5") == "MT5"`, agora filtra por `tipo_execucao ==
+            # "hedging"` de verdade (ver `_filtrar_por_tipo_execucao`).
+            posicoes = _filtrar_por_tipo_execucao(posicoes, contas_ativos.TIPO_EXECUCAO_HEDGING)
+            if not posicoes.empty:
+                contas_presentes = posicoes["conta"].fillna("MT5").unique()
+                if len(contas_presentes) > 1:
+                    partes = [
+                        _parear_hedge_deals(
+                            posicoes[posicoes["conta"].fillna("MT5") == c], conta_alvo=c
+                        )
+                        for c in contas_presentes
+                    ]
+                    partes = [p for p in partes if not p.empty]
+                    return pd.concat(partes, ignore_index=True) if partes else posicoes.iloc[0:0]
         if posicoes.empty:
             return posicoes
     orfas = posicoes[posicoes["preco_saida"].isna()].copy()
@@ -2983,7 +4072,16 @@ def _parear_hedge_deals(posicoes: pd.DataFrame) -> pd.DataFrame:
                 entrada, saida, tipo_operacao = venda, compra, "short"
 
             pnl_pts = _pnl_pontos(tipo_operacao, entrada["preco_entrada"], saida["preco_entrada"])
-            valor_ponto = cfg.VALOR_PONTO.get(raiz, 0.0)
+            # contas_ativos.valor_ponto (catalogo real) em vez de
+            # cfg.VALOR_PONTO cru (2026-08-15) — mas ainda com fallback
+            # 0.0 aqui, de propósito: `profit_total` desta função alimenta
+            # aritmética SEM guarda de None mais abaixo em
+            # `reconciliar_com_mt5` (linha ~3617,~3621) — None quebraria
+            # essa ferramenta de auditoria com TypeError. Ativo sem
+            # valor_ponto cadastrado ainda aparece como pendente_revisao
+            # na origem (sincronizar_posicoes_abertas), este ponto é só
+            # reconciliação histórica secundária.
+            valor_ponto = contas_ativos.valor_ponto(raiz) or 0.0
             profit = pnl_pts * valor_ponto * entrada["volume"]
 
             fundidas.append({
@@ -3065,7 +4163,10 @@ def _fundir_pernas_fechadas_espelhadas(fechadas: pd.DataFrame) -> pd.DataFrame:
                 tipo_operacao = "long" if entrada["tipo"] == "compra" else "short"
                 raiz = entrada["raiz_contrato"]
                 pnl_pts = _pnl_pontos(tipo_operacao, entrada["preco_entrada"], entrada["preco_saida"])
-                profit = pnl_pts * cfg.VALOR_PONTO.get(raiz, 0.0) * entrada["volume"]
+                # contas_ativos.valor_ponto (catalogo real), fallback 0.0
+                # de propósito — mesma razão de _parear_hedge_deals acima
+                # (profit_total sem guarda de None em reconciliar_com_mt5).
+                profit = pnl_pts * (contas_ativos.valor_ponto(raiz) or 0.0) * entrada["volume"]
                 fundidas.append({
                     "position_id": entrada["position_id"], "raiz_contrato": raiz,
                     "contrato": entrada["contrato"], "tipo": entrada["tipo"],
@@ -3864,11 +4965,23 @@ STATUS_POSICAO_ABERTA = "aberta"
 STATUS_POSICAO_FECHADA_PENDENTE = "fechada_pendente"
 
 COLUNAS_POSICOES_ABERTAS = [
-    "id_posicao", "ativo", "contrato", "tipo_operacao", "volume",
+    "id_posicao", "conta", "ativo", "contrato", "tipo_operacao", "volume",
     "preco_entrada", "datetime_entrada",
     "preco_atual", "pnl_pontos", "pnl_reais", "sl", "tp",
     "status",
     "preco_saida", "datetime_saida", "pnl_pontos_final", "pnl_reais_final",
+    # PnL líquido em USD do fechamento (Fase 3 cTrader, 2026-08-11) — só
+    # populado pra conta="cTrader" (ativo nativo USD); None sempre pra MT5.
+    # `pnl_reais_final` já é o resultado da conversão via `taxa_wdo_proxima`
+    # a partir deste valor — guardado à parte pra `finalizar_posicao`
+    # também gravar `saldo_operacao_usd` no trade definitivo, igual o
+    # import de extrato já faz.
+    "pnl_usd_final",
+    # Mesma flag/mesma semântica de COLUNAS_DIARIO acima, mas na linha de
+    # rascunho — setada assim que a posição é criada (sincronizar_posicoes_
+    # abertas/sincronizar_posicoes_ctrader), carregada por finalizar_posicao
+    # pra decidir se zera saldo_operacao_reais/usd na hora de fechar.
+    "ativo_pendente_revisao",
     "saida_estimada",
     "notas_cronologicas", "imagens_em_andamento",
     "estrategia_tags_preliminar", "sala_analise_preliminar",
@@ -3881,6 +4994,25 @@ COLUNAS_POSICOES_ABERTAS = [
     # preenchido por trade novo); "Equilíbrio"/"Disciplina" são os 2 novos.
     "emo_equilibrio_preliminar", "emo_disciplina_preliminar",
     "tags_emocionais_preliminar", "sentimento_mercado_preliminar",
+    # Checklist da Estratégia em Posição (2026-08-11, bug real: marcar os
+    # itens e trocar de tela perdia tudo — a UI só guardava o estado num
+    # dcc.Store em memória do browser, nunca gravava no rascunho). Mesmo
+    # trio de campos que o trade finalizado já tem
+    # (checklist_estrategia_slug/marcados/total, ver `_snapshot_playbook_
+    # trade`), só que "_preliminar" — auto-salvo por
+    # `auto_salvar_campos_em_andamento` igual todo campo `ea-*` de Posição.
+    "checklist_estrategia_slug_preliminar", "checklist_estrategia_marcados_preliminar",
+    "checklist_estrategia_total_preliminar",
+    # RECONCILIAÇÃO DE POSIÇÃO ÓRFÃ (2026-08-24) — timestamp do 1º ciclo em
+    # que a CORRETORA confirmou que não há mais posição neste instrumento,
+    # enquanto esta linha ainda está `aberta`. Persistido no parquet DE
+    # PROPÓSITO (não em memória): é justamente a perda de estado em memória
+    # que causou 4 incidentes de "posição travada aberta pra sempre" — ver
+    # `RECONCILIACAO_FLAT_SEGUNDOS` e a docstring de
+    # `sincronizar_posicoes_ninjatrader`. `None` = corretora não confirmou
+    # achatado (posição aberta de verdade, OU leitura falhou/desconhecida —
+    # nunca confundir os dois).
+    "flat_confirmado_desde",
     "criado_em", "atualizado_em",
 ]
 
@@ -3890,6 +5022,23 @@ def _pnl_pontos(tipo_operacao: str, preco_entrada: float, preco_ref: float) -> f
     preço subiu = positivo; short: preço caiu = positivo."""
     bruto = preco_ref - preco_entrada
     return bruto if tipo_operacao == "long" else -bruto
+
+
+def _pnl_pips(tipo_operacao: str, preco_entrada: float, preco_ref: float, ativo: str) -> float:
+    """Mesmo sinal de `_pnl_pontos`, mas em pips (Fase 3 cTrader,
+    2026-08-11) — `resultado_pontos` pra XAUUSD/EURUSD é medido em pips
+    (`config_backtest.TAMANHO_PIP`), não em delta de preço bruto, pra ficar
+    na MESMA escala do trade importado por extrato do mesmo ativo (decisão
+    do Jesué). Ativo sem entrada em `TAMANHO_PIP` cai pro delta bruto
+    (nunca deveria acontecer pra XAUUSD/EURUSD — defensivo)."""
+    bruto = _pnl_pontos(tipo_operacao, preco_entrada, preco_ref)
+    tamanho = cfg.TAMANHO_PIP.get(ativo)
+    # round(): a divisão por um TAMANHO_PIP fracionário (0.01/0.0001) carrega
+    # ruído de ponto flutuante (ex: -311.9999999999891 em vez de -312) — pips
+    # são sempre um número inteiro por convenção (mesma fonte que a
+    # importação de extrato usa), reportado cru na tela do Diário até
+    # 2026-08-11 (bug real, print do Jesué).
+    return round(bruto / tamanho, 5) if tamanho else bruto
 
 
 # Tolerância pra considerar que o preço de saída "bateu" no stop/alvo/entrada
@@ -3955,10 +5104,10 @@ def _para_lista(valor) -> list:
     return list(valor) if hasattr(valor, "__iter__") else []
 
 
-COLUNAS_TICKETS_FINALIZADOS = ["id_posicao", "id_trade", "finalizado_em"]
+COLUNAS_TICKETS_FINALIZADOS = ["id_posicao", "conta", "id_trade", "finalizado_em"]
 
 
-def _marcar_tickets_finalizados(tickets: list[int], id_trade: int) -> None:
+def _marcar_tickets_finalizados(tickets: list[int], id_trade: int, conta: str = "MT5") -> None:
     """Registra que estes tickets MT5 já viraram um trade definitivo
     (`id_trade`) — chamado por `finalizar_posicao`/`finalizar_par_hedge`
     logo após `registrar_trade` ter sucesso. Usado por
@@ -3969,13 +5118,18 @@ def _marcar_tickets_finalizados(tickets: list[int], id_trade: int) -> None:
     segue "aberto" pro MT5 mesmo já finalizado no Diário; sem essa marca,
     o próximo ciclo de sync redescobria o ticket como posição "nova" e
     reabria a pendência, permitindo finalizar o MESMO trade em duplicidade
-    se clicado de novo — bug real, gerou os trades duplicados #154-158)."""
+    se clicado de novo — bug real, gerou os trades duplicados #154-158).
+
+    `conta` (default "MT5", Fase 3 cTrader 2026-08-11) rotula de qual
+    corretora é o `id_posicao` — necessário pra `_tickets_ja_finalizados_
+    por_conta` nunca confundir um ticket MT5 com um id de posição cTrader
+    que colida numericamente."""
     df = persistencia.carregar_tickets_finalizados()
     if df is None:
         df = pd.DataFrame(columns=COLUNAS_TICKETS_FINALIZADOS)
     agora = datetime.now()
     novas = pd.DataFrame(
-        [{"id_posicao": t, "id_trade": id_trade, "finalizado_em": agora} for t in tickets],
+        [{"id_posicao": t, "conta": conta, "id_trade": id_trade, "finalizado_em": agora} for t in tickets],
         columns=COLUNAS_TICKETS_FINALIZADOS,
     )
     df = pd.concat([df, novas], ignore_index=True)
@@ -3987,6 +5141,19 @@ def _tickets_ja_finalizados() -> set[int]:
     if df is None or df.empty:
         return set()
     return set(int(t) for t in df["id_posicao"])
+
+
+def _tickets_ja_finalizados_por_conta() -> set[tuple[str, int]]:
+    """Mesma fonte de `_tickets_ja_finalizados`, mas escopada por conta
+    (Fase 3 cTrader, 2026-08-11) — usada por `finalizar_posicao` pra não
+    confundir um `id_posicao` cTrader com um ticket MT5 que colida
+    numericamente. Aditiva: `_tickets_ja_finalizados` (bare `set[int]`)
+    continua existindo sem mudança pros seus outros 4 chamadores
+    MT5-only (`reconciliar_com_mt5`, `finalizar_par_hedge`)."""
+    df = persistencia.carregar_tickets_finalizados()
+    if df is None or df.empty:
+        return set()
+    return set(zip(df["conta"].fillna("MT5"), (int(t) for t in df["id_posicao"])))
 
 
 COLUNAS_TICKETS_IGNORADOS = ["id_posicao", "motivo", "ignorado_em"]
@@ -4078,6 +5245,16 @@ def sincronizar_posicoes_abertas(df_posicoes_mt5: pd.DataFrame | None) -> pd.Dat
         if df_atual is None:
             df_atual = pd.DataFrame(columns=COLUNAS_POSICOES_ABERTAS)
 
+        # Rescopo por conta (Fase 3 cTrader, 2026-08-11) — esta função só
+        # gerencia posições da conta MT5; linhas de qualquer outra conta
+        # (ex: cTrader, escritas por `sincronizar_posicoes_ctrader`) são
+        # preservadas intactas e devolvidas ao arquivo sem serem tocadas.
+        # `_com_conta_padrao` (persistencia.py) já garante que a coluna
+        # sempre existe na leitura, com "MT5" pra linhas antigas/sem tag.
+        mascara_mt5 = df_atual["conta"].fillna("MT5") == "MT5"
+        df_outras_contas = df_atual[~mascara_mt5]
+        df_atual = df_atual[mascara_mt5]
+
         linhas_por_id = {
             int(linha["id_posicao"]): linha.to_dict() for _, linha in df_atual.iterrows()
         }
@@ -4102,8 +5279,18 @@ def sincronizar_posicoes_abertas(df_posicoes_mt5: pd.DataFrame | None) -> pd.Dat
             for _, pos in df_posicoes_mt5.iterrows():
                 ticket = int(pos["ticket"])
                 pnl_pts = _pnl_pontos(pos["tipo_operacao"], pos["preco_entrada"], pos["preco_atual"])
-                valor_ponto = cfg.VALOR_PONTO.get(pos["ativo"], 0.0)
-                pnl_reais = float(pos["profit"]) if pd.notna(pos["profit"]) else pnl_pts * valor_ponto * pos["volume"]
+                # None (nao 0.0) sem valor_ponto cadastrado — mesmo
+                # tratamento que cTrader ja da a posicao aberta (pnl_reais
+                # so None, nunca estimado errado). So entra nesse fallback
+                # quando o MT5 nao mandou profit (raro; normalmente ja vem
+                # pronto em pos["profit"]).
+                valor_ponto = contas_ativos.valor_ponto(pos["ativo"])
+                if pd.notna(pos["profit"]):
+                    pnl_reais = float(pos["profit"])
+                elif valor_ponto is None:
+                    pnl_reais = None
+                else:
+                    pnl_reais = pnl_pts * valor_ponto * pos["volume"]
 
                 if ticket in linhas_por_id:
                     linha = linhas_por_id[ticket]
@@ -4157,14 +5344,20 @@ def sincronizar_posicoes_abertas(df_posicoes_mt5: pd.DataFrame | None) -> pd.Dat
                     # em duplicidade (bug real 2026-07-16, gerou #154-158).
                     continue
                 else:
+                    # Auto-cadastro de ativo (2026-08-15) — ver
+                    # contas_ativos.garantir_ativo_conhecido. Roda no
+                    # callback Dash (thread normal), nunca dentro de uma
+                    # thread de reactor — lock de arquivo é seguro aqui.
+                    contas_ativos.garantir_ativo_conhecido(pos["ativo"], "MT5")
                     novo = {coluna: None for coluna in COLUNAS_POSICOES_ABERTAS}
                     novo.update({
-                        "id_posicao": ticket, "ativo": pos["ativo"], "contrato": pos["contrato"],
+                        "id_posicao": ticket, "conta": "MT5", "ativo": pos["ativo"], "contrato": pos["contrato"],
                         "tipo_operacao": pos["tipo_operacao"], "volume": pos["volume"],
                         "preco_entrada": pos["preco_entrada"], "datetime_entrada": pos["datetime_entrada"],
                         "preco_atual": pos["preco_atual"], "pnl_pontos": pnl_pts, "pnl_reais": pnl_reais,
                         "sl": pos["sl"], "tp": pos["tp"],
                         "status": STATUS_POSICAO_ABERTA, "saida_estimada": False,
+                        "ativo_pendente_revisao": contas_ativos.ativo_pendente_revisao(pos["ativo"]),
                         "notas_cronologicas": [], "imagens_em_andamento": [],
                         "criado_em": agora, "atualizado_em": agora,
                     })
@@ -4258,11 +5451,593 @@ def sincronizar_posicoes_abertas(df_posicoes_mt5: pd.DataFrame | None) -> pd.Dat
                 linha["atualizado_em"] = agora
 
         df_final = pd.DataFrame(list(linhas_por_id.values()), columns=COLUNAS_POSICOES_ABERTAS)
+        if not df_outras_contas.empty:
+            df_final = pd.concat(
+                [df_final, df_outras_contas[COLUNAS_POSICOES_ABERTAS]], ignore_index=True
+            )
         persistencia.salvar_posicoes_abertas(df_final)
         return df_final
 
 
-def detectar_pares_hedge(df_posicoes: pd.DataFrame) -> list[dict]:
+CONTA_MT5_CONTA2 = "MT5-Conta2"
+
+
+def sincronizar_posicoes_abertas_mt5_conta2(df_posicoes_mt5: pd.DataFrame | None) -> pd.DataFrame | None:
+    """
+    Equivalente `sincronizar_posicoes_abertas` (acima) pra uma 2ª conta MT5
+    hedging simultânea — "Conta 2", uma instalação MT5 separada da conta
+    real que este projeto já opera. Uso ATUAL (2026-08-18): a conta
+    simuladora da Copa BTG 2026 (competição de 30 dias). O identificador
+    `CONTA_MT5_CONTA2` é deliberadamente genérico, não amarrado ao nome da
+    competição — essa 2ª instalação MT5 sobrevive à Copa e pode servir
+    outro propósito depois; "Copa BTG 2026" é só o nome da CARTEIRA
+    (front-end) que aponta pra ela hoje, nunca o identificador técnico da
+    conta/corretora. Rodada por um processo Python SEPARADO
+    (`mt5_sync_conta2.py`) com sua própria conexão IPC a um 2º terminal
+    MT5 instalado à parte — o pacote `MetaTrader5` só mantém 1 conexão por
+    processo, então não dá pra reaproveitar a thread de sync da conta real
+    dentro do mesmo processo do `dashboard.py`.
+
+    Idêntica em espírito à função real, com 2 diferenças deliberadas:
+    (1) tag `conta=CONTA_MT5_CONTA2` em vez de `"MT5"` — mantém as 2 contas
+    hedging sempre separáveis no `posicoes_abertas.parquet` compartilhado
+    (mesmo arquivo, mesmos locks de `persistencia.py`, cross-processo, já
+    usado por 3 processos hoje); (2) dedup de ticket via
+    `_tickets_ja_finalizados_por_conta()` (já existia, criada pra este tipo
+    de colisão entre corretoras) em vez da `_tickets_ja_finalizados()`
+    global — um ticket numericamente IGUAL na conta real e na Conta 2
+    (contas diferentes do mesmo broker, sequências independentes) nunca se
+    confundem.
+    """
+    with persistencia.lock_posicoes_abertas() as adquirida:
+        if not adquirida:
+            return None
+
+        df_atual = persistencia.carregar_posicoes_abertas()
+        if df_atual is None:
+            df_atual = pd.DataFrame(columns=COLUNAS_POSICOES_ABERTAS)
+
+        mascara_conta2 = df_atual["conta"].fillna("MT5") == CONTA_MT5_CONTA2
+        df_outras_contas = df_atual[~mascara_conta2]
+        df_atual = df_atual[mascara_conta2]
+
+        linhas_por_id = {
+            int(linha["id_posicao"]): linha.to_dict() for _, linha in df_atual.iterrows()
+        }
+        tickets_mt5 = set(int(t) for t in df_posicoes_mt5["ticket"]) if df_posicoes_mt5 is not None and not df_posicoes_mt5.empty else set()
+        tickets_ja_finalizados = {
+            tid for (c, tid) in _tickets_ja_finalizados_por_conta() if c == CONTA_MT5_CONTA2
+        }
+
+        for ticket_zumbi in (set(linhas_por_id.keys()) & tickets_ja_finalizados):
+            del linhas_por_id[ticket_zumbi]
+        tickets_rastreados = set(linhas_por_id.keys())
+
+        agora = datetime.now()
+
+        if df_posicoes_mt5 is not None:
+            for _, pos in df_posicoes_mt5.iterrows():
+                ticket = int(pos["ticket"])
+                pnl_pts = _pnl_pontos(pos["tipo_operacao"], pos["preco_entrada"], pos["preco_atual"])
+                valor_ponto = contas_ativos.valor_ponto(pos["ativo"])
+                if pd.notna(pos["profit"]):
+                    pnl_reais = float(pos["profit"])
+                elif valor_ponto is None:
+                    pnl_reais = None
+                else:
+                    pnl_reais = pnl_pts * valor_ponto * pos["volume"]
+
+                if ticket in linhas_por_id:
+                    linha = linhas_por_id[ticket]
+                    if linha["status"] != STATUS_POSICAO_ABERTA and linha.get("saida_estimada"):
+                        linha.update({
+                            "status": STATUS_POSICAO_ABERTA,
+                            "preco_saida": None, "datetime_saida": None,
+                            "pnl_pontos_final": None, "pnl_reais_final": None,
+                            "saida_estimada": False,
+                        })
+                    linha.update({
+                        "preco_atual": pos["preco_atual"], "pnl_pontos": pnl_pts,
+                        "pnl_reais": pnl_reais, "sl": pos["sl"], "tp": pos["tp"],
+                        "atualizado_em": agora,
+                    })
+                elif ticket in tickets_ja_finalizados:
+                    continue
+                else:
+                    # `garantir_ativo_conhecido(..., "MT5")` de propósito, não
+                    # `CONTA_MT5_CONTA2` — é o MESMO instrumento (WIN/WDO) já
+                    # catalogado sob a corretora "MT5", não um ativo novo;
+                    # a função é no-op pra ativo já conhecido de qualquer forma.
+                    contas_ativos.garantir_ativo_conhecido(pos["ativo"], "MT5")
+                    novo = {coluna: None for coluna in COLUNAS_POSICOES_ABERTAS}
+                    novo.update({
+                        "id_posicao": ticket, "conta": CONTA_MT5_CONTA2, "ativo": pos["ativo"],
+                        "contrato": pos["contrato"],
+                        "tipo_operacao": pos["tipo_operacao"], "volume": pos["volume"],
+                        "preco_entrada": pos["preco_entrada"], "datetime_entrada": pos["datetime_entrada"],
+                        "preco_atual": pos["preco_atual"], "pnl_pontos": pnl_pts, "pnl_reais": pnl_reais,
+                        "sl": pos["sl"], "tp": pos["tp"],
+                        "status": STATUS_POSICAO_ABERTA, "saida_estimada": False,
+                        "ativo_pendente_revisao": contas_ativos.ativo_pendente_revisao(pos["ativo"]),
+                        "notas_cronologicas": [], "imagens_em_andamento": [],
+                        "criado_em": agora, "atualizado_em": agora,
+                    })
+                    linhas_por_id[ticket] = novo
+
+        tickets_fechados_agora = [
+            tid for tid in tickets_rastreados
+            if tid not in tickets_mt5 and (
+                linhas_por_id[tid]["status"] == STATUS_POSICAO_ABERTA
+                or (linhas_por_id[tid]["status"] == STATUS_POSICAO_FECHADA_PENDENTE
+                    and linhas_por_id[tid]["saida_estimada"])
+            )
+        ] if df_posicoes_mt5 is not None else []
+        if tickets_fechados_agora:
+            entrada_mais_antiga = min(
+                pd.Timestamp(linhas_por_id[tid]["datetime_entrada"]) for tid in tickets_fechados_agora
+            )
+            inicio = min(entrada_mais_antiga, agora - timedelta(hours=24)) - timedelta(minutes=5)
+            try:
+                df_deals = mt5_loader.buscar_execucoes_periodo(inicio, agora)
+            except Exception:
+                _log_sync.exception('Falha em buscar_execucoes_periodo (MT5 Conta 2, detecção de fechamento)')
+                df_deals = None
+            posicoes_fechadas = (
+                mt5_loader.agrupar_posicoes(df_deals) if df_deals is not None
+                else pd.DataFrame(columns=["position_id"])
+            )
+            for tid in tickets_fechados_agora:
+                linha = linhas_por_id[tid]
+                status_original = linha["status"]
+                fechamento = posicoes_fechadas[posicoes_fechadas["position_id"] == tid] if not posicoes_fechadas.empty else posicoes_fechadas
+                if not fechamento.empty and pd.notna(fechamento.iloc[0]["preco_saida"]):
+                    f = fechamento.iloc[0]
+                    pnl_pts_final = _pnl_pontos(linha["tipo_operacao"], linha["preco_entrada"], f["preco_saida"])
+                    linha.update({
+                        "preco_saida": f["preco_saida"], "datetime_saida": f["datetime_saida"],
+                        "pnl_pontos_final": pnl_pts_final, "pnl_reais_final": float(f["profit_total"]),
+                        "saida_estimada": False,
+                    })
+                elif status_original == STATUS_POSICAO_ABERTA:
+                    linha.update({
+                        "preco_saida": linha["preco_atual"], "datetime_saida": agora,
+                        "pnl_pontos_final": linha["pnl_pontos"], "pnl_reais_final": linha["pnl_reais"],
+                        "saida_estimada": True,
+                    })
+                linha["status"] = STATUS_POSICAO_FECHADA_PENDENTE
+                linha["atualizado_em"] = agora
+
+        df_final = pd.DataFrame(list(linhas_por_id.values()), columns=COLUNAS_POSICOES_ABERTAS)
+        if not df_outras_contas.empty:
+            df_final = pd.concat(
+                [df_final, df_outras_contas[COLUNAS_POSICOES_ABERTAS]], ignore_index=True
+            )
+        persistencia.salvar_posicoes_abertas(df_final)
+        return df_final
+
+
+def sincronizar_posicoes_ctrader(
+    df_posicoes_ctrader: pd.DataFrame | None,
+    deals_novos: pd.DataFrame | None,
+) -> pd.DataFrame | None:
+    """
+    Equivalente cTrader (Fase 3, 2026-08-11) de `sincronizar_posicoes_
+    abertas` — MAIS SIMPLES por construção: conta netting, sem pareamento
+    de hedge, sem OUT_BY, no máximo 1 posição aberta por símbolo.
+    `df_posicoes_ctrader` (`ctrader_openapi_loader.buscar_posicoes_
+    abertas()`, formato `COLUNAS_POSICOES_ABERTAS_CTRADER`) só serve pra
+    abrir posição nova (`status='aberta'`) e atualizar preço/pnl flutuante
+    de quem já está rastreado. O FECHAMENTO é decidido só por
+    `deals_novos` (`ctrader_openapi_loader.buscar_deals_periodo()`/deal ao
+    vivo, mesmo formato `COLUNAS_DEALS_CTRADER`) — qualquer deal
+    `eh_fechamento=True` cujo `position_id` ainda esteja `aberta` fecha a
+    posição na hora, SEM esperar o reconcile confirmar o sumiço (BUG REAL
+    2026-08-11, ver comentário mais abaixo: o reconcile só chega a cada
+    30s e a fila de deals é drenada a cada 3s — gatear o fechamento em
+    "os dois concordarem no mesmo ciclo" descartava o deal antes do
+    reconcile alcançar, travando a posição em `aberta` pra sempre). Usa
+    `pnl_liquido_usd`/`preco_entrada_fechamento` já calculados pela
+    própria corretora (`ProtoOADeal.closePositionDetail`), nunca
+    reconstrói PnL a partir de preço×volume por conta própria.
+
+    Rescopada por `conta` (mesmo padrão de `sincronizar_posicoes_abertas`,
+    ver comentário lá) — só toca linhas `conta=="cTrader"`, preserva
+    qualquer outra conta intacta no arquivo compartilhado.
+
+    Não bloqueante (`persistencia.lock_posicoes_abertas()`): se outro
+    processo está escrevendo, pula este ciclo em silêncio. Retorna a
+    tabela atualizada, ou None se pulou o ciclo por trava ocupada.
+    """
+    with persistencia.lock_posicoes_abertas() as adquirida:
+        if not adquirida:
+            return None
+
+        df_atual = persistencia.carregar_posicoes_abertas()
+        if df_atual is None:
+            df_atual = pd.DataFrame(columns=COLUNAS_POSICOES_ABERTAS)
+
+        mascara_ctrader = df_atual["conta"].fillna("MT5") == "cTrader"
+        df_outras_contas = df_atual[~mascara_ctrader]
+        df_atual = df_atual[mascara_ctrader]
+
+        linhas_por_id = {
+            int(linha["id_posicao"]): linha.to_dict() for _, linha in df_atual.iterrows()
+        }
+        tickets_ja_finalizados = {
+            id_ for (conta, id_) in _tickets_ja_finalizados_por_conta() if conta == "cTrader"
+        }
+
+        # Mesma auto-cura de `sincronizar_posicoes_abertas` — nunca deixa
+        # um id já finalizado grudado no rascunho.
+        for id_zumbi in (set(linhas_por_id.keys()) & tickets_ja_finalizados):
+            del linhas_por_id[id_zumbi]
+
+        agora = datetime.now()
+
+        if df_posicoes_ctrader is not None:
+            for _, pos in df_posicoes_ctrader.iterrows():
+                ticket = int(pos["ticket"])
+                pnl_pips = _pnl_pips(pos["tipo_operacao"], pos["preco_entrada"], pos["preco_atual"], pos["ativo"])
+                if ticket in linhas_por_id:
+                    linhas_por_id[ticket].update({
+                        "preco_atual": pos["preco_atual"], "pnl_pontos": pnl_pips,
+                        # Sem feed de PnL flutuante em reais pra posição
+                        # AINDA aberta (a corretora só informa grossProfit
+                        # no fechamento, via closePositionDetail — ver
+                        # docstring) — fica None até fechar, nunca estimado.
+                        "pnl_reais": None,
+                        "sl": pos["sl"], "tp": pos["tp"], "atualizado_em": agora,
+                    })
+                elif ticket in tickets_ja_finalizados:
+                    continue
+                else:
+                    # Auto-cadastro de ativo (2026-08-15) — ver
+                    # contas_ativos.garantir_ativo_conhecido. Só chega
+                    # aqui pra um símbolo genuinamente novo desde que
+                    # _apos_symbols (ctrader_openapi_loader.py) parou de
+                    # descartar símbolo desconhecido.
+                    contas_ativos.garantir_ativo_conhecido(pos["ativo"], "cTrader")
+                    novo = {coluna: None for coluna in COLUNAS_POSICOES_ABERTAS}
+                    novo.update({
+                        "id_posicao": ticket, "conta": "cTrader", "ativo": pos["ativo"],
+                        "contrato": pos["contrato"], "tipo_operacao": pos["tipo_operacao"],
+                        "volume": pos["volume"], "preco_entrada": pos["preco_entrada"],
+                        "datetime_entrada": pos["datetime_entrada"],
+                        "preco_atual": pos["preco_atual"], "pnl_pontos": pnl_pips, "pnl_reais": None,
+                        "sl": pos["sl"], "tp": pos["tp"],
+                        "status": STATUS_POSICAO_ABERTA, "saida_estimada": False,
+                        "ativo_pendente_revisao": contas_ativos.ativo_pendente_revisao(pos["ativo"]),
+                        "notas_cronologicas": [], "imagens_em_andamento": [],
+                        "criado_em": agora, "atualizado_em": agora,
+                    })
+                    linhas_por_id[ticket] = novo
+
+        # BUG REAL 2026-08-11 (posição 291630420 ficou presa em "aberta"
+        # ~3min depois de fechar de verdade, mesmo com a corretora já sem
+        # ela no reconcile e o deal de fechamento já existindo no histórico
+        # — achado ao investigar reclamação do Jesué): a versão anterior só
+        # processava um fechamento quando `tickets_fechados_agora` (deriva
+        # do snapshot de `ProtoOAReconcileReq`, que só chega a cada 30s)
+        # E `deals_novos` (drenado da fila a cada 3s por
+        # `_sincronizar_ctrader_background`, SEMPRE consumido inteiro no
+        # ciclo, usado ou não) concordavam NO MESMO CICLO. Como os dois têm
+        # cadências diferentes, o caminho normal é o deal chegar (via push
+        # ao vivo, quase instantâneo) VÁRIOS ciclos de 3s antes do reconcile
+        # de 30s seguinte confirmar o sumiço — nesse meio tempo o deal era
+        # descartado (fila já drenada) sem nunca ser reaproveitado, e depois
+        # que o reconcile finalmente atualizava, `deals_pos` vinha vazio
+        # pra sempre (o dado já tinha sido jogado fora). Fix: o deal de
+        # fechamento agora é o sinal AUTORITATIVO por si só — processa
+        # direto pra qualquer ticket ainda rastreado como `aberta`, sem
+        # depender do reconcile ter "concordado" no mesmo ciclo.
+        if deals_novos is not None and not deals_novos.empty:
+            # dedupe por deal_id (Fase 3, 2026-08-11) — o push ao vivo e o
+            # backfill periódico (rede de segurança pro push, ver
+            # ctrader_openapi_loader._ClientePersistente) alimentam o MESMO
+            # acumulador; sem isso, o mesmo deal de fechamento entrando
+            # duas vezes dobraria o pnl_liquido_usd somado abaixo.
+            deals_novos = deals_novos.drop_duplicates(subset="deal_id")
+            fechamentos = deals_novos[deals_novos["eh_fechamento"]]
+            for tid in {int(t) for t in fechamentos["position_id"].unique()}:
+                if tid not in linhas_por_id or linhas_por_id[tid]["status"] != STATUS_POSICAO_ABERTA:
+                    continue
+                linha = linhas_por_id[tid]
+                deals_pos = fechamentos[fechamentos["position_id"] == tid]
+                deals_pos = deals_pos.sort_values("datetime_execucao")
+                ultimo = deals_pos.iloc[-1]
+                pnl_usd_liquido = float(deals_pos["pnl_liquido_usd"].sum())
+                pnl_pips_final = _pnl_pips(
+                    linha["tipo_operacao"], float(ultimo["preco_entrada_fechamento"]),
+                    float(ultimo["preco"]), linha["ativo"],
+                )
+                saldo_reais = converter_usd_para_reais(pnl_usd_liquido, ultimo["datetime_execucao"])
+                linha.update({
+                    "preco_saida": ultimo["preco"], "datetime_saida": ultimo["datetime_execucao"],
+                    "pnl_pontos_final": pnl_pips_final,
+                    "pnl_usd_final": pnl_usd_liquido, "pnl_reais_final": saldo_reais,
+                    "saida_estimada": False,
+                    "status": STATUS_POSICAO_FECHADA_PENDENTE, "atualizado_em": agora,
+                })
+
+        df_final = pd.DataFrame(list(linhas_por_id.values()), columns=COLUNAS_POSICOES_ABERTAS)
+        if not df_outras_contas.empty:
+            df_final = pd.concat(
+                [df_final, df_outras_contas[COLUNAS_POSICOES_ABERTAS]], ignore_index=True
+            )
+        persistencia.salvar_posicoes_abertas(df_final)
+        return df_final
+
+
+def sincronizar_posicoes_ninjatrader(
+    conta: str,
+    posicoes_atuais: dict,
+    fechamentos_novos: list,
+    flat_confirmado: set | None = None,
+    fallback_saida: dict | None = None,
+) -> pd.DataFrame | None:
+    """
+    Integração NinjaTrader (treino pra aprovação de conta Apex, 2026-08-12)
+    — via ATI, mesma disciplina de escopo por `conta` de
+    `sincronizar_posicoes_ctrader` (só toca linhas `conta==conta`, concatena
+    o resto de volta intocado).
+
+    Diferente de MT5 (`positions_get()`) e cTrader (`ProtoOAReconcileReq`),
+    a ATI não tem uma chamada de "lista todas as posições abertas" — o
+    chamador (a thread de sync em `dashboard.py`) consulta uma watchlist
+    fixa de instrumentos (`config_backtest.ATIVOS_NINJATRADER`) e monta:
+
+    - `posicoes_atuais`: `{ativo: {'direcao': int, 'preco_entrada': float}}`
+      — SEM entrada pra um ativo = sem posição aberta agora (equivalente a
+      `MarketPosition() == 0`). `direcao` é quantidade líquida COM SINAL
+      (confirmado empiricamente 2026-08-12 contra fechamento parcial real:
+      2 contratos abertos, 1 coberto por alvo, `MarketPosition` caiu de -2
+      pra -1 — não é só direção -1/0/1).
+    - `fechamentos_novos`: lista de `{'ativo', 'preco_saida', 'pnl_usd',
+      'datetime_execucao'}` já resolvidos pelo chamador (delta de
+      `RealizedPnL(conta)` entre ciclos + `AvgFillPrice`/`Filled` da ordem
+      que virou "Filled" desde o último ciclo — mecanismo validado ao vivo
+      nesta sessão contra um fechamento parcial real).
+
+    ACHADO REAL 2026-08-12 (bracket order com alvo parcial): o `id_posicao`
+    da ATI não existe no nível de "posição líquida" (só no nível de ORDEM
+    individual, que não é o que rastreamos aqui) — por isso `id_posicao`
+    pra esta conta é um pseudo-ticket sintético (epoch em segundos no
+    momento em que a posição foi detectada pela primeira vez), NUNCA
+    reaproveitado entre corretoras (mesma proteção de `(conta, id_posicao)`
+    já usada pra MT5/cTrader colidirem sem se confundir).
+
+    ACHADO REAL 2026-08-12 (fechamento PARCIAL, não só total): a mesma
+    posição pode reduzir de tamanho aos poucos (cada perna de um bracket
+    fechando em momentos diferentes) sem nunca "sumir" de `posicoes_
+    atuais` até a última perna. Por isso `pnl_usd_final`/`pnl_reais_final`
+    aqui são ACUMULADORES, não "grava uma vez só" (diferente de MT5/
+    cTrader, que não têm fechamento parcial nos fluxos já construídos) —
+    cada fechamento parcial SOMA em cima do que já estava acumulado, e uma
+    nota automática em `notas_cronologicas` deixa cada perna visível pro
+    Jesué, nunca silenciosa. Só na perna que FECHA de vez (`ativo` some de
+    `posicoes_atuais`) o `status` vira `fechada_pendente`.
+
+    ================================================================
+    REDE DE SEGURANÇA — RECONCILIAÇÃO DE POSIÇÃO ÓRFÃ (2026-08-24)
+    ================================================================
+    `flat_confirmado`: conjunto de ativos que a CORRETORA confirmou sem
+    posição neste ciclo (`ninjatrader_loader.estado_posicao` devolveu
+    `'achatado'`, não `'desconhecido'`) — o chamador só deve incluir um
+    ativo aqui se a conectividade estiver comprovada por outra via.
+    `fallback_saida`: `{ativo: {'preco_saida': float}}` — melhor preço de
+    saída conhecido SEM depender de estado perecível (via
+    `ninjatrader_loader.ultimo_fill`).
+
+    POR QUE ISTO EXISTE (4 incidentes, 4 gatilhos diferentes, 1 doença só —
+    2026-08-13, 08-14, 08-23, 08-24): a detecção NORMAL de fechamento
+    depende de um delta de `RealizedPnL` entre 2 ciclos CONSECUTIVOS, com
+    a baseline (`estado['ninjatrader_pnl_realizado_anterior']`) e os ids de
+    ordem já vistos (`estado['ninjatrader_pedidos_conhecidos']`) vivendo
+    APENAS em memória do `dashboard.py`. É um mecanismo de tiro único: se
+    o ciclo exato em que o delta aparece for perdido por QUALQUER motivo
+    (restart do processo — a 1ª rodada absorve tudo na baseline sem
+    resolver nada —, contenção de trava do parquet, exceção na ATI, troca
+    de slug da conta), o fechamento se torna irrecuperável e esta função
+    caía no ramo "sem confirmação nesta rodada, tenta de novo no próximo
+    ciclo" — que NUNCA mais podia dar certo, porque o delta que ele espera
+    já foi consumido. Resultado: linha travada em `aberta` pra sempre, com
+    o sync rodando normalmente e ZERO erro no log.
+
+    Cada um dos 4 incidentes foi corrigido no gatilho específico e voltou
+    por outro gatilho. A correção real é parar de tratar "a corretora diz
+    que não há posição" como informação descartável: esse sinal é
+    autoritativo e NÃO é perecível. Se ele se sustentar por
+    `cfg.RECONCILIACAO_FLAT_SEGUNDOS`, a posição é fechada à força com o
+    preço do último fill real, `saida_estimada=True` e uma nota automática
+    explicando — nunca em silêncio, e nunca "aberta pra sempre".
+    """
+    flat_confirmado = set(flat_confirmado or ())
+    fallback_saida = fallback_saida or {}
+    with persistencia.lock_posicoes_abertas() as adquirida:
+        if not adquirida:
+            return None
+
+        df_atual = persistencia.carregar_posicoes_abertas()
+        if df_atual is None:
+            df_atual = pd.DataFrame(columns=COLUNAS_POSICOES_ABERTAS)
+
+        mascara_nt = df_atual["conta"].fillna("MT5") == conta
+        df_outras_contas = df_atual[~mascara_nt]
+        df_nt = df_atual[mascara_nt]
+
+        # Sem ticket nativo — indexa por ativo direto (só faz sentido
+        # enquanto no máximo 1 posição por instrumento estiver aberta ao
+        # mesmo tempo, que é a garantia da própria ATI/NinjaTrader:
+        # `MarketPosition` é sempre a quantidade LÍQUIDA de um instrumento).
+        linhas_abertas_por_ativo = {
+            linha["ativo"]: linha.to_dict() for _, linha in df_nt.iterrows()
+            if linha["status"] == STATUS_POSICAO_ABERTA
+        }
+        linhas_finais = list(df_nt[df_nt["status"] != STATUS_POSICAO_ABERTA].to_dict("records"))
+        agora = datetime.now()
+        fechamentos_por_ativo = {f["ativo"]: f for f in (fechamentos_novos or [])}
+
+        for ativo, pos in (posicoes_atuais or {}).items():
+            fechamento = fechamentos_por_ativo.get(ativo)
+            if ativo in linhas_abertas_por_ativo:
+                linha = linhas_abertas_por_ativo.pop(ativo)
+                if fechamento is not None:
+                    # Fechamento PARCIAL — a posição continua aberta (ainda
+                    # apareceu em `posicoes_atuais`), mas uma perna já
+                    # realizou PnL de verdade. Acumula, nunca sobrescreve.
+                    acumulado = (linha.get("pnl_usd_final") or 0.0) + fechamento["pnl_usd"]
+                    linha["pnl_usd_final"] = acumulado
+                    linha["pnl_reais_final"] = converter_usd_para_reais(acumulado, fechamento["datetime_execucao"])
+                    notas = _para_lista(linha.get("notas_cronologicas"))
+                    notas.append({
+                        "hora": fechamento["datetime_execucao"].isoformat() if hasattr(fechamento["datetime_execucao"], "isoformat") else str(fechamento["datetime_execucao"]),
+                        "texto": f"Fechamento parcial (sync automático): preço {fechamento['preco_saida']:.2f}, "
+                                 f"PnL US$ {fechamento['pnl_usd']:+.2f}.",
+                    })
+                    linha["notas_cronologicas"] = notas
+                linha.update({
+                    "preco_atual": pos["preco_entrada"],
+                    "volume": abs(pos["direcao"]),
+                    "tipo_operacao": "long" if pos["direcao"] > 0 else "short",
+                    # A corretora está reportando a posição VIVA agora —
+                    # zera qualquer relógio de reconciliação em andamento
+                    # (ex: leitura achatada transitória num ciclo isolado).
+                    "flat_confirmado_desde": None,
+                    "atualizado_em": agora,
+                })
+                linhas_finais.append(linha)
+            else:
+                # Auto-cadastro de ativo (2026-08-15) — paridade com MT5/
+                # cTrader (ver linhas equivalentes em sincronizar_posicoes_
+                # abertas/sincronizar_posicoes_ctrader). Gap real: faltava
+                # aqui até 2026-08-20 — a ATI não tem "lista todas as
+                # posições" (só consulta por instrumento JÁ conhecido na
+                # watchlist da Carteira, ver `contas_ativos.ativos_da_conta`),
+                # então isto só pega um instrumento que o Jesué já
+                # ADICIONOU na Carteira mas ainda não completou o cadastro
+                # do Ativo — não é auto-descoberta de verdade (a ATI não
+                # expõe isso), é o mesmo "marca pendente até revisar" que
+                # MT5/cTrader já têm.
+                contas_ativos.garantir_ativo_conhecido(ativo, "NinjaTrader")
+                novo_id = int(agora.timestamp())
+                nova = {coluna: None for coluna in COLUNAS_POSICOES_ABERTAS}
+                nova.update({
+                    "id_posicao": novo_id, "conta": conta, "ativo": ativo, "contrato": ativo,
+                    "tipo_operacao": "long" if pos["direcao"] > 0 else "short",
+                    "volume": abs(pos["direcao"]), "preco_entrada": pos["preco_entrada"],
+                    "datetime_entrada": agora, "preco_atual": pos["preco_entrada"],
+                    "pnl_usd_final": 0.0,
+                    "status": STATUS_POSICAO_ABERTA, "saida_estimada": False,
+                    "notas_cronologicas": [], "imagens_em_andamento": [],
+                    "ativo_pendente_revisao": contas_ativos.ativo_pendente_revisao(ativo),
+                    "criado_em": agora, "atualizado_em": agora,
+                })
+                linhas_finais.append(nova)
+
+        # O que sobrou em `linhas_abertas_por_ativo` estava aberto e não
+        # apareceu mais em `posicoes_atuais` — fechou de vez (última perna
+        # ou fechamento total direto).
+        for ativo, linha in linhas_abertas_por_ativo.items():
+            fechamento = fechamentos_por_ativo.get(ativo)
+            if fechamento is None:
+                # Sumiu de `posicoes_atuais` mas ainda sem confirmação do
+                # preço/PnL final nesta rodada. ANTES (até 2026-08-24) isto
+                # simplesmente re-anexava a linha "pra tentar de novo no
+                # próximo ciclo" — e era exatamente aqui que a posição
+                # ficava travada em `aberta` PRA SEMPRE, porque o próximo
+                # ciclo nunca mais teria o delta perecível que ele espera.
+                # Ver "REDE DE SEGURANÇA" na docstring.
+                if ativo not in flat_confirmado:
+                    # A corretora NÃO confirmou achatado (leitura falhou/
+                    # desconhecida) — não conta tempo, não fecha nada.
+                    linhas_finais.append(linha)
+                    continue
+
+                desde = linha.get("flat_confirmado_desde")
+                if desde is None or pd.isna(desde):
+                    # 1ª confirmação: só carimba o relógio (persistido no
+                    # parquet, sobrevive a restart de propósito).
+                    linha["flat_confirmado_desde"] = agora
+                    linhas_finais.append(linha)
+                    continue
+
+                desde = pd.to_datetime(desde)
+                if (agora - desde).total_seconds() < cfg.RECONCILIACAO_FLAT_SEGUNDOS:
+                    # Ainda dentro da carência — dá tempo do caminho normal
+                    # resolver com o preço EXATO antes de inferir.
+                    linhas_finais.append(linha)
+                    continue
+
+                alvo = fallback_saida.get(ativo) or {}
+                # Aceita as 2 formas: `preco_saida` (mesmo formato de
+                # `fechamentos_novos`) e `preco_medio` (formato cru devolvido
+                # por `ninjatrader_loader.ultimo_fill`, o produtor canônico).
+                preco_saida = alvo.get("preco_saida")
+                if preco_saida is None:
+                    preco_saida = alvo.get("preco_medio")
+                if preco_saida is None:
+                    # Confirmado achatado, carência vencida, mas sem
+                    # NENHUM preço real pra usar — não inventa número.
+                    # Fica aberta e o log/UI mostram a pendência.
+                    linhas_finais.append(linha)
+                    continue
+
+                pnl_pontos_final = _pnl_pontos(linha["tipo_operacao"], linha["preco_entrada"], preco_saida)
+                valor_ponto = contas_ativos.valor_ponto(ativo)
+                volume = abs(linha.get("volume") or 0) or 1
+                pnl_usd_reconciliado = (
+                    None if valor_ponto is None else pnl_pontos_final * valor_ponto * volume
+                )
+                pnl_usd_total = (linha.get("pnl_usd_final") or 0.0) + (pnl_usd_reconciliado or 0.0)
+                notas = _para_lista(linha.get("notas_cronologicas"))
+                notas.append({
+                    "hora": agora.isoformat(),
+                    "texto": (
+                        f"Fechamento RECONCILIADO automaticamente: a corretora confirmou "
+                        f"que não havia mais posição em {ativo} por mais de "
+                        f"{cfg.RECONCILIACAO_FLAT_SEGUNDOS}s, mas o ciclo de sync não capturou "
+                        f"o fechamento em tempo real. Preço de saída {preco_saida:.2f} veio do "
+                        f"último preenchimento real da conta na ATI"
+                        + (f" (ordem {alvo['order_id']})" if alvo.get("order_id") else "")
+                        + ". Confira o preço e o resultado antes de finalizar."
+                    ),
+                })
+                linha.update({
+                    "preco_saida": preco_saida, "datetime_saida": agora,
+                    "pnl_pontos_final": pnl_pontos_final,
+                    "pnl_usd_final": pnl_usd_total,
+                    "pnl_reais_final": converter_usd_para_reais(pnl_usd_total, agora),
+                    # `True` de propósito: o PREÇO é um fill real, mas a
+                    # ATRIBUIÇÃO dele a esta posição é inferida — o Jesué
+                    # tem que ver isso marcado, não engolir como confirmado.
+                    "saida_estimada": True,
+                    "notas_cronologicas": notas,
+                    "status": STATUS_POSICAO_FECHADA_PENDENTE, "atualizado_em": agora,
+                })
+                linhas_finais.append(linha)
+                continue
+            pnl_usd_total = (linha.get("pnl_usd_final") or 0.0) + fechamento["pnl_usd"]
+            pnl_pontos_final = _pnl_pontos(linha["tipo_operacao"], linha["preco_entrada"], fechamento["preco_saida"])
+            linha.update({
+                "preco_saida": fechamento["preco_saida"], "datetime_saida": fechamento["datetime_execucao"],
+                "pnl_pontos_final": pnl_pontos_final,
+                "pnl_usd_final": pnl_usd_total,
+                "pnl_reais_final": converter_usd_para_reais(pnl_usd_total, fechamento["datetime_execucao"]),
+                "saida_estimada": False,
+                "status": STATUS_POSICAO_FECHADA_PENDENTE, "atualizado_em": agora,
+            })
+            linhas_finais.append(linha)
+
+        df_final = pd.DataFrame(linhas_finais, columns=COLUNAS_POSICOES_ABERTAS)
+        if not df_outras_contas.empty:
+            df_final = pd.concat(
+                [df_final, df_outras_contas[COLUNAS_POSICOES_ABERTAS]], ignore_index=True
+            )
+        persistencia.salvar_posicoes_abertas(df_final)
+        return df_final
+
+
+def detectar_pares_hedge(df_posicoes: pd.DataFrame, conta_alvo: str | None = None) -> list[dict]:
     """
     Agrupa posições opostas (long+short) do MESMO contrato exato (ex:
     WDOQ26, não só WDO — evita casar meses de vencimento diferentes) e
@@ -4327,13 +6102,34 @@ def detectar_pares_hedge(df_posicoes: pd.DataFrame) -> list[dict]:
     if df_posicoes is None or df_posicoes.empty:
         return []
 
-    # Pareamento de hedge só faz sentido pra conta MT5 (hedging) — uma
-    # conta netting (cTrader) nunca produz o artefato de posições opostas
-    # coexistindo que esta função resolve (2026-08-04). Se a coluna não
-    # existir ainda (df antigo/pré-migração), trata tudo como MT5, igual
-    # sempre foi. Linha de outra conta nunca entra num par.
+    # Pareamento de hedge só faz sentido pra conta HEDGING — uma conta
+    # netting (cTrader/NinjaTrader) nunca produz o artefato de posições
+    # opostas coexistindo que esta função resolve (2026-08-04). Gerenciamento
+    # de Contas e Carteiras (2026-08-14): filtro agora é por `tipo_execucao`
+    # de verdade (ver `_filtrar_por_tipo_execucao`), não mais hardcoded
+    # `conta=="MT5"` — mesmo comportamento hoje (MT5 é a única hedging),
+    # mas pronto pra qualquer corretora nova sem editar este código.
+    # `conta_alvo` (2ª conta MT5, "Conta 2") — quando informado, escopa direto por
+    # `conta` em vez de `tipo_execucao`, pra nunca cruzar pares de contas
+    # hedging DIFERENTES (real x simulador) — ver `_parear_hedge_deals`.
     if "conta" in df_posicoes.columns:
-        df_posicoes = df_posicoes[df_posicoes["conta"] == "MT5"]
+        if conta_alvo is not None:
+            df_posicoes = df_posicoes[df_posicoes["conta"].fillna("MT5") == conta_alvo]
+        else:
+            df_posicoes = _filtrar_por_tipo_execucao(df_posicoes, contas_ativos.TIPO_EXECUCAO_HEDGING)
+            if not df_posicoes.empty:
+                contas_presentes = df_posicoes["conta"].fillna("MT5").unique()
+                if len(contas_presentes) > 1:
+                    # Mais de 1 conta hedging simultânea (MT5 Conta 2) —
+                    # auto-protege qualquer call-site existente (nenhum
+                    # escopava por conta até agora, só existia 1 hedging)
+                    # resolvendo cada conta isoladamente e fundindo os
+                    # resultados, nunca cruzando pares entre contas.
+                    resultado = []
+                    for c in contas_presentes:
+                        resultado.extend(detectar_pares_hedge(
+                            df_posicoes[df_posicoes["conta"].fillna("MT5") == c], conta_alvo=c))
+                    return resultado
         if df_posicoes.empty:
             return []
 
@@ -4402,13 +6198,18 @@ def detectar_pares_hedge(df_posicoes: pd.DataFrame) -> list[dict]:
             usados.add(long_pos["id_posicao"])
             usados.add(short_pos["id_posicao"])
 
-            valor_ponto = cfg.VALOR_PONTO.get(perna_entrada["ativo"], 0.0)
+            # None (nao 0.0) sem valor_ponto cadastrado (2026-08-15) — ver
+            # contas_ativos.ativo_pendente_revisao. Em MT5 (unica conta
+            # hedging), o ativo ja teria sido auto-cadastrado antes de
+            # chegar aqui (sincronizar_posicoes_abertas roda primeiro);
+            # este guard e so defesa em profundidade.
+            valor_ponto = contas_ativos.valor_ponto(perna_entrada["ativo"])
             if perna_saida["status"] == STATUS_POSICAO_ABERTA:
                 # Perna de saída ainda aberta: preço de ENTRADA dela é um
                 # fato confirmado, serve de "fechamento" de A.
                 pnl_pontos = _pnl_pontos(perna_entrada["tipo_operacao"],
                                           perna_entrada["preco_entrada"], perna_saida["preco_entrada"])
-                pnl_reais = pnl_pontos * valor_ponto * perna_entrada["volume"]
+                pnl_reais = None if valor_ponto is None else pnl_pontos * valor_ponto * perna_entrada["volume"]
                 preco_saida, datetime_saida = perna_saida["preco_entrada"], perna_saida["datetime_entrada"]
                 saida_estimada = False
             else:
@@ -4435,6 +6236,178 @@ def detectar_pares_hedge(df_posicoes: pd.DataFrame) -> list[dict]:
                 "pnl_pontos": pnl_pontos, "pnl_reais": pnl_reais, "saida_estimada": saida_estimada,
             })
     return pares
+
+
+def detectar_scale_in(df_posicoes: pd.DataFrame, conta_alvo: str | None = None) -> list[dict]:
+    """
+    Agrupa 2 posições do MESMO contrato e MESMA direção (long+long ou
+    short+short) como 1 trade líquido de "scale-in" — achado real
+    2026-08-06 (trades #251/#252, WIN): a conta é hedging (não netting),
+    então adicionar um contrato a uma posição já aberta NÃO aumenta o
+    volume dela — cria uma posição MT5 nova e independente, mesma
+    direção, coexistindo com a original ("adicionei mais um contrato no
+    meio da operação"). O diário mostrava 2 linhas pro que o usuário via
+    como 1 única operação. Mesmo espírito de `detectar_pares_hedge`,
+    critério de segurança diferente: oposto+mesmo-volume é inequívoco por
+    si só (só a mecânica de OCO produz esse padrão); mesma direção pode
+    legitimamente ser 2 trades intencionais e separados no mesmo dia, então
+    precisa de um sinal mais forte que "mesmo contrato, mesmo dia".
+
+    Critério adotado: a perna B só é scale-in da perna A (mais antiga) se
+    `datetime_entrada` de B cair DENTRO da janela em que A ainda estava
+    genuinamente aberta — ou A continua `aberta` agora (qualquer adição
+    posterior é scale-in por definição, é literalmente "no meio da
+    operação"), ou A já fechou e B nasceu ANTES desse fechamento
+    (`datetime_entrada` de B <= `datetime_saida` de A). Uma perna B que
+    nasce DEPOIS de A já ter fechado é, por definição, uma decisão nova e
+    independente — não entra no grupo. Mesma trava de "mesmo dia de
+    pregão" de `detectar_pares_hedge` (razão idêntica: um scale-in de
+    verdade nasce no mesmo pregão da operação original).
+
+    Limitação deliberada: só forma PARES (2 pernas), nunca cadeias de 3+
+    — o id composto reaproveita o mesmo formato "ticket_a-ticket_b" de
+    `detectar_pares_hedge` (`_parse_index_par` no app não entende 3
+    partes). Um 3º contrato adicionado à mesma operação fica de fora do
+    par e aparece avulso — limitação documentada, não um bug silencioso.
+
+    Cada posição só entra em NO MÁXIMO 1 par. Diferente de
+    `detectar_pares_hedge`, o dict retornado carrega `status` — um grupo
+    de scale-in NÃO é sempre um trade fechado: se qualquer perna ainda
+    está `aberta`, o grupo inteiro continua `aberta` (é uma posição ao
+    vivo maior, não um trade pronto pra classificar), diferente de um par
+    de hedge que, por construção, SEMPRE representa um fechamento real do
+    ponto de vista econômico.
+    """
+    if df_posicoes is None or df_posicoes.empty:
+        return []
+
+    # Mesmo raciocínio de `detectar_pares_hedge`: scale-in só existe no
+    # artefato de posições independentes por ordem, exclusivo de conta
+    # HEDGING — uma conta netting nunca produz isso. Gerenciamento de
+    # Contas e Carteiras (2026-08-14): filtro por `tipo_execucao` de
+    # verdade agora, ver `_filtrar_por_tipo_execucao`. `conta_alvo` (Copa
+    # BTG 2026) segue o mesmo raciocínio de `detectar_pares_hedge`: escopa
+    # direto por `conta` pra nunca cruzar 2 contas hedging diferentes.
+    if "conta" in df_posicoes.columns:
+        if conta_alvo is not None:
+            df_posicoes = df_posicoes[df_posicoes["conta"].fillna("MT5") == conta_alvo]
+        else:
+            df_posicoes = _filtrar_por_tipo_execucao(df_posicoes, contas_ativos.TIPO_EXECUCAO_HEDGING)
+            if not df_posicoes.empty:
+                contas_presentes = df_posicoes["conta"].fillna("MT5").unique()
+                if len(contas_presentes) > 1:
+                    # Mais de 1 conta hedging simultânea (MT5 Conta 2) —
+                    # mesma auto-proteção de `detectar_pares_hedge`.
+                    resultado = []
+                    for c in contas_presentes:
+                        resultado.extend(detectar_scale_in(
+                            df_posicoes[df_posicoes["conta"].fillna("MT5") == c], conta_alvo=c))
+                    return resultado
+        if df_posicoes.empty:
+            return []
+
+    elegiveis = df_posicoes[df_posicoes["status"].isin(
+        [STATUS_POSICAO_ABERTA, STATUS_POSICAO_FECHADA_PENDENTE]
+    )]
+    if elegiveis.empty:
+        return []
+
+    grupos = []
+    usados = set()
+    for (contrato, _direcao), grupo in elegiveis.groupby(["contrato", "tipo_operacao"]):
+        registros = [p for _, p in grupo.sort_values("datetime_entrada").iterrows()]
+        for idx_a in range(len(registros)):
+            perna_a = registros[idx_a]
+            if perna_a["id_posicao"] in usados:
+                continue
+            perna_b = None
+            for idx_b in range(idx_a + 1, len(registros)):
+                candidata = registros[idx_b]
+                if candidata["id_posicao"] in usados:
+                    continue
+                mesmo_dia = (pd.Timestamp(perna_a["datetime_entrada"]).date()
+                             == pd.Timestamp(candidata["datetime_entrada"]).date())
+                if not mesmo_dia:
+                    continue
+                if perna_a["status"] == STATUS_POSICAO_ABERTA:
+                    elegivel = True
+                else:
+                    saida_a = perna_a.get("datetime_saida")
+                    elegivel = saida_a is not None and candidata["datetime_entrada"] <= saida_a
+                if not elegivel:
+                    continue
+                perna_b = candidata
+                break
+            if perna_b is None:
+                continue
+
+            usados.add(perna_a["id_posicao"])
+            usados.add(perna_b["id_posicao"])
+
+            volume_total = perna_a["volume"] + perna_b["volume"]
+            preco_entrada = (perna_a["preco_entrada"] * perna_a["volume"]
+                              + perna_b["preco_entrada"] * perna_b["volume"]) / volume_total
+            # contas_ativos.valor_ponto (catalogo real, None se ausente —
+            # 2026-08-15) — só usado abaixo pra derivar pnl_pontos por
+            # divisão (`if valor_ponto else None`, já None-safe); pnl_reais
+            # aqui vem sempre da SOMA de pnl_reais/pnl_reais_final já
+            # calculados por perna, nunca de valor_ponto×preço.
+            valor_ponto = contas_ativos.valor_ponto(perna_a["ativo"])
+
+            ambas_fechadas = (perna_a["status"] != STATUS_POSICAO_ABERTA
+                               and perna_b["status"] != STATUS_POSICAO_ABERTA)
+            if ambas_fechadas:
+                # As 2 já fecharam por conta própria — soma o resultado
+                # JÁ REAL/estimado de cada perna (mesmo princípio de
+                # `detectar_pares_hedge` quando as duas pernas resolvem
+                # sozinhas: nunca descarta o que cada uma rendeu).
+                pnl_a = perna_a.get("pnl_reais_final")
+                if pnl_a is None or pd.isna(pnl_a):
+                    pnl_a = perna_a.get("pnl_reais") or 0.0
+                pnl_b = perna_b.get("pnl_reais_final")
+                if pnl_b is None or pd.isna(pnl_b):
+                    pnl_b = perna_b.get("pnl_reais") or 0.0
+                pnl_reais = float(pnl_a) + float(pnl_b)
+                pnl_pontos = pnl_reais / (valor_ponto * volume_total) if valor_ponto else None
+                saidas = [t for t in (perna_a.get("datetime_saida"), perna_b.get("datetime_saida")) if t is not None]
+                datetime_saida = max(saidas) if saidas else None
+                preco_saida_a, preco_saida_b = perna_a.get("preco_saida"), perna_b.get("preco_saida")
+                if preco_saida_a is not None and preco_saida_b is not None:
+                    preco_saida = (preco_saida_a * perna_a["volume"] + preco_saida_b * perna_b["volume"]) / volume_total
+                else:
+                    preco_saida = preco_saida_a if preco_saida_a is not None else preco_saida_b
+                saida_estimada = bool(perna_a.get("saida_estimada")) or bool(perna_b.get("saida_estimada"))
+                status = STATUS_POSICAO_FECHADA_PENDENTE
+            else:
+                # Pelo menos 1 perna ainda genuinamente aberta: as 2
+                # compartilham o MESMO preço de mercado atual (mesmo
+                # contrato) — soma direta do pnl_reais JÁ AO VIVO de cada
+                # perna (recalculado a cada ciclo de sync p/ posição
+                # aberta, ver `sincronizar_posicoes_abertas`) é exata, sem
+                # precisar de nenhuma aproximação (diferente do par de
+                # hedge, onde a perna de saída aberta só serve de PROXY
+                # pro fechamento da outra, direções opostas não
+                # compartilham preço).
+                pnl_a = perna_a.get("pnl_reais") or 0.0
+                pnl_b = perna_b.get("pnl_reais") or 0.0
+                pnl_reais = float(pnl_a) + float(pnl_b)
+                pnl_pontos = pnl_reais / (valor_ponto * volume_total) if valor_ponto else None
+                preco_saida = (perna_a.get("preco_atual") if perna_a["status"] == STATUS_POSICAO_ABERTA
+                               else perna_b.get("preco_atual"))
+                datetime_saida = None
+                saida_estimada = False
+                status = STATUS_POSICAO_ABERTA
+
+            grupos.append({
+                "ticket_a": int(perna_a["id_posicao"]), "ticket_b": int(perna_b["id_posicao"]),
+                "contrato": contrato, "ativo": perna_a["ativo"], "volume": volume_total,
+                "tipo_operacao": perna_a["tipo_operacao"],
+                "preco_entrada": preco_entrada, "datetime_entrada": perna_a["datetime_entrada"],
+                "preco_saida": preco_saida, "datetime_saida": datetime_saida,
+                "pnl_pontos": pnl_pontos, "pnl_reais": pnl_reais, "saida_estimada": saida_estimada,
+                "status": status,
+            })
+    return grupos
 
 
 def calcular_exposicao_residual(df_posicoes: pd.DataFrame) -> dict[str, float]:
@@ -4498,6 +6471,40 @@ def montar_posicao_sintetica_par(par: dict, df_posicoes: pd.DataFrame) -> dict:
         "pnl_pontos_final": par["pnl_pontos"], "pnl_reais_final": par["pnl_reais"],
         "saida_estimada": par.get("saida_estimada", False),
         "par_hedge": True,
+    })
+    return sintetica
+
+
+def montar_posicao_sintetica_scale_in(grupo: dict, df_posicoes: pd.DataFrame) -> dict:
+    """
+    Mesma ideia de `montar_posicao_sintetica_par`, mas pra um grupo de
+    scale-in (ver `detectar_scale_in`) — herda notas/imagens/tags
+    preliminares da perna MAIS ANTIGA (é "o trade" original; a 2ª perna só
+    contribui volume/preço extra). `status` reflete o estado REAL do
+    grupo (`aberta` se qualquer perna ainda está rodando, `fechada_pendente`
+    só quando as 2 já fecharam) — diferente do par de hedge, que é SEMPRE
+    `fechada_pendente` por construção (ver docstring de lá pro porquê da
+    diferença: um par de hedge nasce de um fechamento real de SL/TP; um
+    scale-in aberto é só uma posição maior ainda rodando).
+    `scale_in=True` marca a origem sintética, análogo a `par_hedge=True`.
+    """
+    linha_entrada = df_posicoes[df_posicoes["id_posicao"] == grupo["ticket_a"]].iloc[0].to_dict()
+    sintetica = dict(linha_entrada)
+    fechado = grupo["status"] != STATUS_POSICAO_ABERTA
+    sintetica.update({
+        "id_posicao": f"{grupo['ticket_a']}-{grupo['ticket_b']}",
+        "contrato": grupo["contrato"], "ativo": grupo["ativo"], "volume": grupo["volume"],
+        "tipo_operacao": grupo["tipo_operacao"],
+        "preco_entrada": grupo["preco_entrada"], "datetime_entrada": grupo["datetime_entrada"],
+        "preco_atual": grupo["preco_saida"],
+        "pnl_pontos": grupo["pnl_pontos"], "pnl_reais": grupo["pnl_reais"],
+        "status": grupo["status"],
+        "preco_saida": grupo["preco_saida"] if fechado else None,
+        "datetime_saida": grupo["datetime_saida"] if fechado else None,
+        "pnl_pontos_final": grupo["pnl_pontos"] if fechado else None,
+        "pnl_reais_final": grupo["pnl_reais"] if fechado else None,
+        "saida_estimada": grupo.get("saida_estimada", False),
+        "scale_in": True,
     })
     return sintetica
 
@@ -4666,12 +6673,14 @@ def corrigir_saida_rascunho(id_posicao: int, preco_saida: float, datetime_saida)
         ativo = df.at[idx, "ativo"]
 
         pnl_pts = _pnl_pontos(tipo_operacao, preco_entrada, preco_saida)
-        valor_ponto = cfg.VALOR_PONTO.get(ativo, 0.0)
+        # None (nao 0.0) sem valor_ponto cadastrado — mesmo motivo dos
+        # outros pontos acima (2026-08-15).
+        valor_ponto = contas_ativos.valor_ponto(ativo)
 
         df.at[idx, "preco_saida"] = preco_saida
         df.at[idx, "datetime_saida"] = datetime_saida
         df.at[idx, "pnl_pontos_final"] = pnl_pts
-        df.at[idx, "pnl_reais_final"] = pnl_pts * valor_ponto * volume
+        df.at[idx, "pnl_reais_final"] = None if valor_ponto is None else pnl_pts * valor_ponto * volume
         df.at[idx, "saida_estimada"] = False
         df.at[idx, "atualizado_em"] = datetime.now()
         persistencia.salvar_posicoes_abertas(df)
@@ -4714,6 +6723,11 @@ def finalizar_posicao(
             espera_segundos=cfg.DIARIO_LOCK_USUARIO_ESPERA_S) as adquirida:
         if not adquirida:
             return None
+        df = persistencia.carregar_posicoes_abertas()
+        if df is None or df.empty or id_posicao not in set(df["id_posicao"]):
+            return None
+        linha = df[df["id_posicao"] == id_posicao].iloc[0].to_dict()
+
         # TRAVA DE IDEMPOTÊNCIA (bug real 2026-07-27) — dentro da trava, antes
         # de qualquer escrita. As guardas de UI (botão que some, lista que
         # filtra) são defesa secundária e sempre furam: clique duplo rápido,
@@ -4721,12 +6735,14 @@ def finalizar_posicao(
         # tempo contra os mesmos parquets. Só uma checagem aqui, no caminho de
         # escrita, garante de fato "1 ticket = no máximo 1 trade". Sem ela o
         # ticket 308536027 virou 14 trades (#169-182) em 90 segundos.
-        if int(id_posicao) in _tickets_ja_finalizados():
+        #
+        # Escopada por conta (Fase 3 cTrader, 2026-08-11) — a linha já foi
+        # carregada acima (precisa da sua própria `conta` real pra checar),
+        # nunca confunde um ticket MT5 já finalizado com um id de posição
+        # cTrader que colida numericamente, nem vice-versa.
+        conta_linha = linha.get("conta") or "MT5"
+        if (conta_linha, int(id_posicao)) in _tickets_ja_finalizados_por_conta():
             return None
-        df = persistencia.carregar_posicoes_abertas()
-        if df is None or df.empty or id_posicao not in set(df["id_posicao"]):
-            return None
-        linha = df[df["id_posicao"] == id_posicao].iloc[0].to_dict()
 
         notas = _para_lista(linha.get("notas_cronologicas"))
         narrativa = "\n".join(f"[{n['hora']}] {n['texto']}" for n in notas) or None
@@ -4758,7 +6774,23 @@ def finalizar_posicao(
             "preco_entrada": linha["preco_entrada"], "datetime_entrada": linha["datetime_entrada"],
             "preco_saida": linha["preco_saida"], "datetime_saida": linha["datetime_saida"],
             "resultado_pontos": linha["pnl_pontos_final"], "saldo_operacao_reais": linha["pnl_reais_final"],
+            # Auto-cadastro de ativo (2026-08-15) — propaga a flag já
+            # decidida na criação do rascunho (sincronizar_posicoes_*),
+            # pra novo_trade() não recalcular (e pra excluir este trade
+            # das somas financeiras até aprovação, ver calcular_estatisticas).
+            "ativo_pendente_revisao": bool(linha.get("ativo_pendente_revisao")),
             "data_op": pd.Timestamp(linha["datetime_entrada"]).date(),
+            # saldo_operacao_usd (Fase 3 cTrader; NinjaTrader 2026-08-12
+            # segue o mesmo padrão — ambos populam `pnl_usd_final`); MT5
+            # fica None aqui, igual sempre foi (campo só existe pra ativo
+            # nativo USD). BUG REAL corrigido 2026-08-21: comparar
+            # `conta_linha in (..., "NinjaTrader")` direto nunca batia
+            # pra conta NinjaTrader real desde que a coluna `conta` passou
+            # a gravar o LOGIN da conta (Fase 5, multi-conta), não mais o
+            # nome da corretora — usa `corretora_da_conta_legado` pra
+            # resolver corretamente os dois formatos (ver docstring dela).
+            **({"saldo_operacao_usd": linha.get("pnl_usd_final")}
+               if contas_ativos.corretora_da_conta_legado(conta_linha) in ("cTrader", "NinjaTrader") else {}),
             # Derivado do MT5 (sl/tp/preço de saída), não mais escolhido à
             # mão — ver `derivar_tipo_saida`. `campos_classificacao` ainda
             # pode sobrescrever numa exceção pontual, mas a UI não oferece
@@ -4770,6 +6802,55 @@ def finalizar_posicao(
             "obs": narrativa,
             "imagens_adicionais": imagens_restantes,
         }
+        if campos["ativo_pendente_revisao"]:
+            # Defesa em profundidade (2026-08-15) — mesmo que algum
+            # caminho upstream tenha calculado um valor monetário pro
+            # rascunho, um ativo ainda pendente de revisão NUNCA entra
+            # nas somas financeiras do Diário (ver calcular_estatisticas)
+            # até o Jesué aprovar e o recálculo explícito rodar.
+            campos["saldo_operacao_reais"] = None
+            campos["saldo_operacao_usd"] = None
+        # BUG REAL corrigido 2026-08-21: comparar `conta_linha` direto
+        # contra os literais de corretora nunca bate pra conta NinjaTrader
+        # real desde a Fase 5 (coluna `conta` virou o LOGIN da conta, não
+        # o nome da corretora) — todo trade NinjaTrader sincronizado desde
+        # 2026-08-14 ficou com `fonte_registro='manual'` (default de
+        # `novo_trade`) em vez de `FONTE_SYNC_NINJATRADER`, silenciosamente
+        # (não quebrava nada visível — só a etiqueta de origem ficava
+        # errada). `corretora_da_conta_legado` resolve os dois formatos.
+        corretora_linha = contas_ativos.corretora_da_conta_legado(conta_linha)
+        if corretora_linha == "cTrader":
+            # Distingue do import em lote de extrato (`FONTE_IMPORTADO_CTRADER`)
+            # — este trade veio do sync ao vivo. Comportamento MT5 inalterado
+            # (nunca seta a chave aqui, cai no default de `novo_trade`, como
+            # sempre foi).
+            campos["fonte_registro"] = FONTE_SYNC_CTRADER
+        elif corretora_linha == "NinjaTrader":
+            campos["fonte_registro"] = FONTE_SYNC_NINJATRADER
+        # BUG REAL corrigido 2026-08-23 — ver docstring de
+        # `contas_ativos.id_conta_por_login`: sem isto, filtrar o
+        # calendário do Dashboard pela Carteira "Tradeify" misturava
+        # trades do Sim101 (mesmo ativo, "MNQ 09-26", conta diferente).
+        campos["id_conta_origem"] = contas_ativos.id_conta_por_login(conta_linha)
+        # Gerenciamento de Contas e Carteiras (2026-08-14) — substitui o
+        # hardcode antigo (`elif conta_linha == "NinjaTrader":
+        # is_simulated=True`, pedido do Jesué 2026-08-13) por um lookup de
+        # verdade na Conta: `is_simulated` vem do `tipo_conta` real da
+        # Conta resolvida via `resolver_conta_legado`, não mais assumindo
+        # "NinjaTrader == sempre simulado pra sempre". No dia em que a
+        # Apex aprovar (ou o Jesué operar cTrader Demo), basta a Conta
+        # certa no catálogo ter `tipo_conta="real"`/`"simulador"` — nada
+        # aqui precisa mudar de novo. `is_simulated=True` continua sendo
+        # o mecanismo NATIVO deste módulo (não é campo novo):
+        # `calcular_estatisticas`/`evolucao_metricas_expandida` já
+        # excluem por padrão, e Histórico/Grid/Galeria já filtram
+        # `is_simulated=False`. Se a Conta não resolver (dado legado
+        # ambíguo), não mexe em `is_simulated` — cai no default de
+        # `novo_trade` (False), mesmo comportamento de sempre pra MT5.
+        id_conta_resolvida = contas_ativos.resolver_conta_legado(conta_linha)
+        tipo_conta_resolvido = contas_ativos.tipo_conta_da_conta(id_conta_resolvida)
+        if tipo_conta_resolvido is not None:
+            campos["is_simulated"] = (tipo_conta_resolvido == contas_ativos.TIPO_CONTA_SIMULADOR)
         campos.update(campos_classificacao)  # estrategia_tags/sala_analise/tags_setup_erro/etc. — decisão do usuário
 
         imagem_bytes = None
@@ -4785,7 +6866,7 @@ def finalizar_posicao(
     id_trade = registrar_trade(campos, imagem_bytes=imagem_bytes)
     if id_trade is None:
         return None  # trava do diário ocupada — rascunho preservado, usuário tenta de novo
-    _marcar_tickets_finalizados([id_posicao], id_trade)
+    _marcar_tickets_finalizados([id_posicao], id_trade, conta=conta_linha)
 
     with persistencia.lock_posicoes_abertas(
             tentativas=cfg.DIARIO_LOCK_USUARIO_TENTATIVAS,
@@ -4910,6 +6991,121 @@ def finalizar_par_hedge(
                 perna_entrada.get("sl"), perna_entrada.get("tp"),
             ),
             "obs": narrativa_par,
+            "imagens_adicionais": imagens_restantes,
+        }
+        campos.update(campos_classificacao)
+
+        imagem_bytes = None
+        if imagem_principal:
+            caminho_img = cfg.PASTA_DIARIO_IMAGENS / imagem_principal
+            if caminho_img.exists():
+                imagem_bytes = caminho_img.read_bytes()
+
+    id_trade = registrar_trade(campos, imagem_bytes=imagem_bytes)
+    if id_trade is None:
+        return None
+    _marcar_tickets_finalizados([ticket_a, ticket_b], id_trade)
+
+    with persistencia.lock_posicoes_abertas(
+            tentativas=cfg.DIARIO_LOCK_USUARIO_TENTATIVAS,
+            espera_segundos=cfg.DIARIO_LOCK_USUARIO_ESPERA_S) as adquirida:
+        if not adquirida:
+            return id_trade
+        df = persistencia.carregar_posicoes_abertas()
+        if df is not None and not df.empty:
+            df_restante = df[~df["id_posicao"].isin([ticket_a, ticket_b])]
+            persistencia.salvar_posicoes_abertas(df_restante)
+    return id_trade
+
+
+def finalizar_scale_in(
+    ticket_a: int,
+    ticket_b: int,
+    campos_classificacao: dict,
+    imagem_principal: str | None = None,
+) -> int | None:
+    """
+    Equivalente a `finalizar_par_hedge`, mas pra um grupo de scale-in (ver
+    `detectar_scale_in`) — grava 1 único trade líquido em
+    `diario_trades.parquet` somando as 2 pernas de MESMA direção, em vez
+    de 2 linhas separadas. Classificação (tags/sala/notas/imagens) vem da
+    perna mais ANTIGA — mesmo critério de `finalizar_par_hedge`.
+
+    Só finaliza um grupo já genuinamente FECHADO nas 2 pernas — ver a
+    trava logo abaixo (`grupo["status"] == STATUS_POSICAO_ABERTA`): a UI
+    nunca deveria oferecer "Finalizar" pra um scale-in ainda rodando (ele
+    aparece na aba Posição normal, não em "Pendente de Classificação", ver
+    `_preparar_registros_posicao`), mas o backend recusa mesmo assim, pra
+    nunca gravar um trade com saída inventada.
+    """
+    with persistencia.lock_posicoes_abertas(
+            tentativas=cfg.DIARIO_LOCK_USUARIO_TENTATIVAS,
+            espera_segundos=cfg.DIARIO_LOCK_USUARIO_ESPERA_S) as adquirida:
+        if not adquirida:
+            return None
+        ja_finalizados = _tickets_ja_finalizados()
+        if int(ticket_a) in ja_finalizados or int(ticket_b) in ja_finalizados:
+            return None
+        df = persistencia.carregar_posicoes_abertas()
+        if df is None or df.empty:
+            return None
+        ids_presentes = set(df["id_posicao"])
+        if ticket_a not in ids_presentes or ticket_b not in ids_presentes:
+            return None
+
+        grupo = next((g for g in detectar_scale_in(df)
+                      if {g["ticket_a"], g["ticket_b"]} == {ticket_a, ticket_b}), None)
+        if grupo is None:
+            return None
+        if grupo["status"] == STATUS_POSICAO_ABERTA:
+            return None
+
+        linha_a = df[df["id_posicao"] == ticket_a].iloc[0].to_dict()
+        linha_b = df[df["id_posicao"] == ticket_b].iloc[0].to_dict()
+        if linha_a["datetime_entrada"] <= linha_b["datetime_entrada"]:
+            perna_entrada, perna_saida = linha_a, linha_b
+        else:
+            perna_entrada, perna_saida = linha_b, linha_a
+
+        pnl_pontos, pnl_reais = grupo["pnl_pontos"], grupo["pnl_reais"]
+        preco_saida_grupo, datetime_saida_grupo = grupo["preco_saida"], grupo["datetime_saida"]
+
+        notas = _para_lista(perna_entrada.get("notas_cronologicas"))
+        narrativa = "\n".join(f"[{n['hora']}] {n['texto']}" for n in notas) or None
+        narrativa_grupo = (
+            f"[scale-in — tickets MT5 {int(perna_entrada['id_posicao'])} (1ª entrada) "
+            f"+ {int(perna_saida['id_posicao'])} (contrato adicionado)]"
+            + (f"\n{narrativa}" if narrativa else "")
+        )
+
+        imagens_galeria = _para_lista(perna_entrada.get("imagens_em_andamento"))
+        imagens_restantes = [img for img in imagens_galeria if img != imagem_principal]
+
+        campos = {
+            "estrategia_tags": _para_lista(perna_entrada.get("estrategia_tags_preliminar")),
+            "sala_analise": perna_entrada.get("sala_analise_preliminar"),
+            "alvo_pontos": perna_entrada.get("alvo_pontos_preliminar"),
+            "stop_pontos": perna_entrada.get("stop_pontos_preliminar"),
+            "nivel_sr_referencia": perna_entrada.get("nivel_sr_referencia_preliminar"),
+            "resumo_operacional": perna_entrada.get("resumo_operacional_preliminar"),
+            "emo_confianca": perna_entrada.get("emo_confianca_preliminar"),
+            "emo_humor": perna_entrada.get("emo_humor_preliminar"),
+            "emo_energia": perna_entrada.get("emo_energia_preliminar"),
+            "emo_atencao": perna_entrada.get("emo_atencao_preliminar"),
+            "emo_presenca": perna_entrada.get("emo_presenca_preliminar"),
+            "tags_emocionais": _para_lista(perna_entrada.get("tags_emocionais_preliminar")),
+            "sentimento_mercado": perna_entrada.get("sentimento_mercado_preliminar"),
+            "ativo": grupo["ativo"], "contrato": grupo["contrato"],
+            "tipo_operacao": grupo["tipo_operacao"], "lote": grupo["volume"],
+            "preco_entrada": grupo["preco_entrada"], "datetime_entrada": grupo["datetime_entrada"],
+            "preco_saida": preco_saida_grupo, "datetime_saida": datetime_saida_grupo,
+            "resultado_pontos": pnl_pontos, "saldo_operacao_reais": pnl_reais,
+            "data_op": pd.Timestamp(grupo["datetime_entrada"]).date(),
+            "tipo_saida": derivar_tipo_saida(
+                perna_entrada["tipo_operacao"], perna_entrada["preco_entrada"], preco_saida_grupo,
+                perna_entrada.get("sl"), perna_entrada.get("tp"),
+            ),
+            "obs": narrativa_grupo,
             "imagens_adicionais": imagens_restantes,
         }
         campos.update(campos_classificacao)

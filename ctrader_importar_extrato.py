@@ -119,6 +119,28 @@ def parsear_extrato_html(conteudo: str | bytes) -> pd.DataFrame:
                 "preco_entrada": _num(preco_entrada), "preco_saida": _num(preco_fecho),
                 "lote": _num(qtd), "saldo_usd": _num(usd_liq), "pips": _num(pips),
             })
+        elif len(campos) == 14:
+            # Completo SEM Swap (mesmo formato real do Jesué já corrigido em
+            # `parsear_extrato_xlsx`, 2026-08-06 — risco já previsto no
+            # comentário de lá, confirmado agora com o .htm real dele:
+            # Símbolo(0) Direção abertura(1) Direção fecho(2) Horário
+            # abertura(3) Hora fecho(4) Preço entrada(5) Preço fecho(6)
+            # Quantidade(7) Comissão(8) $ brutos(9) $ líquidos(10) Saldo $(11)
+            # Pips(12) Canal(13) — cada campo a partir de Comissão desloca 1
+            # posição pra trás em relação ao "completo" de 15 campos.
+            (simbolo, dir_abertura, _dir_fecho, hora_abertura, hora_fecho,
+             preco_entrada, preco_fecho, qtd, _comissao, _brutos,
+             usd_liq, _saldo_conta, pips, _canal) = campos
+            tipo_operacao = _direcao(dir_abertura)
+            if tipo_operacao is None:
+                continue
+            linhas.append({
+                "ativo": simbolo.strip(), "tipo_operacao": tipo_operacao,
+                "datetime_entrada": _data(hora_abertura),
+                "datetime_saida": _data(hora_fecho),
+                "preco_entrada": _num(preco_entrada), "preco_saida": _num(preco_fecho),
+                "lote": _num(qtd), "saldo_usd": _num(usd_liq), "pips": _num(pips),
+            })
         elif len(campos) == 8:
             # Formato básico (sem horário de entrada).
             simbolo, direcao, hora_fecho, preco_entrada, preco_fecho, qtd, usd_liq, _saldo_conta = campos
@@ -140,8 +162,21 @@ def parsear_extrato_xlsx(conteudo_bytes: bytes) -> pd.DataFrame:
     """Extrai a mesma tabela "Histórico" da versão .xlsx do extrato (aba
     'Records'). Lida por POSIÇÃO de coluna, não por nome — os cabeçalhos
     acentuados vêm com encoding inconsistente dependendo do exportador,
-    posição é o único contrato estável. Suporta os dois formatos (básico/
-    completo), detectados pelo número de colunas da planilha."""
+    posição é o único contrato estável. Suporta os três formatos (básico/
+    completo/completo-sem-swap), detectados pelo número de colunas da
+    planilha.
+
+    Bug real 2026-08-06 (Jesué: "não estou conseguindo importar trades",
+    "Nenhum trade reconhecido nesse arquivo"): a exportação real dele tem
+    14 colunas, não 15 — sem a coluna "Swap" (conta sem custo de
+    overnight, ou desmarcada na hora de exportar). O parser só conhecia
+    15 (completo) ou 8/9 (básico, sem Direção de fecho/Horário de
+    abertura) — as 14 colunas caíam no branch "básico", que lê `row.
+    iloc[2]` (na verdade "Direção de fecho", texto) como hora de fecho e
+    `row.iloc[3]` (na verdade um Timestamp de "Horário de abertura") como
+    preço — `float()` de um Timestamp explode com `TypeError`, capturado
+    pelo `except` genérico, e a linha inteira era descartada em silêncio.
+    Resultado: TODA linha pulava, arquivo inteiro "sem trade nenhum"."""
     df_raw = pd.read_excel(io.BytesIO(conteudo_bytes), sheet_name=0, header=0)
     n_cols = df_raw.shape[1]
     linhas = []
@@ -161,6 +196,24 @@ def parsear_extrato_xlsx(conteudo_bytes: bytes) -> pd.DataFrame:
                     "preco_entrada": float(row.iloc[5]), "preco_saida": float(row.iloc[6]),
                     "lote": float(row.iloc[7]), "saldo_usd": float(row.iloc[11]),
                     "pips": float(row.iloc[13]),
+                })
+            elif n_cols == 14:
+                # Completo SEM Swap (formato real do Jesué, 2026-08-06):
+                # Símbolo(0) Direção abertura(1) Direção fecho(2) Horário
+                # abertura(3) Hora fecho(4) Preço entrada(5) Preço fecho(6)
+                # Quantidade(7) Comissão(8) $ brutos(9) $ líquidos(10)
+                # Saldo $(11) Pips(12) Canal(13) — cada campo a partir de
+                # Comissão desloca 1 posição pra trás em relação ao
+                # "completo" de 15 colunas.
+                tipo_operacao = _direcao(str(row.iloc[1]))
+                if tipo_operacao is None:
+                    continue
+                linhas.append({
+                    "ativo": str(row.iloc[0]).strip(), "tipo_operacao": tipo_operacao,
+                    "datetime_entrada": _data(row.iloc[3]), "datetime_saida": _data(row.iloc[4]),
+                    "preco_entrada": float(row.iloc[5]), "preco_saida": float(row.iloc[6]),
+                    "lote": float(row.iloc[7]), "saldo_usd": float(row.iloc[10]),
+                    "pips": float(row.iloc[12]),
                 })
             else:
                 # Formato básico: Símbolo(0) Direção abertura(1) Hora

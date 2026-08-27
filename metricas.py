@@ -820,6 +820,347 @@ def analisar_rastreador_tendencia(df: pd.DataFrame) -> dict:
     return {'tiers': tiers, 'mme21': mme21_analise}
 
 
+# =============================================================================
+# Alinhamento de Médias (renomeado 2026-08-19 — nomenclatura de mercado
+# genérica, sem vínculo a curso/professor específico; nome anterior
+# "Método Prime") — setup PRÓPRIO dentro do RASTREADOR DE TENDÊNCIA,
+# separado da MME21 acima (Jesué: "é um setup diferente da MME21 que
+# usamos") e do Price Action (S/R) — ver `config_backtest` (bloco
+# "Alinhamento de Médias") pros períodos. Só o gráfico de 5 minutos é
+# coberto por esta implementação.
+# =============================================================================
+
+def _serie_mme9_alinhamento(df: pd.DataFrame) -> pd.Series:
+    """MME9 (Média Móvel Exponencial de 9 períodos) sobre o close do M5 —
+    referência de prazo mais curto."""
+    return df['close'].ewm(span=cfg.ALINHAMENTO_MME_CURTA, adjust=False).mean()
+
+
+def _serie_mma20_alinhamento(df: pd.DataFrame) -> pd.Series:
+    """MMA20 (Média Móvel Aritmética de 20 períodos) sobre o close do M5 —
+    referência de prazo intermediário."""
+    return df['close'].rolling(cfg.ALINHAMENTO_MMA_MEDIA).mean()
+
+
+def _serie_mma200_alinhamento(df: pd.DataFrame) -> pd.Series:
+    """MMA200 (Média Móvel Aritmética de 200 períodos) sobre o close do
+    M5 — média de longo prazo, só usada aqui como CONTEXTO (candle tem
+    que ficar do lado certo dela), nunca cruzada de propósito."""
+    return df['close'].rolling(cfg.ALINHAMENTO_MMA_LONGA).mean()
+
+
+def _serie_vwap_alinhamento(df: pd.DataFrame) -> pd.Series:
+    """VWAP ancorada no pregão (reseta a cada dia, preço típico
+    (H+L+C)/3 ponderado por volume). Bug real corrigido 2026-08-12:
+    esta função foi escrita esperando uma coluna `volume_ticks` que NUNCA
+    existiu no schema real de `data/base_processada/{ativo}_candles.parquet`
+    (WIN/WDO trazem `vol_comprador`+`vol_vendedor`, ver features.py —
+    quebrava com `AttributeError` em produção, só descoberto testando ao
+    vivo). XAUUSD/EURUSD (cTrader) não trazem volume nenhum no feed local
+    — degrada pra peso uniforme (TWAP) em vez de quebrar, nunca inventa um
+    volume que não existe."""
+    preco_tipico = (df['high'] + df['low'] + df['close']) / 3
+    if 'vol_comprador' in df.columns and 'vol_vendedor' in df.columns:
+        volume = (pd.to_numeric(df['vol_comprador'], errors='coerce').fillna(0.0)
+                  + pd.to_numeric(df['vol_vendedor'], errors='coerce').fillna(0.0))
+    else:
+        volume = pd.Series(1.0, index=df.index)
+    dia = df['datetime'].dt.date
+    pv_acum = (preco_tipico * volume).groupby(dia).cumsum()
+    vol_acum = volume.groupby(dia).cumsum().replace(0, np.nan)
+    return pv_acum / vol_acum
+
+
+def _serie_mme9_15m(df: pd.DataFrame) -> pd.Series:
+    """"MME9-15m" — Média Móvel Exponencial de 9 períodos do fechamento do
+    gráfico de 15 minutos, projetada de volta pro índice do M5 (leitura de
+    referência de prazo mais longo no intraday). Resample local a partir
+    do M5 já carregado (sem novo fetch) + EMA9 sobre esse fechamento.
+
+    Cuidado de look-ahead: o fechamento do bucket M15 [09:00,09:15) só é
+    conhecido ÀS 09:15, não em 09:00 — por isso o índice da série M15 é
+    deslocado +15min ANTES de reindexar/ffill pro M5 (um candle M5 de
+    09:05 nunca pode "ver" um fechamento de M15 que só existe às 09:15).
+    Sem esse deslocamento, `reindex(..., method='ffill')` vazaria dado do
+    futuro pros candles M5 dentro do bucket M15 ainda em formação."""
+    m15 = df.set_index('datetime')['close'].resample(cfg.ALINHAMENTO_MME9_15M_TIMEFRAME, label='left', closed='left').last().dropna()
+    mme9_m15 = m15.ewm(span=cfg.ALINHAMENTO_MME9_15M_PERIODO, adjust=False).mean()
+    deslocamento = pd.Timedelta(cfg.ALINHAMENTO_MME9_15M_TIMEFRAME)
+    mme9_m15.index = mme9_m15.index + deslocamento
+    mme9_15m = mme9_m15.reindex(df['datetime'], method='ffill')
+    mme9_15m.index = df.index
+    return mme9_15m
+
+
+def series_alinhamento_medias(df: pd.DataFrame) -> dict[str, pd.Series]:
+    """As 5 séries do Alinhamento de Médias (MME9/VWAP/MMA20/MMA200/
+    MME9-15m), calculadas 1x sobre o histórico completo — nunca truncar
+    `df` antes (EMA/VWAP são recursivas/cumulativas, cold-start dá valor
+    errado), mesma doutrina de `_serie_mme21`."""
+    return {
+        'mme9': _serie_mme9_alinhamento(df), 'vwap': _serie_vwap_alinhamento(df),
+        'mma20': _serie_mma20_alinhamento(df), 'mma200': _serie_mma200_alinhamento(df),
+        'mme9_15m': _serie_mme9_15m(df),
+    }
+
+
+def alinhamento_medias_para_grafico(df: pd.DataFrame, n: int = 300) -> dict[str, list]:
+    """As 5 séries do Alinhamento de Médias no formato que o Lightweight
+    Charts espera pra uma linha (`addLineSeries`+`setData`) — mesmo
+    formato de `mme21_para_grafico`, um dict por nome de média. Calcula
+    sobre o histórico completo (nunca truncar antes) e só serializa os
+    últimos `n` pontos de cada série — gráfico dedicado (pedido do Jesué:
+    "merece um gráfico exclusivo", separado do Price Action pra não
+    misturar os 2 setups)."""
+    if df is None or df.empty:
+        return {}
+    series = series_alinhamento_medias(df)
+    d = df[['datetime']].tail(n)
+    saida = {}
+    for nome, s in series.items():
+        valores = s.tail(n)
+        saida[nome] = [
+            {'time': int(pd.Timestamp(dt).timestamp()), 'value': float(v)}
+            for dt, v in zip(d['datetime'], valores) if pd.notna(v)
+        ]
+    return saida
+
+
+def analisar_alinhamento_medias(df: pd.DataFrame) -> dict:
+    """
+    Padrão de alinhamento de médias — DIFERENTE da MME21 (`analisar_mme21`
+    acima): não é uma leitura de toques/força ao longo do tempo, é um
+    padrão BINÁRIO sobre o ÚLTIMO CANDLE FECHADO — quantas das 4 médias
+    (MME9, VWAP, MMA20, MME9-15m) cruzam o candle (`low <= média <= high`),
+    e se o FECHAMENTO ficou do lado certo delas (confirma força — não é
+    só a sombra tocando de raspão).
+
+    Regras adotadas, lado de COMPRA:
+    - MME9-15m SEMPRE precisa cruzar — sem ela, não há sustentação de
+      compra na mesma faixa de preço na referência de prazo mais longo,
+      inválido mesmo se as outras 3 cruzarem.
+    - MME9 e VWAP também precisam cruzar.
+    - Fechamento tem que ficar ACIMA de todas as médias que cruzaram.
+    - "Confluência forte" (útil pra lote cheio, contexto mais forte) = as
+      4 médias cruzam, incluindo MMA20, com MMA200 mantendo-se ABAIXO do
+      candle. "Confluência parcial" (ainda válida) = só MME9+VWAP+
+      MME9-15m cruzam, MMA20/MMA200 ficam de fora.
+    - Qualquer outra combinação é inválida (sem confluência).
+
+    Lado de VENDA é o espelho simétrico (fechamento ABAIXO das médias,
+    MMA200 acima) — extrapolado por simetria a partir do lado de compra
+    (sinalizado em `simetria`).
+
+    Retorna `None`/`tem_dado=False` se não houver candle suficiente pra
+    calcular MMA200 (a média mais longa) ainda.
+    """
+    if df is None or df.empty or len(df) < cfg.ALINHAMENTO_MMA_LONGA:
+        return {'tem_dado': False, 'mensagem': 'Base de dados insuficiente (precisa de pelo menos '
+                                                 f'{cfg.ALINHAMENTO_MMA_LONGA} candles pra MMA200).'}
+
+    series = series_alinhamento_medias(df)
+    candle = df.iloc[-1]
+    low, high, close = float(candle['low']), float(candle['high']), float(candle['close'])
+    valores = {nome: float(s.iloc[-1]) for nome, s in series.items()}
+    if any(pd.isna(v) for v in valores.values()):
+        return {'tem_dado': False, 'mensagem': 'Médias ainda aquecendo (sem valor suficiente pra alguma delas).'}
+
+    cortando = {nome: (low <= v <= high) for nome, v in valores.items() if nome != 'mma200'}
+    direcao_candle = 'alta' if close > float(candle['open']) else ('baixa' if close < float(candle['open']) else 'doji')
+
+    obrigatorias = ('mme9', 'vwap', 'mme9_15m')
+    tem_obrigatorias = all(cortando[m] for m in obrigatorias)
+    lado_certo = lambda v: (close >= v) if direcao_candle == 'alta' else (close <= v)
+    fechamento_lado_certo = all(lado_certo(valores[m]) for m in obrigatorias if cortando[m])
+    mma200_contexto_ok = (close > valores['mma200']) if direcao_candle == 'alta' else (close < valores['mma200'])
+
+    exemplo = None
+    if tem_obrigatorias and fechamento_lado_certo:
+        exemplo = 1 if (cortando['mma20'] and mma200_contexto_ok) else 2
+    valido = exemplo is not None
+
+    # Pullback = a média (entre as que cruzaram) mais perto do fechamento —
+    # entrada mais conservadora quando a correlação pede tiro curto em vez
+    # de lote cheio na máxima/mínima do candle-gatilho.
+    medias_cruzando = [m for m in obrigatorias if cortando[m]] + (['mma20'] if cortando.get('mma20') else [])
+    pullback_media = None
+    if medias_cruzando:
+        pullback_media = min(medias_cruzando, key=lambda m: abs(valores[m] - close))
+
+    if not valido:
+        motivo = ('MME9-15m não cruzou o candle — sem sustentação na referência de prazo mais longo nessa faixa.'
+                   if not cortando['mme9_15m']
+                   else 'Fechamento não ficou do lado certo das médias que cruzaram (só sombra tocou).'
+                   if tem_obrigatorias and not fechamento_lado_certo
+                   else 'MME9 e/ou VWAP não cruzaram o candle junto com a MME9-15m.')
+    else:
+        motivo = None
+
+    return {
+        'tem_dado': True, 'mensagem': None,
+        'candle_datetime': candle['datetime'], 'direcao_candle': direcao_candle,
+        'candle': {'open': float(candle['open']), 'high': high, 'low': low, 'close': close},
+        'valores_medias': valores, 'cortando': cortando,
+        'exemplo': exemplo, 'valido': valido, 'motivo_invalido': motivo,
+        'pullback_media': pullback_media,
+        'simetria': direcao_candle == 'baixa',  # True = extrapolado por simetria (venda, não coberta em detalhe)
+    }
+
+
+_NOME_MEDIA_ALINHAMENTO = {'mme9': 'MME9', 'vwap': 'VWAP', 'mma20': 'MMA20', 'mma200': 'MMA200', 'mme9_15m': 'MME9-15m'}
+
+
+def orientacao_entrada_alinhamento(padrao: dict | None, regime_correlacao: dict | None) -> dict:
+    """
+    Combina o padrão de candle (`analisar_alinhamento_medias`) com o
+    regime de correlação (`correlacao_ativos.classificar_regime_correlacao`,
+    já calculado alhures — recebido aqui como dict simples, sem importar
+    aquele módulo) pra decidir ONDE entrar e QUE TAMANHO usar:
+
+    - Nível 1-2 (correlação direta, lote cheio): entrada na máxima/mínima
+      do próprio candle-gatilho, sem esperar pullback.
+    - Nível 3-4 (trava, 50%): entrada só no `pullback_media` — tiro curto.
+    - Nível 5-6 (quebra-conta) ou sem leitura: evitar mesmo com padrão
+      válido — é o regime que mais estopa.
+    - Padrão inválido: sempre "sem entrada", independente da correlação.
+    """
+    if not padrao or not padrao.get('tem_dado') or not padrao.get('valido'):
+        return {'acao': 'sem_entrada', 'texto': 'Sem padrão de candle válido no momento — nada a fazer.'}
+    if not regime_correlacao or regime_correlacao.get('estilo') in (None, 'sem_leitura'):
+        return {'acao': 'sem_entrada',
+                'texto': 'Padrão de candle válido, mas sem leitura confiável de correlação ainda — aguarde.'}
+    lado = 'Compra' if padrao['direcao_candle'] == 'alta' else 'Venda'
+    if regime_correlacao['estilo'] == 'evitar':
+        return {'acao': 'evitar',
+                'texto': f'{lado} válida no candle, mas correlação em Quebra-Conta (nível {regime_correlacao["nivel"]}) — '
+                         'recomenda-se evitar operar esse padrão agora.'}
+    if regime_correlacao['estilo'] == 'lote_cheio':
+        extremo = 'máxima' if lado == 'Compra' else 'mínima'
+        return {'acao': 'entrada_extremo', 'lado': lado,
+                'texto': f'{lado} na {extremo} do candle-gatilho, lote cheio (correlação direta, nível '
+                         f'{regime_correlacao["nivel"]}) — alvo até a projeção de Fibo completa.',
+                'gerenciamento': TEXTO_GERENCIAMENTO_ALINHAMENTO}
+    # pullback (nível 3-4)
+    media_nome = _NOME_MEDIA_ALINHAMENTO.get(padrao['pullback_media'], padrao['pullback_media'])
+    return {'acao': 'entrada_pullback', 'lado': lado, 'media': padrao['pullback_media'],
+            'texto': f'{lado} só no pullback até a {media_nome}, 50% do lote (trava, nível {regime_correlacao["nivel"]}) — '
+                     'tiro curto, alvo só no 1º Fibo.',
+            'gerenciamento': TEXTO_GERENCIAMENTO_ALINHAMENTO}
+
+
+# Texto de gerenciamento — regras FIXAS de condução de trade do
+# Alinhamento de Médias, iguais pra compra e venda: mover o stop pro 0x0
+# depois de 80 pontos a favor, parcial de 50% no 1º alvo de Fibo, 30% no
+# 2º, encerra o resto no 3º, e depois do 0x0 arrastar o stop barra-a-barra
+# (máxima/mínima do candle que acabou de fechar). Só ORIENTAÇÃO EM TEXTO —
+# este projeto nunca envia ordens ao MT5 sozinho, mesma doutrina do Modo
+# Aprendizagem (log/sugestão, nunca execução automática).
+TEXTO_GERENCIAMENTO_ALINHAMENTO = (
+    'Gerenciamento: stop pro 0x0 depois de 80 pontos a favor · parcial de 50% no 1º alvo '
+    'de Fibo, 30% no 2º, encerra o resto no 3º · depois do 0x0, arraste o stop barra-a-barra '
+    '(na máxima/mínima do candle que acabou de fechar, a favor da operação).'
+)
+
+
+def _checar_alinhamento_medias(valores_medias: dict, close: float) -> str | None:
+    """Alinhamento (não cruzamento) das médias, condição do PIVÔ OCULTO —
+    sem um número exato publicado pra "médias alinhadas", só a ordem no
+    quadro (200 embaixo, depois MME9-15m, 20, VWAP, 9 em cima, pra alta).
+    Formalização adotada aqui: MME9 > VWAP > MMA20 > MMA200 em pilha
+    estrita (ou o espelho pra baixa) + MME9-15m do lado certo do
+    fechamento (não precisa estar numa posição exata na pilha — é uma
+    média de timeframe maior/degrau, não desliza suave como as outras).
+    Retorna 'alta'/'baixa'/None (nenhum alinhamento limpo)."""
+    mme9, vwap, mma20, mma200 = (valores_medias['mme9'], valores_medias['vwap'],
+                                  valores_medias['mma20'], valores_medias['mma200'])
+    mme9_15m = valores_medias['mme9_15m']
+    if mme9 > vwap > mma20 > mma200 and close > mme9_15m:
+        return 'alta'
+    if mme9 < vwap < mma20 < mma200 and close < mme9_15m:
+        return 'baixa'
+    return None
+
+
+def detectar_pivo_oculto(df: pd.DataFrame, ativo: str | None = None) -> dict:
+    """
+    "Pivô Oculto" — padrão DIFERENTE da Confluência 1/2
+    (`analisar_alinhamento_medias`): não é sobre médias cruzando o candle,
+    é sobre médias ALINHADAS (ver `_checar_alinhamento_medias`) + um
+    candle de corpo pequeno com sombra grande que, na leitura clássica de
+    candlestick, pareceria REVERSÃO (estrela cadente/martelo), mas nesta
+    leitura é CONTINUAÇÃO — a sombra grande é o fluxo institucional
+    absorvendo o lado contrário antes de continuar na direção da
+    tendência já alinhada.
+
+    - Alinhamento de ALTA + candle tipo estrela cadente (corpo pequeno,
+      sombra grande em cima, pouca sombra embaixo) = pivô oculto de ALTA
+      → entrada de compra na MÁXIMA do candle.
+    - Alinhamento de BAIXA + candle tipo martelo (corpo pequeno, sombra
+      grande embaixo, pouca sombra em cima) = pivô oculto de BAIXA →
+      entrada de venda na MÍNIMA do candle.
+    - Sem alinhamento de médias, o sinal não é autorizado (mesmo que o
+      candle tenha o formato certo) — `valido=False` sempre que
+      `alinhamento is None`, nunca inventa uma leitura clássica alternativa.
+
+    Esta função não restringe por timeframe — é o caller (dashboard.py)
+    que só chama isso sobre bases M5 (WIN/WDO/XAUUSD/EURUSD), coerente com
+    o resto do motor.
+
+    Retorna `None`/`tem_dado=False` se faltar dado (mesma exigência de
+    `analisar_alinhamento_medias` — MMA200 precisa de histórico suficiente).
+    """
+    if df is None or df.empty or len(df) < cfg.ALINHAMENTO_MMA_LONGA:
+        return {'tem_dado': False, 'mensagem': 'Base de dados insuficiente.', 'valido': False}
+
+    series = series_alinhamento_medias(df)
+    candle = df.iloc[-1]
+    valores = {nome: float(s.iloc[-1]) for nome, s in series.items()}
+    if any(pd.isna(v) for v in valores.values()):
+        return {'tem_dado': False, 'mensagem': 'Médias ainda aquecendo.', 'valido': False}
+
+    open_, high, low, close = (float(candle['open']), float(candle['high']),
+                                float(candle['low']), float(candle['close']))
+    range_total = high - low
+    if range_total <= 0:
+        return {'tem_dado': True, 'valido': False, 'motivo': 'Candle sem range (high == low).'}
+
+    corpo = abs(close - open_)
+    sombra_superior = high - max(open_, close)
+    sombra_inferior = min(open_, close) - low
+    razao = cfg.PIVO_OCULTO_RAZAO_SOMBRA_CORPO
+    sombra_oposta_max = cfg.PIVO_OCULTO_SOMBRA_OPOSTA_MAX_PCT * range_total
+    corpo_max = cfg.PIVO_OCULTO_CORPO_MAX_PCT * range_total
+
+    eh_estrela_cadente = (sombra_superior >= razao * max(corpo, 1e-9) and
+                           sombra_inferior <= sombra_oposta_max and corpo <= corpo_max)
+    eh_martelo = (sombra_inferior >= razao * max(corpo, 1e-9) and
+                  sombra_superior <= sombra_oposta_max and corpo <= corpo_max)
+
+    alinhamento = _checar_alinhamento_medias(valores, close)
+    stop_pontos = cfg.ALINHAMENTO_STOP_PONTOS.get(ativo)
+
+    if alinhamento == 'alta' and eh_estrela_cadente:
+        return {
+            'tem_dado': True, 'valido': True, 'direcao': 'alta', 'tipo_candle': 'estrela_cadente',
+            'preco_entrada': high, 'stop_pontos': stop_pontos, 'candle_datetime': candle['datetime'],
+            'texto': ('Pivô Oculto de ALTA — médias alinhadas pra cima e candle de estrela cadente '
+                       '(corpo pequeno, sombra grande em cima): leitura adotada é CONTINUAÇÃO, não reversão. '
+                       f'Compra na máxima ({high:,.0f}), stop fixo, alvo por projeção de Fibo do próprio candle.'),
+        }
+    if alinhamento == 'baixa' and eh_martelo:
+        return {
+            'tem_dado': True, 'valido': True, 'direcao': 'baixa', 'tipo_candle': 'martelo',
+            'preco_entrada': low, 'stop_pontos': stop_pontos, 'candle_datetime': candle['datetime'],
+            'texto': ('Pivô Oculto de BAIXA — médias alinhadas pra baixo e candle de martelo (corpo pequeno, '
+                       'sombra grande embaixo): leitura adotada é CONTINUAÇÃO, não reversão. '
+                       f'Venda na mínima ({low:,.0f}), stop fixo, alvo por projeção de Fibo do próprio candle.'),
+        }
+    return {'tem_dado': True, 'valido': False, 'alinhamento': alinhamento,
+            'motivo': ('Sem alinhamento de médias — sinal não autorizado mesmo com formato de candle certo.'
+                       if alinhamento is None
+                       else 'Médias alinhadas, mas o candle não tem o formato de estrela cadente/martelo esperado.')}
+
+
 def analisar_tracados(df: pd.DataFrame, tracados: pd.DataFrame) -> list:
     """
     Leitura quantitativa (toques/força/probabilidade) de cada traçado

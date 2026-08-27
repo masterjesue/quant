@@ -9,6 +9,7 @@
 import os
 import json
 import re
+import threading
 import time
 import pandas as pd
 from pathlib import Path
@@ -70,7 +71,7 @@ def lock_atualizacao():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -85,6 +86,10 @@ def lock_atualizacao():
 
 def _caminho_metadata(ativo: str) -> Path:
     return cfg.PASTA_BASE_PROCESSADA / f"{ativo}_metadata.parquet"
+
+
+_IO_RETRY_TENTATIVAS = 6
+_IO_RETRY_ESPERA_BASE_S = 0.35
 
 
 def _salvar_parquet_atomico(caminho: Path, df: pd.DataFrame):
@@ -108,11 +113,54 @@ def _salvar_parquet_atomico(caminho: Path, df: pd.DataFrame):
     um dashboard também escreve) — cada um troca o seu, "última escrita
     vence" continua sendo o comportamento, só que sem nunca expor um
     arquivo quebrado no meio do caminho.
-    """
+
+    RETRY adicionado 2026-08-23 — incidente real: posição real do
+    NinjaTrader (Tradeify) ficou travada "aberta" porque `os.replace()`
+    (atômico no SO, mas o Diário inteiro fica dentro de uma pasta
+    sincronizada pelo OneDrive) tomou `PermissionError [WinError 5]` de
+    forma praticamente CONTÍNUA por 30+ minutos seguidos — não foi 1
+    falha transitória isolada como nos incidentes anteriores, foi uma
+    disputa sustentada entre múltiplos processos (MT5/cTrader worker/
+    NinjaTrader, todos escrevendo o MESMO `posicoes_abertas.parquet`) E o
+    próprio filtro de sincronização do OneDrive (`cldflt.sys`), que abre/
+    lê o arquivo por fora da trava (`lock_posicoes_abertas`) — essa trava
+    só serializa os ESCRITORES desta aplicação entre si, nunca cobre o
+    OneDrive. Sem retry, cada ciclo de sync simplesmente desistia e o
+    fechamento detectado no ciclo anterior nunca chegava a ser persistido.
+    Retry curto com backoff crescente (~0.35s, 0.7s, 1.05s...) absorve a
+    janela de contenção sem mascarar uma falha genuína (se `caminho_tmp`
+    já não existir por outro motivo, ainda levanta — só `PermissionError`
+    no `os.replace()` em si é retentado)."""
     _limpar_temporarios_orfaos(caminho.parent)
     caminho_tmp = caminho.with_name(f"{caminho.stem}.tmp{os.getpid()}{caminho.suffix}")
     df.to_parquet(caminho_tmp, index=False)
-    os.replace(caminho_tmp, caminho)
+    for tentativa in range(_IO_RETRY_TENTATIVAS):
+        try:
+            os.replace(caminho_tmp, caminho)
+            return
+        except PermissionError:
+            if tentativa == _IO_RETRY_TENTATIVAS - 1:
+                raise
+            time.sleep(_IO_RETRY_ESPERA_BASE_S * (tentativa + 1))
+
+
+def _ler_parquet_resiliente(caminho: Path) -> pd.DataFrame:
+    """Contraparte de leitura do retry acima (2026-08-23) — mesmo
+    incidente real: um LEITOR (não só o escritor) pode pegar o mesmo
+    arquivo num instante em que o filtro de sincronização do OneDrive
+    está interferindo (visto ao vivo no log: `pyarrow.lib.ArrowInvalid:
+    Parquet file size is 0 bytes` E `magic bytes not found in footer`,
+    minutos depois o MESMO arquivo lido de novo estava perfeito). Usa só
+    nos arquivos sob disputa real de múltiplos processos concorrentes
+    (posições abertas, contas) — não é o `pd.read_parquet` padrão do
+    resto do módulo, que lê arquivos mais estáveis/menos concorridos."""
+    for tentativa in range(_IO_RETRY_TENTATIVAS):
+        try:
+            return pd.read_parquet(caminho)
+        except Exception:  # ArrowInvalid, PermissionError, OSError — todos transitórios aqui
+            if tentativa == _IO_RETRY_TENTATIVAS - 1:
+                raise
+            time.sleep(_IO_RETRY_ESPERA_BASE_S * (tentativa + 1))
 
 
 _TEMPORARIOS_JA_LIMPOS = False
@@ -319,7 +367,7 @@ def lock_diario(tentativas: int = 1, espera_segundos: float = 0.15):
         try:
             fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             if tentativa + 1 >= max(1, tentativas):
                 yield False
                 return
@@ -335,21 +383,58 @@ def lock_diario(tentativas: int = 1, espera_segundos: float = 0.15):
             pass
 
 
+# Cache por mtime (não TTL cego) — bug real 2026-08-15 (hard test de
+# performance, DEPOIS corrigido no mesmo dia por um teste real que
+# pegou): `carregar_diario()` é chamado por `diario_trade.listar_trades()`,
+# que tem 16 call-sites internos — um único render de "Estratégias"/
+# "Histórico" relê o parquet do disco 2-6x. A 1ª versão disto usava TTL
+# cego (2s) invalidado só por `salvar_diario` — quebrou de verdade
+# `testes/teste_duplicacao.py`: o padrão sancionado de teste deste projeto
+# (`reset()`, ver CLAUDE.md "Testing conventions") apaga o parquet de
+# scratch DIRETO (`f.unlink()`), contornando `salvar_diario` por completo,
+# e o cache continuava servindo o df antigo por até 2s depois do arquivo
+# já não existir mais — vazando trade de um cenário de teste pro
+# seguinte. Corrigido comparando `stat().st_mtime` do arquivo a cada
+# chamada (um `stat()` é muito mais barato que reler+reparsear o parquet,
+# mas sempre reflete a verdade do disco na hora — nunca fica cego a uma
+# escrita/remoção feita por fora de `salvar_diario`, seja em teste ou em
+# produção).
+_cache_diario: tuple[float, pd.DataFrame] | None = None  # (mtime, df)
+
+
 def salvar_diario(df: pd.DataFrame):
     """Salva a tabela completa do diário de trades (uma operação = uma linha)."""
+    global _cache_diario
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_diario(), index=False)
+    _salvar_parquet_atomico(_caminho_diario(), df)
+    _cache_diario = None
     print(f"[persistencia] diário: {len(df)} trades salvos em {_caminho_diario()}")
 
 
 def carregar_diario() -> pd.DataFrame | None:
-    """Carrega a tabela do diário. Retorna None se ainda não existir (antes da 1ª migração/trade)."""
+    """Carrega a tabela do diário. Retorna None se ainda não existir (antes da 1ª migração/trade).
+
+    IMPORTANTE: vários chamadores fazem `df = carregar_diario()` e depois
+    mutam esse `df` IN-PLACE (`df.at[idx, 'campo'] = valor`, ex:
+    `atualizar_trade`/correção de ativo pendente) antes de salvar de
+    volta. Sem o `.copy()` abaixo, todo chamador dentro da mesma janela de
+    cache receberia o MESMO objeto DataFrame — uma mutação in-place de um
+    chamador vazaria pros demais (inclusive leitores concorrentes fora da
+    trava de escrita) e podia corromper leitura/gravação real do diário.
+    Sempre devolve uma cópia independente; o cache guarda só o original
+    intocado."""
+    global _cache_diario
     caminho = _caminho_diario()
     if not caminho.exists():
+        _cache_diario = None
         return None
-    df = pd.read_parquet(caminho)
+    mtime = caminho.stat().st_mtime
+    if _cache_diario is not None and _cache_diario[0] == mtime:
+        return _cache_diario[1].copy()
+    df = _ler_parquet_resiliente(caminho)
     print(f"[persistencia] diário: {len(df)} trades carregados de {caminho}")
-    return df
+    _cache_diario = (mtime, df)
+    return df.copy()
 
 
 def _caminho_reconciliacao() -> Path:
@@ -364,7 +449,7 @@ def salvar_reconciliacao(df: pd.DataFrame):
     qualquer momento, não histórico do próprio trade.
     """
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_reconciliacao(), index=False)
+    _salvar_parquet_atomico(_caminho_reconciliacao(), df)
     print(f"[persistencia] reconciliação: {len(df)} linhas salvas em {_caminho_reconciliacao()}")
 
 
@@ -388,7 +473,7 @@ def salvar_aderencia_tracados(df: pd.DataFrame):
     histórico imutável do próprio trade. Substitui `salvar_aderencia_sr`
     (2026-07-21, Fase 3.2 — motor automático de S/R desativado)."""
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_aderencia_tracados(), index=False)
+    _salvar_parquet_atomico(_caminho_aderencia_tracados(), df)
     print(f"[persistencia] aderência aos traçados: {len(df)} linhas salvas em {_caminho_aderencia_tracados()}")
 
 
@@ -478,7 +563,7 @@ def lock_sugestoes_estruturais():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -521,7 +606,7 @@ def salvar_padroes_comportamentais(df: pd.DataFrame):
     momento, não histórico imutável do próprio trade.
     """
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_padroes_comportamentais(), index=False)
+    _salvar_parquet_atomico(_caminho_padroes_comportamentais(), df)
     print(f"[persistencia] padrões comportamentais: {len(df)} linhas salvas em {_caminho_padroes_comportamentais()}")
 
 
@@ -595,7 +680,7 @@ def lock_estrategias():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -610,7 +695,7 @@ def lock_estrategias():
 
 def salvar_estrategias(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_estrategias(), index=False)
+    _salvar_parquet_atomico(_caminho_estrategias(), df)
 
 
 def carregar_estrategias() -> pd.DataFrame | None:
@@ -622,7 +707,7 @@ def carregar_estrategias() -> pd.DataFrame | None:
 
 def salvar_checklist_pretrade(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_checklist_pretrade(), index=False)
+    _salvar_parquet_atomico(_caminho_checklist_pretrade(), df)
 
 
 def carregar_checklist_pretrade() -> pd.DataFrame | None:
@@ -634,7 +719,7 @@ def carregar_checklist_pretrade() -> pd.DataFrame | None:
 
 def salvar_gerenciamento_risco(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_gerenciamento_risco(), index=False)
+    _salvar_parquet_atomico(_caminho_gerenciamento_risco(), df)
 
 
 def carregar_gerenciamento_risco() -> pd.DataFrame | None:
@@ -646,7 +731,7 @@ def carregar_gerenciamento_risco() -> pd.DataFrame | None:
 
 def salvar_tags_setup_erro(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_tags_setup_erro(), index=False)
+    _salvar_parquet_atomico(_caminho_tags_setup_erro(), df)
 
 
 def carregar_tags_setup_erro() -> pd.DataFrame | None:
@@ -658,7 +743,7 @@ def carregar_tags_setup_erro() -> pd.DataFrame | None:
 
 def salvar_tags_emocionais(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_tags_emocionais(), index=False)
+    _salvar_parquet_atomico(_caminho_tags_emocionais(), df)
 
 
 def carregar_tags_emocionais() -> pd.DataFrame | None:
@@ -678,7 +763,7 @@ def _caminho_janelas() -> Path:
 
 def salvar_sessoes(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_sessoes(), index=False)
+    _salvar_parquet_atomico(_caminho_sessoes(), df)
 
 
 def carregar_sessoes() -> pd.DataFrame | None:
@@ -690,11 +775,155 @@ def carregar_sessoes() -> pd.DataFrame | None:
 
 def salvar_janelas(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_janelas(), index=False)
+    _salvar_parquet_atomico(_caminho_janelas(), df)
 
 
 def carregar_janelas() -> pd.DataFrame | None:
     caminho = _caminho_janelas()
+    if not caminho.exists():
+        return None
+    return pd.read_parquet(caminho)
+
+
+# -----------------------------------------------------------------------------
+# ATIVOS / CONTAS / CARTEIRAS (Gerenciamento de Contas e Carteiras,
+# 2026-08-14) — substitui o cadastro hardcoded de `config_backtest.py`
+# (`ATIVOS_DIARIO`, `VALOR_PONTO`, `CONTA_NINJATRADER` etc., que viram só
+# "seed default" pro primeiro uso, nunca apagados — ver `contas_ativos.py`)
+# por 3 catálogos editáveis. Duas travas, não uma só:
+# - `lock_ativos()` é PRÓPRIA (não reaproveita `lock_estrategias()`) porque
+#   Ativos é escrito tanto por humano (CRUD na tela nova) quanto por
+#   thread de sync em background (auto-descoberta ao vivo) — dividir a
+#   trava com a tela de Estratégias criaria contenção sem necessidade
+#   (um clique em Estratégias esperando uma thread de sync terminar).
+# - `lock_contas()` também é própria, e Carteiras COMPARTILHA essa trava
+#   com Contas (mesma tela, mesmo humano editando os dois juntos — mesmo
+#   espírito de Sessão/Janela dividindo `lock_estrategias()`).
+# -----------------------------------------------------------------------------
+
+def _caminho_ativos() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "diario_ativos.parquet"
+
+
+def _caminho_ativos_lock() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / '.ativos.lock'
+
+
+@contextmanager
+def lock_ativos():
+    """Mesmo mecanismo de `lock_estrategias()` (criação atômica via
+    O_EXCL) — trava PRÓPRIA, não compartilhada, porque o catálogo de
+    Ativos tem 2 escritores (humano via CRUD + thread de sync em
+    background via auto-descoberta), diferente de Estratégias/Sessões/
+    Janelas (só humano, mesma tela)."""
+    caminho = _caminho_ativos_lock()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+
+    if caminho.exists():
+        try:
+            idade = time.time() - caminho.stat().st_mtime
+        except FileNotFoundError:
+            idade = 0
+        if idade > _LOCK_STALE_SEGUNDOS:
+            try:
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
+
+    try:
+        fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except (FileExistsError, PermissionError):
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        try:
+            caminho.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def salvar_ativos(df: pd.DataFrame):
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    _salvar_parquet_atomico(_caminho_ativos(), df)
+
+
+def carregar_ativos() -> pd.DataFrame | None:
+    caminho = _caminho_ativos()
+    if not caminho.exists():
+        return None
+    return pd.read_parquet(caminho)
+
+
+def _caminho_contas() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "diario_contas.parquet"
+
+
+def _caminho_carteiras() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "diario_carteiras.parquet"
+
+
+def _caminho_contas_lock() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / '.contas.lock'
+
+
+@contextmanager
+def lock_contas():
+    """Mesmo mecanismo de `lock_estrategias()` — cobre Contas E Carteiras
+    (mesma tela nova "Contas & Carteiras", editadas pelo mesmo humano,
+    mesmo espírito de Sessão/Janela dividindo uma trava só)."""
+    caminho = _caminho_contas_lock()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+
+    if caminho.exists():
+        try:
+            idade = time.time() - caminho.stat().st_mtime
+        except FileNotFoundError:
+            idade = 0
+        if idade > _LOCK_STALE_SEGUNDOS:
+            try:
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
+
+    try:
+        fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except (FileExistsError, PermissionError):
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        try:
+            caminho.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def salvar_contas(df: pd.DataFrame):
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    _salvar_parquet_atomico(_caminho_contas(), df)
+
+
+def carregar_contas() -> pd.DataFrame | None:
+    caminho = _caminho_contas()
+    if not caminho.exists():
+        return None
+    return _ler_parquet_resiliente(caminho)
+
+
+def salvar_carteiras(df: pd.DataFrame):
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    _salvar_parquet_atomico(_caminho_carteiras(), df)
+
+
+def carregar_carteiras() -> pd.DataFrame | None:
+    caminho = _caminho_carteiras()
     if not caminho.exists():
         return None
     return pd.read_parquet(caminho)
@@ -758,7 +987,7 @@ def lock_posicoes_abertas(tentativas: int = 1, espera_segundos: float = 0.15):
         try:
             fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             if tentativa + 1 >= max(1, tentativas):
                 yield False
                 return
@@ -803,10 +1032,43 @@ def carregar_posicoes_abertas() -> pd.DataFrame | None:
     caminho = _caminho_posicoes_abertas()
     if not caminho.exists():
         return None
-    return _com_conta_padrao(pd.read_parquet(caminho))
+    return _com_colunas_novas_posicao(_com_conta_padrao(_ler_parquet_resiliente(caminho)))
+
+
+# Colunas acrescentadas a `COLUNAS_POSICOES_ABERTAS` DEPOIS que já existia
+# parquet de produção — precisam nascer na LEITURA, senão todo consumidor
+# que faz `df[COLUNAS_POSICOES_ABERTAS]` quebra com KeyError até o arquivo
+# ser reescrito (o que nunca acontece, porque o próprio save quebra antes).
+# Mesmo espírito de `_com_conta_padrao`, mas genérico. Bug real 2026-08-24:
+# adicionei `flat_confirmado_desde` e os 3 syncs (MT5/cTrader/NinjaTrader)
+# passaram a levantar KeyError a cada ciclo contra o parquet real — não
+# apareceu em teste porque todo teste semeia DataFrame novo já com a coluna.
+_COLUNAS_POSICAO_MIGRADAS = ('flat_confirmado_desde',)
+
+
+def _com_colunas_novas_posicao(df: pd.DataFrame | None) -> pd.DataFrame | None:
+    if df is None:
+        return df
+    faltando = [c for c in _COLUNAS_POSICAO_MIGRADAS if c not in df.columns]
+    if not faltando:
+        return df
+    df = df.copy()
+    for coluna in faltando:
+        df[coluna] = None
+    return df
 
 
 # -----------------------------------------------------------------------------
+# STATUS DE CONEXÃO — DEPRECIADO (2026-08-14, Fase 7 do Gerenciamento de
+# Contas e Carteiras). Os 3 arquivos por-corretora abaixo (MT5/cTrader/
+# NinjaTrader) foram substituídos por `diario_status_conexao.parquet`
+# (1 linha por `conta_id`, ver `salvar_status_conexao_conta`/
+# `carregar_status_conexao_conta` mais abaixo) — generaliza pra N contas
+# em vez de 3 corretoras hardcoded. Estas 3 funções ficam no código SEM
+# USO (nenhum call site em `dashboard.py`/`diario_app_classico.py` a
+# partir desta fase), nunca apagadas de cara — mesmo tratamento que
+# `JANELAS_PREGAO` recebeu quando virou catálogo editável.
+#
 # STATUS DE CONEXÃO MT5 — cabeçalho de conexão em Posição (Playbook,
 # 2026-08-03). Quem fala com o MT5 ao vivo é SÓ a thread de fundo do
 # dashboard.py (processo PAI, ver `carregar_bases`) — o processo FILHO
@@ -834,6 +1096,171 @@ def carregar_status_conexao() -> dict | None:
     except Exception:
         return None
     return df.iloc[0].to_dict() if not df.empty else None
+
+
+# -----------------------------------------------------------------------------
+# STATUS DE CONEXÃO cTrader — mesmo padrão exato da MT5 acima (Fase 3,
+# 2026-08-11), só arquivo/escritor diferentes: quem escreve aqui é a thread
+# do Twisted (`_ClientePersistente` em ctrader_openapi_loader.py, dentro de
+# dashboard.py) via `ao_receber_status`, também único escritor.
+def _caminho_status_conexao_ctrader() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "status_conexao_ctrader.parquet"
+
+
+def salvar_status_conexao_ctrader(dados: dict):
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame([dados])
+    _salvar_parquet_atomico(_caminho_status_conexao_ctrader(), df)
+
+
+def carregar_status_conexao_ctrader() -> dict | None:
+    caminho = _caminho_status_conexao_ctrader()
+    if not caminho.exists():
+        return None
+    try:
+        df = pd.read_parquet(caminho)
+    except Exception:
+        return None
+    return df.iloc[0].to_dict() if not df.empty else None
+
+
+# -----------------------------------------------------------------------------
+# STATUS DE CONEXÃO NinjaTrader — mesmo padrão exato de MT5/cTrader acima
+# (integração NinjaTrader, treino Apex, 2026-08-12). Único escritor: a
+# thread de sync ao vivo em dashboard.py.
+def _caminho_status_conexao_ninjatrader() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "status_conexao_ninjatrader.parquet"
+
+
+def salvar_status_conexao_ninjatrader(dados: dict):
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame([dados])
+    _salvar_parquet_atomico(_caminho_status_conexao_ninjatrader(), df)
+
+
+def carregar_status_conexao_ninjatrader() -> dict | None:
+    caminho = _caminho_status_conexao_ninjatrader()
+    if not caminho.exists():
+        return None
+    try:
+        df = pd.read_parquet(caminho)
+    except Exception:
+        return None
+    return df.iloc[0].to_dict() if not df.empty else None
+
+
+# -----------------------------------------------------------------------------
+# STATUS DE CONEXÃO POR CONTA (2026-08-14, Fase 7) — substitui os 3
+# arquivos por-corretora acima. 1 linha por `conta_id` (`contas_ativos.py`
+# catálogo), não mais 1 arquivo por corretora — pronto pra N contas sem
+# precisar de código novo quando uma 2ª conta da mesma corretora existir
+# (ex: cTrader Demo além de Real).
+#
+# DIFERENÇA IMPORTANTE em relação ao padrão antigo: os 3 arquivos velhos
+# tinham garantidamente 1 único escritor cada (era esse isolamento que
+# dispensava trava dedicada). Aqui, MT5/cTrader/NinjaTrader escrevem no
+# MESMO arquivo agora — sem lock, um ciclo de escrita concorrente
+# (ex: MT5 e cTrader gravando quase ao mesmo tempo) poderia perder a
+# atualização de um dos dois (read-modify-write sem serialização). Por
+# isso ganha trava própria (`lock_status_conexao`, mesmo mecanismo O_EXCL
+# de `lock_contas()`/`lock_estrategias()`) — diferente dos 3 arquivos
+# antigos, que nunca precisaram de uma.
+COLUNAS_STATUS_CONEXAO_CONTAS = [
+    "conta_id", "conectado", "status", "latencia_ms", "login", "servidor",
+    "saldo", "patrimonio", "margem_livre", "moeda", "atualizado_em",
+]
+
+
+def _caminho_status_conexao_contas() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "diario_status_conexao.parquet"
+
+
+def _caminho_status_conexao_contas_lock() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / '.status_conexao.lock'
+
+
+@contextmanager
+def lock_status_conexao():
+    """Mesmo mecanismo O_EXCL de `lock_contas()`/`lock_estrategias()` —
+    necessário aqui porque, ao contrário dos 3 arquivos antigos (1
+    escritor cada), N threads de sync diferentes (MT5/cTrader/
+    NinjaTrader, cada uma na sua própria cadência) agora escrevem no
+    MESMO arquivo."""
+    caminho = _caminho_status_conexao_contas_lock()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+
+    if caminho.exists():
+        try:
+            idade = time.time() - caminho.stat().st_mtime
+        except FileNotFoundError:
+            idade = 0
+        if idade > _LOCK_STALE_SEGUNDOS:
+            try:
+                caminho.unlink()
+            except FileNotFoundError:
+                pass
+
+    try:
+        fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except (FileExistsError, PermissionError):
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        try:
+            caminho.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def salvar_status_conexao_conta(conta_id: int, dados: dict) -> bool:
+    """Upsert por `conta_id` — substitui a linha existente dessa conta (se
+    houver), preserva as de todas as outras. Retorna `False` se não
+    conseguiu a trava (chamador decide se tenta de novo no próximo ciclo
+    ou só ignora — mesmo espírito de tolerância a colisão já usado em
+    `lock_posicoes_abertas`)."""
+    with lock_status_conexao() as adquirida:
+        if not adquirida:
+            return False
+        cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+        caminho = _caminho_status_conexao_contas()
+        try:
+            df = pd.read_parquet(caminho) if caminho.exists() else pd.DataFrame(columns=COLUNAS_STATUS_CONEXAO_CONTAS)
+        except Exception:
+            df = pd.DataFrame(columns=COLUNAS_STATUS_CONEXAO_CONTAS)
+        df = df[df["conta_id"] != conta_id]
+        linha = {**dados, "conta_id": conta_id}
+        # `login` é numérico pra MT5/cTrader mas string pra NinjaTrader
+        # (nome da conta, ex: "Sim101") — mesmo formato misto já
+        # documentado no BUG REAL 2026-08-13 de `_pill_e_linhas_corretora`
+        # (diario_app_classico.py). Ali era só um `int()` cru quebrando a
+        # UI; aqui é pior: com N corretoras escrevendo no MESMO arquivo
+        # agora (diferente dos 3 arquivos isolados de antes), o pyarrow
+        # recusa a escrita inteira se uma coluna já gravada como int
+        # (por uma conta MT5) receber depois um valor string (de uma
+        # conta NinjaTrader) — `ArrowInvalid: Could not convert ... with
+        # type str`. Normaliza pra string (ou None) sempre, na escrita,
+        # pra a coluna nunca ficar com tipo inconsistente entre linhas.
+        if linha.get("login") is not None:
+            linha["login"] = str(linha["login"])
+        df = pd.concat([df, pd.DataFrame([linha])], ignore_index=True)
+        _salvar_parquet_atomico(caminho, df.reindex(columns=COLUNAS_STATUS_CONEXAO_CONTAS))
+        return True
+
+
+def carregar_status_conexao_conta(conta_id: int) -> dict | None:
+    caminho = _caminho_status_conexao_contas()
+    if not caminho.exists():
+        return None
+    try:
+        df = pd.read_parquet(caminho)
+    except Exception:
+        return None
+    linha = df[df["conta_id"] == conta_id]
+    return linha.iloc[0].to_dict() if not linha.empty else None
 
 
 # -----------------------------------------------------------------------------
@@ -963,6 +1390,40 @@ def carregar_eventos_ordens() -> pd.DataFrame | None:
 
 
 # -----------------------------------------------------------------------------
+# REAÇÃO DE PREÇO A EVENTO DO CALENDÁRIO (2026-08-07) — Indicador de
+# Sentimento de Notícia, Bloco 1. Mesmo padrão exato de
+# `salvar_eventos_ordens_append`/`carregar_eventos_ordens` acima (append-only,
+# sem lock — single-writer, só `calendario_economico.py` escreve aqui).
+# 1 linha por (data, tipo_evento, nome, ativo) com a reação de preço medida.
+# -----------------------------------------------------------------------------
+
+def _caminho_eventos_reacao() -> Path:
+    return cfg.PASTA_BASE_PROCESSADA / "eventos_reacao.parquet"
+
+
+def salvar_reacao_evento_append(df_novas_reacoes: pd.DataFrame):
+    """Acrescenta linhas ao histórico de reação de preço a eventos (nunca
+    sobrescreve as antigas — é a base de comparação histórica do
+    Indicador de Sentimento). Não faz nada se vazio."""
+    if df_novas_reacoes is None or df_novas_reacoes.empty:
+        return
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    existente = carregar_eventos_reacao()
+    combinado = (pd.concat([existente, df_novas_reacoes], ignore_index=True)
+                 if existente is not None and not existente.empty else df_novas_reacoes)
+    _salvar_parquet_atomico(_caminho_eventos_reacao(), combinado)
+
+
+def carregar_eventos_reacao() -> pd.DataFrame | None:
+    """Carrega o histórico de reação de preço a eventos. None se ainda não
+    existir (nenhuma reação medida/backfillada ainda)."""
+    caminho = _caminho_eventos_reacao()
+    if not caminho.exists():
+        return None
+    return pd.read_parquet(caminho)
+
+
+# -----------------------------------------------------------------------------
 # QUALIDADE DE EXECUÇÃO (2026-08-04) — companion table chaveada por
 # `id_trade`, nunca escrita dentro de `diario_trades.parquet` diretamente
 # (aditivo, sem risco pro arquivo principal do diário). Uma linha por trade
@@ -1043,7 +1504,7 @@ def lock_checkin_diario():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -1058,7 +1519,7 @@ def lock_checkin_diario():
 
 def salvar_checkin_diario(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_checkin_diario(), index=False)
+    _salvar_parquet_atomico(_caminho_checkin_diario(), df)
 
 
 def carregar_checkin_diario() -> pd.DataFrame | None:
@@ -1103,7 +1564,7 @@ def lock_checklist_pretrade_dia():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -1118,7 +1579,7 @@ def lock_checklist_pretrade_dia():
 
 def salvar_checklist_pretrade_dia(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_checklist_pretrade_dia(), index=False)
+    _salvar_parquet_atomico(_caminho_checklist_pretrade_dia(), df)
 
 
 def carregar_checklist_pretrade_dia() -> pd.DataFrame | None:
@@ -1158,7 +1619,7 @@ def lock_conquistas_dia():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -1173,7 +1634,7 @@ def lock_conquistas_dia():
 
 def salvar_conquistas_dia(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_conquistas_dia(), index=False)
+    _salvar_parquet_atomico(_caminho_conquistas_dia(), df)
 
 
 def carregar_conquistas_dia() -> pd.DataFrame | None:
@@ -1185,7 +1646,7 @@ def carregar_conquistas_dia() -> pd.DataFrame | None:
 
 def salvar_roda_vida(df: pd.DataFrame):
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(_caminho_roda_vida(), index=False)
+    _salvar_parquet_atomico(_caminho_roda_vida(), df)
 
 
 def carregar_roda_vida() -> pd.DataFrame | None:
@@ -1233,7 +1694,7 @@ def lock_tracados():
     try:
         fd = os.open(caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
-    except FileExistsError:
+    except (FileExistsError, PermissionError):
         yield False
         return
 
@@ -1267,11 +1728,24 @@ def carregar_tracados() -> pd.DataFrame | None:
 # TICK HISTÓRICO — particionado por dia (protótipo de backtesting tick a tick)
 # -----------------------------------------------------------------------------
 # Diferente de `salvar_candles` (um arquivo monolítico regravado inteiro a
-# cada update), tick é particionado UM ARQUIVO POR DIA DE PREGÃO: um dia já
-# fechado nunca muda, então nunca precisa ser reescrito — reescrever um
-# monolito a cada backfill incremental não escalaria no volume de tick (ver
-# spec_prototipo_backtesting_tick.md, Parte 1). Backfill é sempre decoupled
-# do ciclo de 30s do dashboard/`--atualizar` — só roda sob demanda.
+# cada update), tick é particionado UM ARQUIVO POR DIA DE PREGÃO — reescrever
+# um monolito a cada atualização não escalaria no volume de tick (ver
+# spec_prototipo_backtesting_tick.md, Parte 1). Um dia já FECHADO (qualquer
+# dia antes de hoje) nunca muda, então `salvar_ticks_dia`/`ticks_dia_existe`
+# continuam servindo o caso de bulk backfill sob demanda (`run_backtest.py
+# --backfill-ticks`, ou o botão de Configurações que o substitui na UI).
+#
+# O dia de HOJE é diferente (Fase 2, 2026-08-11): `apensar_ticks_periodo`
+# roda a cada ciclo de atualização incremental (MT5: dentro de
+# `merge_fontes.atualizar_incremental`, a cada 30s; cTrader: drenando a fila
+# de tick ao vivo em `dashboard._sincronizar_ctrader_background`) e MESCLA
+# no arquivo do dia em vez de assumir imutabilidade — pra manter histórico
+# de tick sempre fresco sozinho, do mesmo jeito que candle já faz, sem
+# precisar de comando manual de terminal pro dia corrente. Como efeito
+# colateral, isso também cobre catch-up automático depois do dashboard ficar
+# dias fechado (mesma lógica de "desde a última atualização" que candle já
+# usa) — só não alcança gaps fora da janela de retenção de tick de cada
+# corretora.
 
 def _caminho_ticks_dia(ativo: str, dia) -> Path:
     """`dia` aceita `datetime.date`, `datetime.datetime` ou string 'YYYY-MM-DD'."""
@@ -1303,3 +1777,49 @@ def carregar_ticks_dia(ativo: str, dia) -> pd.DataFrame | None:
 def ticks_dia_existe(ativo: str, dia) -> bool:
     """Checa se o dia já tem backfill de tick salvo, sem precisar carregar o arquivo."""
     return _caminho_ticks_dia(ativo, dia).exists()
+
+
+# Guarda o read-modify-write de `apensar_ticks_periodo` contra corrida ENTRE
+# THREADS do mesmo processo (ciclo MT5 de 30s e drenagem de tick cTrader
+# rodam em threads diferentes, mas nunca deveriam bater no mesmo dia+ativo
+# ao mesmo tempo na prática — trava aqui é barata e elimina a teoria).
+# Não protege entre PROCESSOS (mesma limitação de sempre — só dashboard.py
+# escreve tick, `diario_app_classico.py`/`dashboard_98.py` não).
+_lock_apensar_ticks = threading.Lock()
+
+
+def apensar_ticks_periodo(ativo: str, df_ticks: pd.DataFrame):
+    """Mescla um lote de ticks (pode cobrir 1 ou vários dias, ex.: catch-up
+    depois de dias fechado) nos arquivos por dia já existentes — usado pela
+    captura ao vivo (Fase 2), NUNCA pelo bulk backfill sob demanda
+    (`salvar_ticks_dia`, que segue assumindo escrita única). Sem efeito se
+    `df_ticks` vier vazio/None. `df_ticks` precisa ter ao menos as colunas
+    `datetime`/`price` (mesmo schema de `mt5_loader.buscar_ticks_periodo`);
+    colunas extras (ex.: `bid`/`ask` da origem cTrader) são preservadas."""
+    if df_ticks is None or df_ticks.empty:
+        return
+    with _lock_apensar_ticks:
+        for dia, grupo in df_ticks.groupby(df_ticks['datetime'].dt.date):
+            existente = carregar_ticks_dia(ativo, dia)
+            if existente is not None and not existente.empty:
+                combinado = pd.concat([existente, grupo], ignore_index=True)
+            else:
+                combinado = grupo.reset_index(drop=True)
+            # dedup por (datetime, price), não só datetime — achado real
+            # 2026-08-12: tick cTrader mescla bid+ask (2 streams
+            # independentes, ver dashboard._drenar_ticks_ctrader/
+            # ctrader_openapi_loader.backfill_tick_ctrader) e é comum os
+            # 2 lados caírem no MESMO milissegundo com preços DIFERENTES
+            # — dedup só por 'datetime' descartava um dos dois em
+            # silêncio (~50% das linhas num teste real). 'price' diferente
+            # é sinal de observação real diferente, não duplicata.
+            combinado = (
+                combinado.drop_duplicates(subset=['datetime', 'price'])
+                .sort_values('datetime')
+                .reset_index(drop=True)
+            )
+            caminho = _caminho_ticks_dia(ativo, dia)
+            caminho.parent.mkdir(parents=True, exist_ok=True)
+            _salvar_parquet_atomico(caminho, combinado)
+            print(f"[persistencia] {ativo} {caminho.stem}: +{len(grupo)} ticks "
+                  f"(total agora: {len(combinado)})")

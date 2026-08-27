@@ -24,6 +24,14 @@ persistencia._caminho_posicoes_abertas = lambda: SCRATCH / "posicoes_abertas.par
 persistencia._caminho_posicoes_abertas_lock = lambda: SCRATCH / ".posicoes.lock"
 persistencia._caminho_tickets_finalizados = lambda: SCRATCH / "tickets_finalizados.parquet"
 persistencia._caminho_reconciliacao = lambda: SCRATCH / "diario_reconciliacao.parquet"
+# Gerenciamento de Contas e Carteiras (2026-08-14) — finalizar_posicao/
+# detectar_pares_hedge agora chamam contas_ativos.*, que lazy-seeda na 1a
+# leitura; sem isso este teste escreveria o catalogo em producao.
+persistencia._caminho_ativos = lambda: SCRATCH / "diario_ativos.parquet"
+persistencia._caminho_ativos_lock = lambda: SCRATCH / ".ativos.lock"
+persistencia._caminho_contas = lambda: SCRATCH / "diario_contas.parquet"
+persistencia._caminho_contas_lock = lambda: SCRATCH / ".contas.lock"
+persistencia._caminho_carteiras = lambda: SCRATCH / "diario_carteiras.parquet"
 
 import diario_trade as dt  # noqa: E402
 
