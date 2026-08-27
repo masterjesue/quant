@@ -192,10 +192,25 @@ pendências em geral, não só feedback de teste no Chrome).
       **Salvaguarda**: bloco NOVO nasce VISIVEL e no fim — a ordem salva e
       DICA, nunca lista mestra, senao um card criado depois de um layout
       salvo nasceria invisivel pra sempre. Coberto por teste.
-      **PLANO DE 5 FASES ENCERRADO.** Sobra so a fase propria de
-      formularios (4.5 dcc->dmc nos cadastros legados + 4.6 modelo unico de
-      salvamento) — maior superficie de regressao, em telas que gravam dado
-      real, deliberadamente nao iniciada.
+      **PLANO DE 5 FASES ENCERRADO.**
+      **Fase 4.5 CONCLUIDA (2026-08-27)**: 51 controles migrados pra Mantine
+      em Estrategias (31), Contas & Carteiras (20), Bem-Estar e o form de
+      classificacao da Posicao; `_estilo_input_diario` e os blocos CSS
+      `.classico-dropdown*`/`.no-spinner` aposentados. 2 bugs reais achados
+      no caminho: (1) a tela Novo Trade NAO renderizava — `icone=` caiu no
+      `html.Div` externo na reforma visual, ver CHANGELOG; (2) o seletor de
+      Gerenciamento de Risco do Novo Trade nunca populava — callback
+      escrevia em `options`, prop que `dmc.Select` nao tem.
+      **FALTA 4.6** (modelo unico de salvamento): hoje convivem auto-save
+      por campo e botao explicito. O Resumo Operacional foi deixado SEM
+      `debounce` de proposito na 4.5 pra nao mudar semantica de gravacao de
+      carona — a decisao e essa, e e do Jesue: auto-save por campo em tudo,
+      ou botao explicito em tudo. Auto-save preso a blur cru ja custou uma
+      nota perdida (2026-08-03), entao a escolha importa.
+      **Follow-up barato anotado**: Inicio/Fim de Sessao/Janela poderiam ser
+      `dmc.TimeInput` — nao entraram porque o backend parseia "HH:MM" e o
+      input nativo devolve "HH:MM:SS" em parte dos navegadores; e mudanca de
+      contrato de dado, precisa de coercao propria.
 
 - [ ] `[estudos]` **Modelo de teste de hipótese registrado em `estudos/` —
       LEIA `estudos/README.md` antes de rodar qualquer backtest/validação

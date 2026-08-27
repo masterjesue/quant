@@ -129,6 +129,74 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-08-27 — Fase 4.5: cadastros legados viram Mantine, e 2 bugs reais aparecem no caminho
+
+Última dívida do plano de upgrade de UX/Design. 51 controles de formulário
+saíram de `dcc.*` para os componentes Mantine que o resto do sistema já
+usava — Estratégias (31), Contas & Carteiras (20), Bem-Estar e o formulário
+de classificação da Posição. Mesmo `id`, mesma prop `value`: nenhuma
+callback de salvamento mudou de forma.
+
+**O contrato que quase passou batido**: `dmc.Select` só trabalha com
+STRING, enquanto `dcc.Dropdown` aceitava number. Dois campos guardavam id
+INTEIRO no `value` (conta da carteira, gerenciamento de risco) — e id é
+chave de join no parquet. Sem coerção, a gravação sairia em texto e não
+quebraria na hora: quebraria depois, em silêncio, quando o join deixasse de
+casar. Novo `_id_int` converte na leitura, `str(int(...))` na renderização.
+
+**Bug real 1 — a tela Novo Trade não renderizava.** Na reforma visual do
+mesmo dia, os `icone=`/`tom=` foram adicionados a 37 chamadas de
+`_bloco_diario` por casamento de parênteses; uma errou o alvo e caiu no
+`html.Div` mais EXTERNO de `_construir_diario_novo_trade`. `html.Div` não
+aceita `icone`, então a função levantava TypeError e a tela não montava.
+Isso também explica, retroativamente, por que o diagnóstico do drawer dizia
+"não montado" — foi lido como "o drawer não abriu".
+
+Os ícones que faltavam entraram pela forma que não tem essa falha:
+`_bloco_diario(titulo, icone=..., tom=..., children=...)`, tocando só a
+linha de ABERTURA. E ficou a checagem que faltava desde o bulk edit: uma
+varredura com `ast` que lista todo `Call` com kwarg `icone`/`tom` cuja
+função não seja um dos construtores de card. Roda em segundos nos dois apps.
+
+**Bug real 2 — o Gerenciamento de Risco nunca populava no Novo Trade.**
+`diario-gerenciamento-risco` virou `dmc.Select` em algum momento, mas
+`aplicar_risco_ativo` continuou escrevendo em `options` — prop que o Select
+do Mantine não tem, ele usa `data` — e devolvendo o id como int. Dash não
+valida nome de prop no servidor: a callback respondia HTTP 200 com cara de
+sucesso e o React descartava o payload. Escolher o Ativo nunca populava o
+seletor, e Alvo/Stop nunca auto-preenchiam a partir do gerenciamento padrão.
+Duas quebras independentes, as duas silenciosas.
+
+Mesma requisição nos dois códigos:
+
+```
+antes:  {"options": [{"label":"WIN300","value":3}],   "value": 3}
+depois: {"data":    [{"label":"WIN300","value":"3"}], "value": "3"}
+```
+
+**Fora de escopo, de propósito**: os `dcc.Input` restantes são os campos
+escondidos por trás dos widgets de estrela/ícone clicáveis e o slider de
+Sentimento com marcas Hawkins — widgets sob medida, não campos legados.
+Início/Fim de Sessão/Janela seguem `TextInput` e não `TimeInput` (o backend
+parseia "HH:MM"; o input nativo devolve "HH:MM:SS" em parte dos
+navegadores). O Resumo Operacional segue sem `debounce`, igual ao
+`dcc.Textarea` que substituiu — ligar debounce muda o modelo de salvamento,
+e auto-save preso a blur cru já custou uma nota perdida em 2026-08-03. Isso
+é decisão de 4.6.
+
+**Aposentados**: `_estilo_input_diario` e os blocos CSS `.classico-dropdown*`
+e `.no-spinner`, todos mortos depois da migração. Removidos em vez de
+mantidos por via das dúvidas — CSS `!important` órfão é exatamente a regra
+que volta a morder quando alguém reintroduz a classe sem saber o que fazia.
+
+**Como foi verificado sem reiniciar a produção**: uma instância isolada do
+Diário na porta 8060 (o módulo não tem thread de sync no nível do módulo,
+então subir uma segunda é seguro para leitura), enquanto o processo do Jesué
+na 8053 seguia intacto com o código antigo em memória. Isso permitiu inclusive
+medir o antes/depois do bug 2 lado a lado, nos dois servidores ao mesmo tempo.
+
+---
+
 ## 2026-08-27 — BUG REAL: a faixa direita de 400px morta ao clique nos DOIS apps (container de toasts)
 
 **Sintoma reportado pelo Jesué**, em duas rodadas separadas: primeiro
