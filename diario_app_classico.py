@@ -220,15 +220,20 @@ def _intervalo_ultima_semana() -> tuple:
 
 def _opcoes_gerenciamento_risco(ativo_mercado: str | None = None) -> list[dict]:
     """Opções do cadastro de Gerenciamento de Risco (Playbook, 2026-08-02;
-    definido por ATIVO desde 2026-08-03, não mais por estratégia) — `value`
-    é o id (int), `dcc.Dropdown` aceita number sem problema (ao contrário
-    do `dmc.Select`). `ativo_mercado` filtra só as opções daquele
-    instrumento (usado no seletor do trade); sem filtro, mostra todas com
-    o ativo no rótulo (usado no cadastro)."""
+    definido por ATIVO desde 2026-08-03, não mais por estratégia).
+
+    `value` sai como STRING (2026-08-27): os dois seletores que consomem
+    isto são `dmc.Select`, que não aceita number. Quem lê converte de volta
+    com `_id_int` — ver o bug que essa incompatibilidade causou, descrito
+    em `aplicar_risco_ativo`.
+
+    `ativo_mercado` filtra só as opções daquele instrumento (usado no
+    seletor do trade); sem filtro, mostra todas com o ativo no rótulo
+    (usado no cadastro)."""
     df = dt.listar_gerenciamentos_risco(ativo_mercado=ativo_mercado)
     if ativo_mercado is not None:
-        return [{'label': linha['nome'], 'value': int(linha['id'])} for _, linha in df.iterrows()]
-    return [{'label': f"{linha['nome']} ({linha['ativo_mercado']})", 'value': int(linha['id'])}
+        return [{'label': linha['nome'], 'value': str(int(linha['id']))} for _, linha in df.iterrows()]
+    return [{'label': f"{linha['nome']} ({linha['ativo_mercado']})", 'value': str(int(linha['id']))}
             for _, linha in df.iterrows()]
 
 
@@ -298,6 +303,20 @@ def _marca_mini_carregamento(tamanho: str = 'mini') -> html.Div:
             html.Div(className='sq-pre-sheen'),
         ]),
     ])
+
+
+def _caixa_unica(id_componente, valor: str, rotulo: str, mb: str = 'sm'):
+    """Um `dcc.Checklist` de UMA opcao so, que e como o projeto vinha
+    escrevendo "checkbox" — vira o `dmc.CheckboxGroup` equivalente.
+
+    Por que grupo e nao `dmc.Checkbox` solto: o contrato de `value` tem que
+    continuar sendo uma LISTA (`[]` / `['padrao']`). Todas as callbacks que
+    leem esses campos fazem `'padrao' in (marcado or [])` e todas as que
+    resetam devolvem `[]` — um Checkbox solto devolveria booleano em
+    `checked` e obrigaria a mexer nas duas pontas de cada uma delas."""
+    return dmc.CheckboxGroup(
+        id=id_componente, value=[], mb=mb,
+        children=dmc.Checkbox(value=valor, label=rotulo, size='sm'))
 
 
 def _campo_diario(label, componente) -> html.Div:
@@ -643,16 +662,22 @@ def _bloco_diario(titulo, children, icone: str | None = None,
 
 
 
-def _estilo_input_diario(extra=None) -> dict:
-    estilo = {
-        'background': C['bg'], 'border': f'1px solid {C["border"]}',
-        'borderRadius': '6px', 'padding': '6px 10px', 'color': C['text'],
-        'fontFamily': FONTS['body'], 'fontSize': '14px', 'width': '100%',
-        'boxSizing': 'border-box', 'height': '32px',
-    }
-    if extra:
-        estilo.update(extra)
-    return estilo
+def _id_int(valor):
+    """Converte pra int o `value` de um Select que carrega um ID.
+
+    O Select do Mantine so trabalha com STRING, enquanto os ids (conta,
+    gerenciamento de risco) sao int no parquet e servem de chave de join.
+    Sem esta coercao o dado seria gravado como texto — nao quebra na hora,
+    quebra depois e em silencio, quando o join deixa de casar.
+
+    Vale pros dois sentidos: quem RENDERIZA converte com `str(int(...))`,
+    quem LE converte de volta aqui."""
+    if valor is None or valor == '':
+        return None
+    try:
+        return int(valor)
+    except (TypeError, ValueError):
+        return None
 
 
 def _num(valor):
@@ -725,7 +750,7 @@ def _construir_diario_novo_trade() -> html.Div:
             data=[{'label': 'Rápido', 'value': 'rapido'}, {'label': 'Completo', 'value': 'completo'}],
             size='xs', mb='md',
         ),
-        _bloco_diario('Dados da Operação', html.Div([
+        _bloco_diario('Dados da Operação', icone='tabler:file-text', tom='destaque', children=html.Div([
             grade(
                 dmc.DateInput(id='diario-data', label='Data', valueFormat='DD/MM/YYYY'),
                 # Hora (2026-08-06, bug real do Jesué: sem isso, um trade
@@ -768,7 +793,7 @@ def _construir_diario_novo_trade() -> html.Div:
         # trocar por qualquer outro cadastrado (ver `aplicar_risco_ativo`).
         # Fica FORA de `diario-novo-trade-extras` de propósito — auto-
         # preenche Alvo/Stop, é parte do essencial mesmo no Modo Rápido.
-        _bloco_diario('Gerenciamento de Risco', html.Div([
+        _bloco_diario('Gerenciamento de Risco', icone='tabler:shield-half', tom='atencao', children=html.Div([
             dmc.Select(id='diario-gerenciamento-risco', data=[], placeholder='selecione o ativo acima',
                        style={'marginBottom': '8px'}),
             html.Div(id='diario-risco-info', style={'fontSize': '12px', 'color': C['text2']}),
@@ -778,16 +803,16 @@ def _construir_diario_novo_trade() -> html.Div:
             # Playbook (2026-08-02) — Checklist da Estratégia, populado só
             # quando exatamente 1 estratégia está selecionada acima (ver
             # `resolver_estrategia_unica`).
-            _bloco_diario('Checklist da Estratégia', html.Div(id='diario-checklist-estrategia-conteudo')),
+            _bloco_diario('Checklist da Estratégia', icone='tabler:checklist', tom='positivo', children=html.Div(id='diario-checklist-estrategia-conteudo')),
 
-            _bloco_diario('Nível de S/R referenciado (opcional)', html.Div([
+            _bloco_diario('Nível de S/R referenciado (opcional)', icone='tabler:chart-line', tom='info', children=html.Div([
                 grade(
                     dmc.NumberInput(id='diario-nivel-sr', label='Preço', hideControls=True, decimalScale=2),
                     dmc.TextInput(id='diario-nivel-sr-tipo', label='Tipo', placeholder='ex: suporte'),
                 ),
             ])),
 
-            _bloco_diario('Anotações', html.Div([
+            _bloco_diario('Anotações', icone='tabler:notes', tom='neutro', children=html.Div([
                 dmc.Textarea(id='diario-resumo', label='Resumo Operacional', autosize=True, minRows=3, mb='10px'),
                 dmc.Textarea(id='diario-obs', label='Obs (autocoaching)', autosize=True, minRows=2, mb='10px'),
                 _campo_diario('Tags de Setup/Erro', html.Div(
@@ -803,7 +828,7 @@ def _construir_diario_novo_trade() -> html.Div:
                 id_sentimento='diario-sentimento-mercado', id_label_sentimento='diario-sentimento-label',
             ),
 
-            _bloco_diario('Print', html.Div([
+            _bloco_diario('Print', icone='tabler:photo', tom='neutro', children=html.Div([
                 html.Div('Cole (Ctrl+V) um print ou envie um arquivo:', style={
                     'fontSize': '11px', 'color': C['text2'], 'marginBottom': '8px'}),
                 dcc.Upload(
@@ -825,7 +850,7 @@ def _construir_diario_novo_trade() -> html.Div:
         html.Div(id='diario-status', style={
             'marginTop': '10px', 'fontSize': '12px', 'fontFamily': FONTS['mono'], 'color': C['text2'],
         }),
-    ], icone='tabler:file-text', tom='destaque')
+    ])
 
 
 # --- Importar Trades (cTrader + ProfitPro) --------------------------------
@@ -1142,13 +1167,18 @@ def _bloco_finalizar_em_andamento(pos: dict, imagens: list) -> html.Div:
                'display': 'flex', 'alignItems': 'flex-start', 'gap': '4px'},
     ) if saida_estimada else None
     campos_correcao_saida = html.Div([
-        campo('Preço de Saída (confira/corrija)', dcc.Input(
-            id={'type': 'ea-preco-saida-correcao', 'index': id_pos}, type='text', inputMode='decimal',
-            value=pos.get('preco_saida'), style=_estilo_input_diario({'width': '120px'}))),
-        campo('Data/Hora de Saída (confira/corrija, AAAA-MM-DD HH:MM)', dcc.Input(
-            id={'type': 'ea-datahora-saida-correcao', 'index': id_pos}, type='text',
+        dmc.NumberInput(
+            id={'type': 'ea-preco-saida-correcao', 'index': id_pos}, hideControls=True,
+            decimalSeparator=',', label='Preço de Saída (confira/corrija)',
+            value=pos.get('preco_saida'), style={'width': '120px'}),
+        # Data/hora fica como TEXTO de propósito: o valor gravado é a
+        # string "AAAA-MM-DD HH:MM" (data E hora juntas), e nenhum
+        # componente de data do Mantine devolve esse par num campo só.
+        dmc.TextInput(
+            id={'type': 'ea-datahora-saida-correcao', 'index': id_pos},
+            label='Data/Hora de Saída (confira/corrija, AAAA-MM-DD HH:MM)',
             value=str(pos.get('datetime_saida'))[:16] if pos.get('datetime_saida') else '',
-            style=_estilo_input_diario({'width': '180px'}))),
+            style={'width': '180px'}),
     ], style={'display': 'flex', 'gap': '14px', 'flexWrap': 'wrap', 'marginBottom': '8px'})
     aviso_e_correcao = ([aviso_saida] if aviso_saida is not None else []) + [campos_correcao_saida]
     return html.Div([
@@ -1270,7 +1300,6 @@ def _bloco_posicao_form(pos: dict, imagens: list) -> html.Div:
     entrar na aba Posição (ou pelo botão "Atualizar formulários"), nunca
     pelo `interval-em-andamento` de 6s."""
     campo = _campo_diario
-    estilo_input = _estilo_input_diario
     id_pos = pos['id_posicao']
     pendente = pos.get('status') == dt.STATUS_POSICAO_FECHADA_PENDENTE
 
@@ -1296,20 +1325,30 @@ def _bloco_posicao_form(pos: dict, imagens: list) -> html.Div:
         _stop_inicial_pos = _stop_padrao_pos
 
     campos_classificacao = html.Div([
-        campo('Estratégia', dcc.Dropdown(
-            id={'type': 'ea-estrategia', 'index': id_pos}, multi=True,
-            options=_opcoes_estrategias(),
+        # Agora `dmc.MultiSelect`, o que permite finalmente usar as opções
+        # AGRUPADAS por categoria — `_opcoes_estrategias_agrupadas` existia
+        # desde 2026-08-05 e ficava sem uso aqui só porque `dcc.Dropdown`
+        # não entende o formato `{group, items}`.
+        dmc.MultiSelect(
+            id={'type': 'ea-estrategia', 'index': id_pos}, label='Estratégia',
+            data=_opcoes_estrategias_agrupadas(), searchable=True,
             value=_lista_segura(pos.get('estrategia_tags_preliminar')) or None,
-            className='classico-dropdown classico-dropdown-tags', style={'width': '260px'})),
-        campo('Sala/Análise', dmc.Select(
-            id={'type': 'ea-sala', 'index': id_pos}, data=_opcoes_diario(dt.SALA_ANALISE_CANONICA),
-            value=pos.get('sala_analise_preliminar'), style={'width': '170px'})),
-        campo(f'Alvo ({_unidade_pontuacao(pos.get("ativo"))})', dcc.Input(
-              id={'type': 'ea-alvo', 'index': id_pos}, type='text', inputMode='decimal',
-              debounce=True, value=_alvo_inicial_pos, style=estilo_input({'width': '130px'}))),
-        campo(f'Stop ({_unidade_pontuacao(pos.get("ativo"))})', dcc.Input(
-              id={'type': 'ea-stop', 'index': id_pos}, type='text', inputMode='decimal',
-              debounce=True, value=_stop_inicial_pos, style=estilo_input({'width': '130px'}))),
+            style={'width': '260px'}),
+        dmc.Select(
+            id={'type': 'ea-sala', 'index': id_pos}, label='Sala/Análise',
+            data=_opcoes_diario(dt.SALA_ANALISE_CANONICA),
+            value=pos.get('sala_analise_preliminar'), style={'width': '170px'}),
+        # `debounce=True` PRECISA continuar: estes campos alimentam o
+        # auto-save por campo, e sem ele cada tecla digitada viraria uma
+        # gravação em parquet.
+        dmc.NumberInput(
+            id={'type': 'ea-alvo', 'index': id_pos}, hideControls=True, decimalSeparator=',',
+            label=f'Alvo ({_unidade_pontuacao(pos.get("ativo"))})',
+            debounce=True, value=_alvo_inicial_pos, style={'width': '130px'}),
+        dmc.NumberInput(
+            id={'type': 'ea-stop', 'index': id_pos}, hideControls=True, decimalSeparator=',',
+            label=f'Stop ({_unidade_pontuacao(pos.get("ativo"))})',
+            debounce=True, value=_stop_inicial_pos, style={'width': '130px'}),
         # R:R calculado automaticamente a partir de Alvo/Stop (feedback
         # 2026-07-20) — só leitura, não confundir com o preset acima (que
         # PREENCHE Alvo/Stop a partir de um valor salvo; este aqui é o
@@ -1317,13 +1356,15 @@ def _bloco_posicao_form(pos: dict, imagens: list) -> html.Div:
         campo('R:R calculado', html.Div(
             id={'type': 'ea-rr-calculado', 'index': id_pos},
             style={'fontSize': '14px', 'fontFamily': FONTS['mono'], 'color': C['text2'], 'paddingTop': '7px'})),
-        campo('Nível S/R referenciado', dcc.Input(id={'type': 'ea-nivel-sr', 'index': id_pos}, type='text', inputMode='decimal',
-              debounce=True, value=pos.get('nivel_sr_referencia_preliminar'), style=estilo_input({'width': '140px'}))),
+        dmc.NumberInput(id={'type': 'ea-nivel-sr', 'index': id_pos}, label='Nível S/R referenciado',
+                         hideControls=True, decimalSeparator=',', debounce=True,
+                         value=pos.get('nivel_sr_referencia_preliminar'), style={'width': '140px'}),
     ], style={'display': 'flex', 'gap': '12px', 'flexWrap': 'wrap', 'marginTop': '10px'})
 
-    resumo_input = campo('Resumo Operacional', dcc.Textarea(
-        id={'type': 'ea-resumo', 'index': id_pos}, rows=4,
-        value=pos.get('resumo_operacional_preliminar'), style=estilo_input({'resize': 'none', 'height': 'auto'})))
+    resumo_input = dmc.Textarea(
+        id={'type': 'ea-resumo', 'index': id_pos}, label='Resumo Operacional',
+        autosize=True, minRows=4, mt='sm',
+        value=pos.get('resumo_operacional_preliminar'))
 
     bloco_emocional = _bloco_emocional(
         id_confianca={'type': 'ea-emo-confianca', 'index': id_pos},
@@ -1356,10 +1397,12 @@ def _bloco_posicao_form(pos: dict, imagens: list) -> html.Div:
     # `aberta` e nunca clicou em "Salvar" antes dela fechar — sem botão,
     # não tem como esquecer.
     nota_input = html.Div([
-        dcc.Textarea(id={'type': 'ea-nota', 'index': id_pos}, rows=2,
-                     placeholder='Escreva uma nova anotação (análise durante ou depois da operação)... '
-                                  '(salva sozinha ao sair do campo)',
-                     style=estilo_input({'resize': 'none', 'height': 'auto'})),
+        # `dmc.Textarea` também expõe `n_blur` (conferido antes de trocar) —
+        # é o gatilho de `salvar_nota_em_andamento`, então o contrato de
+        # salvamento desta caixa continua exatamente o mesmo.
+        dmc.Textarea(id={'type': 'ea-nota', 'index': id_pos}, autosize=True, minRows=2,
+                      placeholder='Escreva uma nova anotação (análise durante ou depois da operação)... '
+                                   '(salva sozinha ao sair do campo)'),
         html.Div(id={'type': 'ea-status', 'index': id_pos}, style={
             'fontSize': '11px', 'color': C['text2'], 'marginTop': '4px'}),
         # Guarda o último texto realmente salvo (ver `salvar_nota_em_andamento`)
@@ -1463,11 +1506,11 @@ def _bloco_posicao_form(pos: dict, imagens: list) -> html.Div:
     # `_gerenciamento_padrao_pos` já foi resolvido acima (mesmo valor usado
     # pra pré-preencher Alvo/Stop).
     bloco_risco = html.Div([
-        dcc.Dropdown(
+        dmc.Select(
             id={'type': 'ea-gerenciamento-risco', 'index': id_pos},
-            options=_opcoes_gerenciamento_risco(pos.get('ativo')),
-            value=int(_gerenciamento_padrao_pos['id']) if _gerenciamento_padrao_pos else None,
-            placeholder='nenhum gerenciamento cadastrado', className='classico-dropdown',
+            data=_opcoes_gerenciamento_risco(pos.get('ativo')),
+            value=str(int(_gerenciamento_padrao_pos['id'])) if _gerenciamento_padrao_pos else None,
+            placeholder='nenhum gerenciamento cadastrado',
             style={'marginBottom': '8px'},
         ),
         html.Div(id={'type': 'ea-risco-info', 'index': id_pos},
@@ -4762,23 +4805,23 @@ def _bloco_analise_confiabilidade_estrategias(tema: str = 'light', incluir_simul
 
 
 def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
-    campo = _campo_diario
-    estilo_input = _estilo_input_diario
     aba_estrategias = html.Div([
         _bloco_diario('Nova Estratégia', html.Div([
             html.Div(id='diario-estrategia-editando-aviso'),
-            campo('Nome', dcc.Input(id='diario-nova-estrategia-nome', type='text', style=estilo_input())),
-            campo('Descrição', dcc.Textarea(id='diario-nova-estrategia-desc', rows=2, style=estilo_input({'resize': 'none', 'height': 'auto'}))),
-            campo('Checklist operacional (1 item por linha, opcional)',
-                  dcc.Textarea(id='diario-nova-estrategia-checklist', rows=3, style=estilo_input({'resize': 'none', 'height': 'auto'}))),
+            dmc.TextInput(id='diario-nova-estrategia-nome', label='Nome', mb='sm'),
+            dmc.Textarea(id='diario-nova-estrategia-desc', label='Descrição',
+                          autosize=True, minRows=2, mb='sm'),
+            dmc.Textarea(id='diario-nova-estrategia-checklist', autosize=True, minRows=3, mb='sm',
+                          label='Checklist operacional (1 item por linha, opcional)'),
             # Categoria (2026-07-30, "upgrade diario.docx"): característica
             # do SETUP em si, não do resultado — ver dt.CATEGORIA_ESTRATEGIA_
             # OPCOES pra definição de cada uma.
-            campo('Categoria', dcc.Dropdown(
-                id='diario-nova-estrategia-categoria',
-                options=[{'label': dt.ROTULO_CATEGORIA_ESTRATEGIA[c], 'value': c}
-                         for c in dt.CATEGORIA_ESTRATEGIA_OPCOES],
-                placeholder='(opcional)', className='classico-dropdown', style={'width': '220px'})),
+            dmc.Select(
+                id='diario-nova-estrategia-categoria', label='Categoria',
+                data=[{'label': dt.ROTULO_CATEGORIA_ESTRATEGIA[c], 'value': c}
+                      for c in dt.CATEGORIA_ESTRATEGIA_OPCOES],
+                placeholder='(opcional)', clearable=True, mb='sm',
+                style={'width': '220px'}),
             html.Button('Adicionar Estratégia', id='btn-diario-add-estrategia', n_clicks=0, style=_estilo_btn_primario()),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-estrategia', n_clicks=0,
                         style={**_estilo_btn_pequeno(), 'marginLeft': '8px', 'display': 'none'}),
@@ -4799,11 +4842,12 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
     aba_risco = html.Div([
         _bloco_diario('Novo Gerenciamento de Risco', html.Div([
             html.Div(id='diario-gerenciamento-risco-editando-aviso'),
-            campo('Nome', dcc.Input(id='diario-novo-gerenciamento-risco-nome', type='text', style=estilo_input({'width': '220px'}))),
-            campo('Ativo', dmc.Select(
-                id='diario-novo-gerenciamento-risco-ativo',
+            dmc.TextInput(id='diario-novo-gerenciamento-risco-nome', label='Nome',
+                           mb='sm', style={'width': '220px'}),
+            dmc.Select(
+                id='diario-novo-gerenciamento-risco-ativo', label='Ativo',
                 data=_opcoes_diario(contas_ativos.ativos_diario()), clearable=False,
-                style={'width': '160px'})),
+                mb='sm', style={'width': '160px'}),
             # Rótulos de Alvo/Stop/Breakeven com id próprio (em vez de
             # `campo()`, que não dá id ao texto do label) — precisam trocar
             # "pts"/"pips" conforme o Ativo escolhido acima (2026-08-05,
@@ -4812,32 +4856,33 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
                 html.Div([
                     html.Div('Meta Ganho — Alvo (pts)', id='label-risco-alvo', style={
                         'fontSize': '11px', 'color': C['text2'], 'marginBottom': '4px', 'fontFamily': FONTS['display']}),
-                    dcc.Input(id='diario-novo-gerenciamento-risco-alvo', type='text',
-                              inputMode='decimal', style=estilo_input({'width': '140px'})),
+                    dmc.NumberInput(id='diario-novo-gerenciamento-risco-alvo',
+                                     hideControls=True, decimalSeparator=',',
+                                     style={'width': '140px'}),
                 ], style={'marginBottom': '10px'}),
                 html.Div([
                     html.Div('Meta Perda — Stop (pts)', id='label-risco-stop', style={
                         'fontSize': '11px', 'color': C['text2'], 'marginBottom': '4px', 'fontFamily': FONTS['display']}),
-                    dcc.Input(id='diario-novo-gerenciamento-risco-stop', type='text',
-                              inputMode='decimal', style=estilo_input({'width': '140px'})),
+                    dmc.NumberInput(id='diario-novo-gerenciamento-risco-stop',
+                                     hideControls=True, decimalSeparator=',',
+                                     style={'width': '140px'}),
                 ], style={'marginBottom': '10px'}),
                 html.Div([
                     html.Div('Breakeven (pts, opcional)', id='label-risco-be', style={
                         'fontSize': '11px', 'color': C['text2'], 'marginBottom': '4px', 'fontFamily': FONTS['display']}),
-                    dcc.Input(id='diario-novo-gerenciamento-risco-be', type='text',
-                              inputMode='decimal', style=estilo_input({'width': '150px'})),
+                    dmc.NumberInput(id='diario-novo-gerenciamento-risco-be',
+                                     hideControls=True, decimalSeparator=',',
+                                     style={'width': '150px'}),
                 ], style={'marginBottom': '10px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
-            campo('Regra de Saída', dcc.Textarea(id='diario-novo-gerenciamento-risco-saida', rows=2,
-                                                  style=estilo_input({'resize': 'none', 'height': 'auto'}))),
-            campo('Regra de Conduta Durante a Operação', dcc.Textarea(id='diario-novo-gerenciamento-risco-conduta', rows=2,
-                                                                       style=estilo_input({'resize': 'none', 'height': 'auto'}))),
-            campo('Justificativa (por que este gerenciamento?)',
-                  dcc.Textarea(id='diario-novo-gerenciamento-risco-justificativa', rows=3,
-                               style=estilo_input({'resize': 'none', 'height': 'auto'}))),
-            dcc.Checklist(id='diario-novo-gerenciamento-risco-padrao',
-                          options=[{'label': ' Definir como padrão deste ativo', 'value': 'padrao'}],
-                          value=[], style={'fontSize': '12px', 'color': C['text2'], 'marginBottom': '8px'}),
+            dmc.Textarea(id='diario-novo-gerenciamento-risco-saida', label='Regra de Saída',
+                          autosize=True, minRows=2, mb='sm'),
+            dmc.Textarea(id='diario-novo-gerenciamento-risco-conduta', autosize=True, minRows=2,
+                          mb='sm', label='Regra de Conduta Durante a Operação'),
+            dmc.Textarea(id='diario-novo-gerenciamento-risco-justificativa', autosize=True, minRows=3,
+                          mb='sm', label='Justificativa (por que este gerenciamento?)'),
+            _caixa_unica('diario-novo-gerenciamento-risco-padrao', 'padrao',
+                          'Definir como padrão deste ativo'),
             html.Button('Adicionar Gerenciamento', id='btn-diario-add-gerenciamento-risco', n_clicks=0,
                         style=_estilo_btn_primario()),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-gerenciamento-risco', n_clicks=0,
@@ -4853,9 +4898,10 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
     aba_checklist = html.Div([
         _bloco_diario('Novo Checklist Pré-Trade', html.Div([
             html.Div(id='diario-checklist-pretrade-editando-aviso'),
-            campo('Nome', dcc.Input(id='diario-novo-checklist-pretrade-nome', type='text', style=estilo_input({'width': '220px'}))),
-            campo('Itens (1 por linha)', dcc.Textarea(id='diario-novo-checklist-pretrade-itens', rows=4,
-                                                        style=estilo_input({'resize': 'none', 'height': 'auto'}))),
+            dmc.TextInput(id='diario-novo-checklist-pretrade-nome', label='Nome',
+                           mb='sm', style={'width': '220px'}),
+            dmc.Textarea(id='diario-novo-checklist-pretrade-itens', label='Itens (1 por linha)',
+                          autosize=True, minRows=4, mb='sm'),
             # Plano do dia (2026-08-03, pedido do Jesué: "esse plano deve
             # ser editável no checklist pré mercado e não uma constante
             # definida pelo sistema") — antes era cfg.DIARIO_LIMITE_TRADES_DIA
@@ -4863,15 +4909,18 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
             # cada checklist cadastrado tem o seu próprio plano (ver
             # `status_do_dia` em diario_trade.py).
             html.Div([
-                campo('Limite de trades/dia (aviso)', dcc.Input(
-                    id='diario-novo-checklist-pretrade-limite', type='number', min=1, className='no-spinner',
-                    value=cfg.DIARIO_LIMITE_TRADES_DIA, style=estilo_input({'width': '140px'}))),
-                campo('Limite crítico de trades/dia', dcc.Input(
-                    id='diario-novo-checklist-pretrade-limite-critico', type='number', min=1, className='no-spinner',
-                    value=cfg.DIARIO_TRADES_DIA_CRITICO, style=estilo_input({'width': '140px'}))),
-                campo('Limite de stops/dia', dcc.Input(
-                    id='diario-novo-checklist-pretrade-limite-stops', type='number', min=1, className='no-spinner',
-                    value=cfg.DIARIO_LIMITE_STOPS_DIA, style=estilo_input({'width': '140px'}))),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-limite', label='Limite de trades/dia (aviso)',
+                    min=1, hideControls=True, value=cfg.DIARIO_LIMITE_TRADES_DIA,
+                    style={'width': '140px'}),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-limite-critico', label='Limite crítico de trades/dia',
+                    min=1, hideControls=True, value=cfg.DIARIO_TRADES_DIA_CRITICO,
+                    style={'width': '140px'}),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-limite-stops', label='Limite de stops/dia',
+                    min=1, hideControls=True, value=cfg.DIARIO_LIMITE_STOPS_DIA,
+                    style={'width': '140px'}),
             ], style={'display': 'flex', 'gap': '14px', 'flexWrap': 'wrap'}),
             # Limite de trades/dia POR ATIVO (2026-08-06, pedido do Jesué —
             # ver [[project_reorg_cadastro_checklist_pretrade]]) — 2026-08-07
@@ -4883,35 +4932,39 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
             html.Div('Limite de trades/dia por Ativo (opcional — além do limite geral acima, não substitui)',
                      style={'fontSize': '11px', 'color': C['text2'], 'marginTop': '10px', 'marginBottom': '4px'}),
             html.Div([
-                campo(ativo, dcc.Input(
+                dmc.NumberInput(
                     id={'type': 'diario-novo-checklist-pretrade-limite-ativo', 'index': ativo},
-                    type='number', min=0, placeholder='—', className='no-spinner', style=estilo_input({'width': '90px'})))
+                    label=ativo, min=0, placeholder='—', hideControls=True,
+                    style={'width': '90px'})
                 for ativo in contas_ativos.ativos_diario()
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'marginBottom': '10px'}),
             # Metas em R$ do dia (2026-08-06, mesmo pedido): prejuízo tem
             # peso MÁXIMO de alerta no guarda-corpo (`status_do_dia`), ganho
             # é conquista, não alerta — ver `_shell_guarda_corpo_dia`.
             html.Div([
-                campo('Meta de Prejuízo do Dia (R$, alerta máximo)', dcc.Input(
-                    id='diario-novo-checklist-pretrade-meta-prejuizo', type='text', inputMode='decimal',
-                    placeholder='ex: 200', style=estilo_input({'width': '160px'}))),
-                campo('Meta de Ganho do Dia (R$, conquista)', dcc.Input(
-                    id='diario-novo-checklist-pretrade-meta-ganho', type='text', inputMode='decimal',
-                    placeholder='ex: 300', style=estilo_input({'width': '160px'}))),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-meta-prejuizo', hideControls=True, decimalSeparator=',',
+                    label='Meta de Prejuízo do Dia (R$, alerta máximo)',
+                    placeholder='ex: 200', style={'width': '160px'}),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-meta-ganho', hideControls=True, decimalSeparator=',',
+                    label='Meta de Ganho do Dia (R$, conquista)',
+                    placeholder='ex: 300', style={'width': '160px'}),
             ], style={'display': 'flex', 'gap': '14px', 'flexWrap': 'wrap', 'marginBottom': '8px'}),
             # Metas semanais (2026-08-07, pedido do Jesué) — mesma ideia,
             # janela domingo-a-sábado (ver `status_da_semana`), independente
             # das metas diárias acima.
             html.Div([
-                campo('Meta de Prejuízo da Semana (R$, alerta máximo)', dcc.Input(
-                    id='diario-novo-checklist-pretrade-meta-prejuizo-semanal', type='text', inputMode='decimal',
-                    placeholder='ex: 600', style=estilo_input({'width': '160px'}))),
-                campo('Meta de Ganho da Semana (R$, conquista)', dcc.Input(
-                    id='diario-novo-checklist-pretrade-meta-ganho-semanal', type='text', inputMode='decimal',
-                    placeholder='ex: 1000', style=estilo_input({'width': '160px'}))),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-meta-prejuizo-semanal', hideControls=True, decimalSeparator=',',
+                    label='Meta de Prejuízo da Semana (R$, alerta máximo)',
+                    placeholder='ex: 600', style={'width': '160px'}),
+                dmc.NumberInput(
+                    id='diario-novo-checklist-pretrade-meta-ganho-semanal', hideControls=True, decimalSeparator=',',
+                    label='Meta de Ganho da Semana (R$, conquista)',
+                    placeholder='ex: 1000', style={'width': '160px'}),
             ], style={'display': 'flex', 'gap': '14px', 'flexWrap': 'wrap', 'marginBottom': '8px'}),
-            dcc.Checklist(id='diario-novo-checklist-pretrade-padrao', options=[{'label': ' Definir como padrão', 'value': 'padrao'}],
-                          value=[], style={'fontSize': '12px', 'color': C['text2'], 'marginBottom': '8px'}),
+            _caixa_unica('diario-novo-checklist-pretrade-padrao', 'padrao', 'Definir como padrão'),
             html.Button('Adicionar Checklist', id='btn-diario-add-checklist-pretrade', n_clicks=0, style=_estilo_btn_primario()),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-checklist-pretrade', n_clicks=0,
                         style={**_estilo_btn_pequeno(), 'marginLeft': '8px', 'display': 'none'}),
@@ -4926,10 +4979,10 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
         _bloco_diario('Nova Tag Setup/Erro', html.Div([
             html.Div(id='diario-tag-editando-aviso'),
             html.Div([
-                campo('Nome', dcc.Input(id='diario-nova-tag-nome', type='text', style=estilo_input({'width': '220px'}))),
-                campo('Tipo', dmc.Select(id='diario-nova-tag-tipo',
-                                            data=[{'label': v.title(), 'value': v} for v in ('setup', 'erro', 'ambos')],
-                                            value='ambos', clearable=False, style={'width': '140px'})),
+                dmc.TextInput(id='diario-nova-tag-nome', label='Nome', style={'width': '220px'}),
+                dmc.Select(id='diario-nova-tag-tipo', label='Tipo',
+                            data=[{'label': v.title(), 'value': v} for v in ('setup', 'erro', 'ambos')],
+                            value='ambos', clearable=False, style={'width': '140px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             html.Button('Adicionar Tag', id='btn-diario-add-tag', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
@@ -4945,7 +4998,7 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
     aba_tags_emocionais = html.Div([
         _bloco_diario('Nova Tag Emocional (Print Emocional)', html.Div([
             html.Div(id='diario-tag-emocional-editando-aviso'),
-            campo('Nome', dcc.Input(id='diario-nova-tag-emocional-nome', type='text', style=estilo_input({'width': '220px'}))),
+            dmc.TextInput(id='diario-nova-tag-emocional-nome', label='Nome', style={'width': '220px'}),
             html.Button('Adicionar Tag', id='btn-diario-add-tag-emocional', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-tag-emocional', n_clicks=0,
@@ -4970,15 +5023,15 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
         _bloco_diario('Nova Sessão', html.Div([
             html.Div(id='diario-sessao-editando-aviso'),
             html.Div([
-                campo('Nome', dcc.Input(id='diario-nova-sessao-nome', type='text', style=estilo_input({'width': '200px'}))),
-                campo('Início', dcc.Input(id='diario-nova-sessao-inicio', type='text', placeholder='HH:MM',
-                                           style=estilo_input({'width': '90px'}))),
-                campo('Fim', dcc.Input(id='diario-nova-sessao-fim', type='text', placeholder='HH:MM',
-                                        style=estilo_input({'width': '90px'}))),
-                campo('Ativos (vazio = todos)', dmc.MultiSelect(
-                    id='diario-nova-sessao-ativos',
+                dmc.TextInput(id='diario-nova-sessao-nome', label='Nome', style={'width': '200px'}),
+                dmc.TextInput(id='diario-nova-sessao-inicio', label='Início', placeholder='HH:MM',
+                               style={'width': '90px'}),
+                dmc.TextInput(id='diario-nova-sessao-fim', label='Fim', placeholder='HH:MM',
+                               style={'width': '90px'}),
+                dmc.MultiSelect(
+                    id='diario-nova-sessao-ativos', label='Ativos (vazio = todos)',
                     data=_opcoes_diario(contas_ativos.ativos_quant_lab()),
-                    style={'width': '220px'})),
+                    style={'width': '220px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'alignItems': 'end'}),
             html.Button('Adicionar Sessão', id='btn-diario-add-sessao', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
@@ -4995,15 +5048,15 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
         _bloco_diario('Nova Janela', html.Div([
             html.Div(id='diario-janela-editando-aviso'),
             html.Div([
-                campo('Nome', dcc.Input(id='diario-nova-janela-nome', type='text', style=estilo_input({'width': '200px'}))),
-                campo('Início', dcc.Input(id='diario-nova-janela-inicio', type='text', placeholder='HH:MM',
-                                           style=estilo_input({'width': '90px'}))),
-                campo('Fim', dcc.Input(id='diario-nova-janela-fim', type='text', placeholder='HH:MM',
-                                        style=estilo_input({'width': '90px'}))),
-                campo('Ativos (vazio = todos)', dmc.MultiSelect(
-                    id='diario-nova-janela-ativos',
+                dmc.TextInput(id='diario-nova-janela-nome', label='Nome', style={'width': '200px'}),
+                dmc.TextInput(id='diario-nova-janela-inicio', label='Início', placeholder='HH:MM',
+                               style={'width': '90px'}),
+                dmc.TextInput(id='diario-nova-janela-fim', label='Fim', placeholder='HH:MM',
+                               style={'width': '90px'}),
+                dmc.MultiSelect(
+                    id='diario-nova-janela-ativos', label='Ativos (vazio = todos)',
                     data=_opcoes_diario(contas_ativos.ativos_quant_lab()),
-                    style={'width': '220px'})),
+                    style={'width': '220px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'alignItems': 'end'}),
             html.Button('Adicionar Janela', id='btn-diario-add-janela', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
@@ -5074,8 +5127,6 @@ def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
 # =============================================================================
 
 def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
-    campo = _campo_diario
-    estilo_input = _estilo_input_diario
 
     aba_ativos = html.Div([
         html.Div(
@@ -5086,39 +5137,34 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
         _bloco_diario('Novo Ativo', html.Div([
             html.Div(id='diario-ativo-editando-aviso'),
             html.Div([
-                campo('Nome no broker (exato)', dcc.Input(
-                    id='diario-novo-ativo-nome-broker', type='text', placeholder='ex: XAUUSD',
-                    style=estilo_input({'width': '160px'}))),
-                campo('Nome de exibição', dcc.Input(
-                    id='diario-novo-ativo-nome-exibicao', type='text', placeholder='ex: Ouro',
-                    style=estilo_input({'width': '160px'}))),
-                campo('Corretora', dmc.Select(
-                    id='diario-novo-ativo-corretora',
-                    data=[{'label': v, 'value': v} for v in ('MT5', 'cTrader', 'NinjaTrader')],
-                    clearable=False, style={'width': '150px'})),
+                dmc.TextInput(id='diario-novo-ativo-nome-broker', label='Nome no broker (exato)',
+                               placeholder='ex: XAUUSD', style={'width': '160px'}),
+                dmc.TextInput(id='diario-novo-ativo-nome-exibicao', label='Nome de exibição',
+                               placeholder='ex: Ouro', style={'width': '160px'}),
+                dmc.Select(id='diario-novo-ativo-corretora', label='Corretora',
+                            data=[{'label': v, 'value': v} for v in ('MT5', 'cTrader', 'NinjaTrader')],
+                            clearable=False, style={'width': '150px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             html.Div([
-                campo('Moeda', dmc.Select(
-                    id='diario-novo-ativo-moeda',
-                    data=[{'label': v, 'value': v} for v in ('BRL', 'USD')],
-                    clearable=False, style={'width': '110px'})),
-                campo('Unidade', dmc.Select(
-                    id='diario-novo-ativo-unidade',
-                    data=[{'label': v, 'value': v} for v in ('pts', 'pips')],
-                    clearable=False, style={'width': '110px'})),
-                campo('Valor do ponto (R$/US$, opcional)', dcc.Input(
-                    id='diario-novo-ativo-valor-ponto', type='text', inputMode='decimal',
-                    placeholder='ex: 0.20', style=estilo_input({'width': '160px'}))),
-                campo('Tamanho do pip (opcional)', dcc.Input(
-                    id='diario-novo-ativo-tamanho-pip', type='text', inputMode='decimal',
-                    placeholder='ex: 0.01', style=estilo_input({'width': '160px'}))),
+                dmc.Select(id='diario-novo-ativo-moeda', label='Moeda',
+                            data=[{'label': v, 'value': v} for v in ('BRL', 'USD')],
+                            clearable=False, style={'width': '110px'}),
+                dmc.Select(id='diario-novo-ativo-unidade', label='Unidade',
+                            data=[{'label': v, 'value': v} for v in ('pts', 'pips')],
+                            clearable=False, style={'width': '110px'}),
+                dmc.NumberInput(id='diario-novo-ativo-valor-ponto', hideControls=True,
+                                 decimalSeparator=',', label='Valor do ponto (R$/US$, opcional)',
+                                 placeholder='ex: 0.20', style={'width': '160px'}),
+                dmc.NumberInput(id='diario-novo-ativo-tamanho-pip', hideControls=True,
+                                 decimalSeparator=',', label='Tamanho do pip (opcional)',
+                                 placeholder='ex: 0.01', style={'width': '160px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'marginTop': '8px'}),
-            dcc.Checklist(
-                id='diario-novo-ativo-flags',
-                options=[
-                    {'label': ' Tem pipeline Quant Lab (candle/feature)', 'value': 'quant_lab'},
-                    {'label': ' Captura tick ao vivo', 'value': 'tick'},
-                ], value=[], style={'fontSize': '12px', 'color': C['text2'], 'marginTop': '8px'}),
+            dmc.CheckboxGroup(
+                id='diario-novo-ativo-flags', value=[], mt='sm',
+                children=dmc.Stack([
+                    dmc.Checkbox(value='quant_lab', label='Tem pipeline Quant Lab (candle/feature)', size='sm'),
+                    dmc.Checkbox(value='tick', label='Captura tick ao vivo', size='sm'),
+                ], gap='xs')),
             html.Button('Adicionar Ativo', id='btn-diario-add-ativo', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-ativo', n_clicks=0,
@@ -5140,11 +5186,10 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
         _bloco_diario('Nova Conta', html.Div([
             html.Div(id='diario-conta-editando-aviso'),
             html.Div([
-                campo('Nome de exibição', dcc.Input(
-                    id='diario-nova-conta-nome', type='text', placeholder='ex: cTrader Demo',
-                    style=estilo_input({'width': '220px'}))),
-                campo('Corretora', dcc.Dropdown(
-                    id='diario-nova-conta-corretora',
+                dmc.TextInput(id='diario-nova-conta-nome', label='Nome de exibição',
+                               placeholder='ex: cTrader Demo', style={'width': '220px'}),
+                dmc.Select(
+                    id='diario-nova-conta-corretora', label='Corretora',
                     # "MT5-Conta2" (2ª conta MT5, 2026-08-18) — rótulo
                     # DISTINTO de "MT5" de propósito: 2ª instalação MT5,
                     # login/execução separados da conta real. Identificador
@@ -5158,27 +5203,27 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
                     # de verdade normalmente vem da detecção automática do
                     # sync (`mt5_sync_conta2.py`); esta opção aqui é só
                     # pra completude de edição/visualização manual.
-                    options=[{'label': v, 'value': v} for v in ('MT5', 'cTrader', 'NinjaTrader')] + [
+                    data=[{'label': v, 'value': v} for v in ('MT5', 'cTrader', 'NinjaTrader')] + [
                         {'label': 'MT5 (Conta 2)', 'value': 'MT5-Conta2'},
                     ],
-                    clearable=False, className='classico-dropdown', style={'width': '160px'})),
-                campo('Tipo', dcc.Dropdown(
-                    id='diario-nova-conta-tipo',
-                    options=[{'label': v.title(), 'value': v} for v in
-                             (contas_ativos.TIPO_CONTA_REAL, contas_ativos.TIPO_CONTA_SIMULADOR)],
-                    clearable=False, className='classico-dropdown', style={'width': '140px'})),
-                campo('Execução', dcc.Dropdown(
-                    id='diario-nova-conta-execucao',
-                    options=[{'label': v.title(), 'value': v} for v in
-                             (contas_ativos.TIPO_EXECUCAO_HEDGING, contas_ativos.TIPO_EXECUCAO_NETTING)],
-                    clearable=False, className='classico-dropdown', style={'width': '140px'})),
+                    clearable=False, style={'width': '160px'}),
+                dmc.Select(
+                    id='diario-nova-conta-tipo', label='Tipo',
+                    data=[{'label': v.title(), 'value': v} for v in
+                          (contas_ativos.TIPO_CONTA_REAL, contas_ativos.TIPO_CONTA_SIMULADOR)],
+                    clearable=False, style={'width': '140px'}),
+                dmc.Select(
+                    id='diario-nova-conta-execucao', label='Execução',
+                    data=[{'label': v.title(), 'value': v} for v in
+                          (contas_ativos.TIPO_EXECUCAO_HEDGING, contas_ativos.TIPO_EXECUCAO_NETTING)],
+                    clearable=False, style={'width': '140px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             html.Div([
-                campo('Login/identificador (opcional, só exibição)', dcc.Input(
-                    id='diario-nova-conta-login', type='text', style=estilo_input({'width': '200px'}))),
-                campo('Referência de credenciais (opcional, NUNCA a senha)', dcc.Input(
-                    id='diario-nova-conta-credenciais-ref', type='text', placeholder='ex: CTRADER_OPENAPI',
-                    style=estilo_input({'width': '220px'}))),
+                dmc.TextInput(id='diario-nova-conta-login', style={'width': '200px'},
+                               label='Login/identificador (opcional, só exibição)'),
+                dmc.TextInput(id='diario-nova-conta-credenciais-ref', placeholder='ex: CTRADER_OPENAPI',
+                               label='Referência de credenciais (opcional, NUNCA a senha)',
+                               style={'width': '220px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'marginTop': '8px'}),
             # Item I da Fase 2 vs. KTrader (2026-08-24) — regras de mesa
             # proprietária (Tradeify/Apex/etc). Campo dict `regras_prop_firm`
@@ -5193,22 +5238,21 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
                 'proprietária/avaliação):',
                 style={'fontSize': '11px', 'color': C['text2'], 'marginTop': '10px', 'marginBottom': '4px'}),
             html.Div([
-                campo('Tipo de Drawdown', dmc.Select(
-                    id='diario-nova-conta-propfirm-tipo-drawdown',
-                    data=[{'label': 'Trailing', 'value': 'trailing'}, {'label': 'Estático', 'value': 'estatico'}],
-                    placeholder='—', style={'width': '140px'})),
-                campo('Drawdown Máximo', dcc.Input(
-                    id='diario-nova-conta-propfirm-drawdown-maximo', type='number', placeholder='ex: 2000',
-                    style=estilo_input({'width': '130px'}))),
-                campo('Perda Máxima Diária', dcc.Input(
-                    id='diario-nova-conta-propfirm-perda-diaria', type='number', placeholder='ex: 1000',
-                    style=estilo_input({'width': '130px'}))),
-                campo('Consistência (%)', dcc.Input(
-                    id='diario-nova-conta-propfirm-consistencia', type='number', placeholder='ex: 40',
-                    style=estilo_input({'width': '110px'}))),
-                campo('Saldo Inicial da Mesa', dcc.Input(
-                    id='diario-nova-conta-propfirm-saldo-inicial', type='number', placeholder='ex: 50000',
-                    style=estilo_input({'width': '140px'}))),
+                dmc.Select(id='diario-nova-conta-propfirm-tipo-drawdown', label='Tipo de Drawdown',
+                            data=[{'label': 'Trailing', 'value': 'trailing'}, {'label': 'Estático', 'value': 'estatico'}],
+                            placeholder='—', style={'width': '140px'}),
+                dmc.NumberInput(id='diario-nova-conta-propfirm-drawdown-maximo', label='Drawdown Máximo',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 2000',
+                                 style={'width': '130px'}),
+                dmc.NumberInput(id='diario-nova-conta-propfirm-perda-diaria', label='Perda Máxima Diária',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 1000',
+                                 style={'width': '130px'}),
+                dmc.NumberInput(id='diario-nova-conta-propfirm-consistencia', label='Consistência (%)',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 40',
+                                 style={'width': '110px'}),
+                dmc.NumberInput(id='diario-nova-conta-propfirm-saldo-inicial', label='Saldo Inicial da Mesa',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 50000',
+                                 style={'width': '140px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             html.Button('Adicionar Conta', id='btn-diario-add-conta', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
@@ -5226,22 +5270,24 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
         _bloco_diario('Nova Carteira', html.Div([
             html.Div(id='diario-carteira-editando-aviso'),
             html.Div([
-                campo('Nome de exibição', dcc.Input(
-                    id='diario-nova-carteira-nome', type='text', placeholder='ex: Forex IC Markets',
-                    style=estilo_input({'width': '220px'}))),
-                campo('Conta', dcc.Dropdown(
-                    id='diario-nova-carteira-conta',
-                    options=[{'label': r['nome_exibicao'], 'value': int(r['id'])}
-                             for _, r in contas_ativos.listar_contas(somente_ativas=False).iterrows()],
-                    clearable=False, className='classico-dropdown', style={'width': '340px'})),
+                dmc.TextInput(id='diario-nova-carteira-nome', label='Nome de exibição',
+                               placeholder='ex: Forex IC Markets', style={'width': '220px'}),
+                # `value` como STRING, nao int: o Select do Mantine so
+                # trabalha com string. Quem consome converte de volta com
+                # `_id_int` — ver `gerenciar_carteiras`.
+                dmc.Select(
+                    id='diario-nova-carteira-conta', label='Conta',
+                    data=[{'label': r['nome_exibicao'], 'value': str(int(r['id']))}
+                          for _, r in contas_ativos.listar_contas(somente_ativas=False).iterrows()],
+                    clearable=False, style={'width': '340px'}),
                 # Item C do pacote de vitórias rápidas vs. KTrader (2026-08-21):
                 # R:R mínimo desta carteira (ex: "só entro com pelo menos
                 # 1:3"), constante pra todos os trades dela — comparado
                 # contra o R EXECUTADO real de cada trade (já calculado por
                 # `dt.r_multiple_trade`, não digitado de novo aqui).
-                campo('R:R mínimo (opcional)', dcc.Input(
-                    id='diario-nova-carteira-rr-minimo', type='number', step=0.5, placeholder='ex: 3',
-                    style=estilo_input({'width': '120px'}))),
+                dmc.NumberInput(id='diario-nova-carteira-rr-minimo', label='R:R mínimo (opcional)',
+                                 step=0.5, hideControls=True, decimalSeparator=',', placeholder='ex: 3',
+                                 style={'width': '120px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             # Item H da Fase 2 vs. KTrader (2026-08-24) — Carteira como pote
             # de capital com identidade própria (moeda/saldo inicial/meta),
@@ -5250,21 +5296,20 @@ def _construir_diario_contas_carteiras(tema: str = 'light') -> html.Div:
             # resolve moeda pelos `ativos` filtrados) — não migra o resto do
             # sistema (calendário, Mentor de IA etc.) pra multi-moeda.
             html.Div([
-                campo('Moeda (opcional)', dmc.Select(
-                    id='diario-nova-carteira-moeda',
-                    data=[{'label': 'BRL', 'value': 'BRL'}, {'label': 'USD', 'value': 'USD'}],
-                    placeholder='padrão: BRL', style={'width': '110px'})),
-                campo('Saldo Inicial (opcional)', dcc.Input(
-                    id='diario-nova-carteira-saldo-inicial', type='number', placeholder='ex: 5000',
-                    style=estilo_input({'width': '140px'}))),
-                campo('Meta de Lucro (opcional)', dcc.Input(
-                    id='diario-nova-carteira-meta-lucro', type='number', placeholder='ex: 1000',
-                    style=estilo_input({'width': '140px'}))),
+                dmc.Select(id='diario-nova-carteira-moeda', label='Moeda (opcional)',
+                            data=[{'label': 'BRL', 'value': 'BRL'}, {'label': 'USD', 'value': 'USD'}],
+                            placeholder='padrão: BRL', style={'width': '110px'}),
+                dmc.NumberInput(id='diario-nova-carteira-saldo-inicial', label='Saldo Inicial (opcional)',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 5000',
+                                 style={'width': '140px'}),
+                dmc.NumberInput(id='diario-nova-carteira-meta-lucro', label='Meta de Lucro (opcional)',
+                                 hideControls=True, decimalSeparator=',', placeholder='ex: 1000',
+                                 style={'width': '140px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap', 'marginTop': '8px'}),
-            campo('Ativos desta carteira', dmc.MultiSelect(
-                id='diario-nova-carteira-ativos',
+            dmc.MultiSelect(
+                id='diario-nova-carteira-ativos', label='Ativos desta carteira',
                 data=_opcoes_diario(contas_ativos.listar_ativos(somente_ativos=False)['nome_broker'].tolist()),
-                style={'width': '100%', 'maxWidth': '480px', 'marginTop': '8px'})),
+                style={'width': '100%', 'maxWidth': '480px', 'marginTop': '8px'}),
             html.Button('Adicionar Carteira', id='btn-diario-add-carteira', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
             html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-carteira', n_clicks=0,
@@ -5501,7 +5546,6 @@ def _conteudo_discipline_score() -> html.Div:
 
 def _construir_diario_bem_estar() -> html.Div:
     campo = _campo_diario
-    estilo_input = _estilo_input_diario
     hoje = date.today().isoformat()
     checkin_hoje = dt.obter_checkin_dia(hoje) or {}
     ultimo_roda = dt.obter_ultimo_registro_roda_vida()
@@ -5518,7 +5562,8 @@ def _construir_diario_bem_estar() -> html.Div:
 
     return html.Div([
         _bloco_diario('Check-in do Dia', html.Div([
-            campo('Data', dcc.Input(id='diario-checkin-data', type='date', value=hoje, style=estilo_input())),
+            dmc.DateInput(id='diario-checkin-data', label='Data', value=hoje,
+                           valueFormat='DD/MM/YYYY', mb='sm', style={'width': '180px'}),
             html.Div([
                 campo('Qualidade do Sono', _icone_rating('diario-checkin-sono', 'sono', _num_estrela_ou_padrao(_valor('sono_qualidade')))),
                 campo('Qualidade do Café', _icone_rating('diario-checkin-cafe', 'cafe', _num_estrela_ou_padrao(_valor('cafe_qualidade')))),
@@ -5527,19 +5572,18 @@ def _construir_diario_bem_estar() -> html.Div:
                 campo('Alimentação', _icone_rating('diario-checkin-alimentacao', 'alimentacao', _num_estrela_ou_padrao(_valor('alimentacao_qualidade')))),
             ], style={'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(160px, 1fr))', 'gap': '6px 16px'}),
             html.Div([
-                campo('Dormiu (HH:MM)', dcc.Input(id='diario-checkin-hora-dormir', type='text', placeholder='23:00',
-                                                    value=_valor('sono_hora_dormir', ''), style=estilo_input({'width': '100px'}))),
-                campo('Acordou (HH:MM)', dcc.Input(id='diario-checkin-hora-acordar', type='text', placeholder='07:00',
-                                                     value=_valor('sono_hora_acordar', ''), style=estilo_input({'width': '100px'}))),
-                campo('Autocuidado (min)', dcc.Input(id='diario-checkin-autocuidado', type='number', className='no-spinner',
-                                                       value=_valor('autocuidado_minutos'), style=estilo_input({'width': '100px'}))),
-                campo('Meditação (min)', dcc.Input(id='diario-checkin-meditacao', type='number', className='no-spinner',
-                                                     value=_valor('meditacao_minutos'), style=estilo_input({'width': '100px'}))),
+                dmc.TextInput(id='diario-checkin-hora-dormir', label='Dormiu (HH:MM)', placeholder='23:00',
+                               value=_valor('sono_hora_dormir', ''), style={'width': '100px'}),
+                dmc.TextInput(id='diario-checkin-hora-acordar', label='Acordou (HH:MM)', placeholder='07:00',
+                               value=_valor('sono_hora_acordar', ''), style={'width': '100px'}),
+                dmc.NumberInput(id='diario-checkin-autocuidado', label='Autocuidado (min)', hideControls=True,
+                                 min=0, value=_valor('autocuidado_minutos'), style={'width': '100px'}),
+                dmc.NumberInput(id='diario-checkin-meditacao', label='Meditação (min)', hideControls=True,
+                                 min=0, value=_valor('meditacao_minutos'), style={'width': '100px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
-            campo('5 Motivos Para Agradecer + Obs.:',
-                  dcc.Textarea(id='diario-checkin-obs', value=_valor('observacoes', ''), rows=6,
-                               spellCheck=False,
-                               style=estilo_input({'resize': 'none', 'height': 'auto'}))),
+            dmc.Textarea(id='diario-checkin-obs', label='5 Motivos Para Agradecer + Obs.:',
+                          value=_valor('observacoes', ''), autosize=True, minRows=6, mt='sm',
+                          spellCheck=False),
             html.Button('Salvar Check-in do Dia', id='btn-diario-salvar-checkin', n_clicks=0,
                         style={**_estilo_btn_primario(), 'marginTop': '8px'}),
             html.Span(id='diario-checkin-status', style={'marginLeft': '10px', 'fontSize': '12px', 'color': C['text2']}),
@@ -5552,10 +5596,13 @@ def _construir_diario_bem_estar() -> html.Div:
 
         _bloco_diario('Roda da Vida', html.Div([
             html.Div([
-                campo(dt.NOMES_AREAS_RODA_VIDA[area],
-                      dcc.Slider(id={'type': 'diario-roda-area', 'index': area}, min=0, max=10, step=1,
-                                 value=int(valores_iniciais_roda.get(area) or 5),
-                                 marks={0: '0', 5: '5', 10: '10'}))
+                html.Div([
+                    dmc.Text(dt.NOMES_AREAS_RODA_VIDA[area], size='xs', c='dimmed', mb=6),
+                    dmc.Slider(id={'type': 'diario-roda-area', 'index': area}, min=0, max=10, step=1,
+                                value=int(valores_iniciais_roda.get(area) or 5),
+                                marks=[{'value': v, 'label': str(v)} for v in (0, 5, 10)],
+                                mb='lg'),
+                ])
                 for area in dt.AREAS_RODA_VIDA
             ], style={'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(210px, 1fr))', 'gap': '10px 20px'}),
             html.Button('Salvar Novo Registro', id='btn-diario-salvar-roda', n_clicks=0,
@@ -7120,11 +7167,12 @@ def gerenciar_carteiras(n_add, n_editar, n_cancelar, nome, conta_id, ativos, rr_
         campos_extra = dict(risco_retorno_minimo=_num(rr_minimo), moeda=(moeda or None),
                              saldo_inicial=_num(saldo_inicial), meta_lucro=_num(meta_lucro))
         if editando_id:
-            contas_ativos.editar_carteira(editando_id, nome_exibicao=nome.strip(), conta_id=conta_id,
+            contas_ativos.editar_carteira(editando_id, nome_exibicao=nome.strip(),
+                                           conta_id=_id_int(conta_id),
                                            ativos=ativos or [], **campos_extra)
             return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
                     '', None, [], None, None, None, None, None, 'Adicionar Carteira', estilo_cancelar_oculto, None)
-        contas_ativos.criar_carteira(nome.strip(), conta_id, ativos=ativos or [], **campos_extra)
+        contas_ativos.criar_carteira(nome.strip(), _id_int(conta_id), ativos=ativos or [], **campos_extra)
         return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
                 '', None, [], None, None, None, None) + (no_update,) * (n_saidas - 9)
 
@@ -7143,7 +7191,7 @@ def gerenciar_carteiras(n_add, n_editar, n_cancelar, nome, conta_id, ativos, rr_
     moeda_atual = linha0.get('moeda')
     saldo_inicial_atual = linha0.get('saldo_inicial')
     meta_lucro_atual = linha0.get('meta_lucro')
-    return (no_update, '', linha0['nome_exibicao'], int(linha0['conta_id']), _lista_segura(linha0['ativos']),
+    return (no_update, '', linha0['nome_exibicao'], str(int(linha0['conta_id'])), _lista_segura(linha0['ativos']),
             float(rr_atual) if pd.notna(rr_atual) else None,
             moeda_atual if pd.notna(moeda_atual) else None,
             float(saldo_inicial_atual) if pd.notna(saldo_inicial_atual) else None,
@@ -7211,7 +7259,7 @@ def aplicar_checklist_estrategia(estrategia_tags):
 
 
 @app.callback(
-    Output('diario-gerenciamento-risco', 'options'),
+    Output('diario-gerenciamento-risco', 'data'),
     Output('diario-gerenciamento-risco', 'value'),
     Input('diario-ativo', 'value'),
     prevent_initial_call=True,
@@ -7221,11 +7269,20 @@ def aplicar_risco_ativo(ativo):
     (correção do Jesué 2026-08-03: risco é definido primeiro por ativo,
     não por estratégia — WIN/WDO têm parâmetros diferentes). O seletor
     resultante pode ser trocado por qualquer outro gerenciamento cadastrado
-    pra esse ativo (ver `aplicar_gerenciamento_risco_selecionado`)."""
+    pra esse ativo (ver `aplicar_gerenciamento_risco_selecionado`).
+
+    BUG REAL corrigido em 2026-08-27: o componente virou `dmc.Select` em
+    algum momento, mas esta callback continuou escrevendo em `options` —
+    prop que o Select do Mantine NÃO tem (ele usa `data`) — e devolvendo o
+    id como int, que ele também não aceita. Dash não valida nome de prop no
+    servidor, então a callback respondia HTTP 200 com aparência de sucesso
+    e o React simplesmente descartava o payload: escolher o Ativo nunca
+    populava o seletor, e Alvo/Stop nunca auto-preenchiam a partir do
+    gerenciamento padrão. Duas quebras independentes, as duas silenciosas."""
     if not ativo:
         return [], None
     padrao = dt.obter_gerenciamento_risco_padrao(ativo)
-    return _opcoes_gerenciamento_risco(ativo), (int(padrao['id']) if padrao else None)
+    return _opcoes_gerenciamento_risco(ativo), (str(int(padrao['id'])) if padrao else None)
 
 
 @app.callback(
@@ -7341,7 +7398,7 @@ def _snapshot_playbook_trade(estrategia_tags, alvo_pontos, stop_pontos, checklis
     hoje = date.today()
     estrategia = dt.resolver_estrategia_unica(estrategia_tags)
     checklist_estrategia_total = len(_lista_segura(estrategia.get('checklist'))) if estrategia else 0
-    gerenciamento = dt.obter_gerenciamento_risco(id_gerenciamento_risco)
+    gerenciamento = dt.obter_gerenciamento_risco(_id_int(id_gerenciamento_risco))
     risco_seguido = dt.avaliar_risco_seguido(alvo_pontos, stop_pontos, gerenciamento)
 
     checklist_pretrade_dia = dt.obter_checklist_pretrade_dia(hoje)
@@ -10052,7 +10109,7 @@ def aplicar_gerenciamento_risco_selecionado_posicao(id_gerenciamento):
     já pré-carrega o padrão no render (`_bloco_posicao_form`); esta
     callback só reage quando o usuário TROCA o seletor pra outro
     gerenciamento cadastrado."""
-    resumo, alvo, stop = _conteudo_risco_info(dt.obter_gerenciamento_risco(id_gerenciamento))
+    resumo, alvo, stop = _conteudo_risco_info(dt.obter_gerenciamento_risco(_id_int(id_gerenciamento)))
     return resumo, (alvo if alvo is not None else no_update), (stop if stop is not None else no_update)
 
 

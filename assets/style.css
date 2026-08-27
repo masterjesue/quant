@@ -154,57 +154,19 @@ body {
     --Dash-Stroke-Weak: var(--border);
 }
 
-/* Dropdowns do Diário (2026-07-11) — nenhum dcc.Dropdown do Diário tinha
-   estilo próprio, então a caixa FECHADA caía no branco cru padrão do Dash,
-   destoando totalmente do dark mode (feedback diário.txt). Fundo/borda
-   iguais a `_estilo_input_diario()` (diario_app_classico.py), pra combinar
-   com os campos de texto ao lado. Altura FIXA (não só min-height) pra bater
-   exatamente com a altura dos campos de texto/número vizinhos na mesma
-   grade — antes cada um crescia pro tamanho de conteúdo e a fileira ficava
-   com alturas desencontradas (feedback 2026-07-11). */
-.classico-dropdown .dash-dropdown-grid-container.dash-dropdown-trigger {
-    background-color: var(--bg) !important;
-    border: 1px solid var(--border) !important;
-    border-radius: 6px !important;
-    color: var(--text) !important;
-    height: 32px !important;
-    min-height: 32px !important;
-    box-sizing: border-box !important;
-    font-size: 13px !important;
-}
-/* Sem isso, o texto da caixa FECHADA (valor selecionado OU o placeholder,
-   ex.: "nenhuma" do R:R) cai no tamanho padrão do próprio Dash — que não é
-   nem os 13px dos campos de texto vizinhos nem os 10px da lista aberta
-   logo abaixo, um terceiro tamanho pra ninguém pedir (feedback "tamanhos
-   de fontes diferentes no seletor", 2026-07-11). Tamanho aplica aos 3
-   (valor selecionado, chip de tag, placeholder) — cor NÃO: o placeholder
-   continua com a cor apagada (--Dash-Text-Disabled, já legível desde o
-   ajuste acima) de propósito, pra parecer dica e não um valor real
-   selecionado. */
-.classico-dropdown .dash-dropdown-value,
-.classico-dropdown .dash-dropdown-value-item,
-.classico-dropdown .dash-dropdown-placeholder {
-    font-size: 13px !important;
-}
-.classico-dropdown .dash-dropdown-value,
-.classico-dropdown .dash-dropdown-value-item {
-    color: var(--text) !important;
-}
-/* Multi-select de tags (Estratégia / Tags Setup-Erro / Print Emocional):
-   sem isso o max-width global truncava os chips selecionados até sumirem —
-   aqui quebra linha ao invés de truncar. */
-.classico-dropdown-tags .dash-dropdown-grid-container.dash-dropdown-trigger {
-    flex-wrap: wrap !important;
-    height: auto !important;
-    min-height: 32px !important;
-    padding: 4px !important;
-}
-.classico-dropdown-tags .dash-dropdown-value-item {
-    max-width: none !important;
-    white-space: normal !important;
-    overflow: visible !important;
-    text-overflow: clip !important;
-}
+/* Os dropdowns do Diário NÃO têm mais CSS próprio (2026-08-27, Fase 4.5).
+   `.classico-dropdown`/`.classico-dropdown-tags` existiam pra fazer um
+   `dcc.Dropdown` cru parecer um campo Mantine: altura fixa de 32px pra
+   casar com os inputs vizinhos, tamanho de fonte igualado nos 3 estados
+   (valor, chip, placeholder), e quebra de linha nos chips pra eles não
+   sumirem truncados. Tudo isso era compensação de um componente que não
+   pertencia ao sistema de design.
+
+   Com os cadastros migrados pra `dmc.Select`/`dmc.MultiSelect`, o tema do
+   Mantine (design_tokens.tema_mantine) resolve as três coisas sozinho e a
+   gambiarra virou código morto. Removida em vez de mantida "por via das
+   dúvidas": CSS `!important` órfão é exatamente o tipo de regra que volta
+   a morder quando alguém reintroduzir a classe sem saber o que ela faz. */
 
 .dash-dropdown-content {
     background-color: var(--panel) !important;
@@ -235,29 +197,12 @@ body {
     background-color: var(--border) !important; color: var(--gold) !important;
 }
 
-/* Esconde as setas +/- nativas de <input type=number> — só fazem sentido
-   no campo Lote (poucas unidades); em Alvo/Stop/Preço/Resultado/Saldo
-   ninguém vai clicar +/- até o valor certo (feedback diário.txt).
-
-   Achado real 2026-08-07: `className` de `dcc.Input` vai pro `<div class=
-   "dash-input-container">` que ENVOLVE o `<input>`, não pro `<input>` em
-   si — então `.no-spinner[type=number]` (as duas coisas no MESMO
-   elemento) nunca batia, o spinner nativo continuava visível mesmo com a
-   classe aplicada (pegou o Checklist Pré-Trade, mas provavelmente já
-   afetava Autocuidado/Meditação também). Corrigido pra cobrir os dois
-   casos: `.no-spinner` direto no input (se algum dia mudar de padrão) E
-   `.no-spinner` no container, mirando o `<input>` descendente. */
-.no-spinner::-webkit-outer-spin-button,
-.no-spinner::-webkit-inner-spin-button,
-.no-spinner input[type=number]::-webkit-outer-spin-button,
-.no-spinner input[type=number]::-webkit-inner-spin-button {
-    -webkit-appearance: none;
-    margin: 0;
-}
-.no-spinner[type=number],
-.no-spinner input[type=number] {
-    -moz-appearance: textfield;
-}
+/* O bloco `.no-spinner` saiu junto (2026-08-27): existia pra esconder as
+   setas +/- nativas de `<input type=number>`, e todo campo numérico do
+   Diário agora é `dmc.NumberInput` com `hideControls=True`, que
+   simplesmente não renderiza controle nenhum. Ficava ainda a armadilha
+   documentada ali — `className` de `dcc.Input` cai no <div> que ENVOLVE o
+   <input>, não no <input> — que agora deixou de importar. */
 
 /* dcc.Slider (feedback 2026-07-12, corrigido de vez em 2026-07-16):
    1) O fix de 2026-07-12 mirava `.dash-slider-tooltip` (rc-slider), mas o
