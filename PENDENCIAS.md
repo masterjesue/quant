@@ -31,6 +31,108 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [x] `[performance]` **ACHADO 01 CORRIGIDO (2026-09-06) — circuit breaker de
+      verdade no IPC do MT5.** Ver entrada de 2026-09-06 no `CHANGELOG.md` pro
+      mecanismo completo. Resumo: `_com_retry`/`_com_retry_permite_vazio` agora
+      ABREM o breaker (pausa exponencial 15s→5min, half-open que volta sozinho),
+      reconectam SERIALIZADO e no máximo 1x por chamada, tratam **-10005** como
+      IPC (o erro real que dominava o log e não era reconhecido), e o
+      `initialize()` da RE-conexão usa timeout de 1,5s em vez de 5s.
+      **Medido ao vivo, MT5 fechado, 60s no Quant Lab:** callback `mv-qm-*`
+      6.013 → **321 ms** (18,7x) e o MÁXIMO 17.060 → **854 ms**; `gauge-forca`
+      3.602 → 189 ms; `atualizar_badges_menu` 2.122 → 141 ms; vazão 19 → **59**
+      execuções/60s; requisições em voo no fim 81 → **3**; pico simultâneo
+      97 → 32; threads 41→49 vira 41→42. Os picos quantizados de 5,5/11,1/17,0s
+      sumiram. CPU subiu 18% → 42% de um núcleo (voltou a trabalhar em vez de
+      ficar bloqueada). Novo `testes/teste_mt5_circuit_breaker.py` (8 cenários,
+      dublê da extensão C, não toca em MT5 real); regressão de 18 suítes OK.
+      **NÃO commitado** — mudanças no working tree de `mt5_loader.py`,
+      `config_backtest.py`, `testes/teste_mt5_circuit_breaker.py` (novo).
+      **Continuam abertos os achados 02 a 07** do item logo abaixo.
+
+- [ ] `[performance]` **P0 — VARREDURA DE PERFORMANCE COMPLETA (2026-09-06).**
+      Relatório: `VARREDURA_PERFORMANCE_2026-09-06.html` (raiz do repo).
+      180 callbacks instrumentadas nos 2 processos, 11 seções + 5 sub-abas +
+      drawers percorridos por CDP, pilhas de thread amostradas via
+      `sys._current_frames()`. **Nada foi corrigido — é diagnóstico.**
+      Ressalva: MT5 estava FECHADO durante a medição (modo degradado,
+      reprodutível); o A/B abaixo isola quanto é penalidade de MT5.
+      **CAUSA DOMINANTE (achado 01, provado por A/B de 26x):**
+      `mt5_loader._com_retry` custa ~5,45 s por chamada falha (3 tentativas x
+      `mt5.shutdown()`+`conectar()`+`sleep(1)`) e **congela o processo
+      inteiro** — a thread fica presa na extensão C do MT5 e paralisa todas
+      as outras threads Python. Prova: `calcular_market_view_valores`, que só
+      monta dict/string e não faz I/O nenhum, mede **1.133 ms**; com MT5
+      falhando na hora, **80 ms**. A callback `mv-qm-*` vai de **6.013 ms ->
+      227 ms**; gauges 3.602 -> 223 ms; `atualizar_badges_menu` 2.122 ms
+      contra ~7 ms de trabalho real. Latências aparecem QUANTIZADAS em 5,5 /
+      11,1 / 17,0 s = 1x, 2x, 3x a mesma penalidade. CPU do processo no pico:
+      **18% de UM núcleo entre 16** — não é falta de CPU, é bloqueio.
+      Grupo de controle: o processo do Diário (não importa MT5) responde em
+      **0,11–1,39 s** em todas as abas, mesma máquina, mesmo instante.
+      **Bate com o já registrado neste arquivo em 2026-08-26**: depois que o
+      Jesué autenticou o MT5, a navegação caiu de 5,4–6,5 s pra 245–793 ms.
+      Mesmos números, agora com a causa mecânica identificada.
+      Agravante: `shutdown()`/`initialize()` são globais do processo e são
+      chamados de VÁRIAS threads sem sincronização — uma derruba a conexão
+      que a outra acabou de abrir (log: 35.526 "Conectado" vs 39.634 falhas).
+      **Achado 02 — Quant Lab enfileira sem limite**: `interval-live` (1 s) x
+      4 callbacks pesadas; em 60 s parado na tela: 133 requisições, **75
+      ainda em voo no fim, pico de 97 simultâneas**, latência até 41 s. Elas
+      recalculam o histórico INTEIRO a cada 1 s pra um dado que só muda a
+      cada 5 min (candle M5). A/B com memoização por último candle: −40% de
+      falhas de página, falhas de disco 212/s -> 62/s, gauges ~2x.
+      **Achado 03 — tick de 1.071 símbolos que não são operados**:
+      `ctrader_openapi_loader:1090` assina spot de TODOS os símbolos da
+      corretora e `ctrader_sync_worker._drenar_ticks` persiste tudo sem
+      filtro (ZECUSD, HYPEUSD, TAOUSD, GBPTRY...). 1,3 GB em
+      `data/base_processada/ticks/`. Pior: `apensar_ticks_periodo` lê+
+      concatena+dedup+ordena+REESCREVE o arquivo do dia inteiro a cada lote —
+      quadrático, em pasta OneDrive. **Candidato nº 1 pros incidentes já
+      registrados de `ArrowInvalid` e `PermissionError`.** A função que
+      resolve JÁ EXISTE e nunca é chamada:
+      `contas_ativos.ativos_com_tick_persistencia()`.
+      **Achado 04 — 541 MB em `estado['bases']`, 67% evitável**: 8 colunas
+      object com <=7 valores distintos viram `category` -> 541 -> 181 MB
+      (medido). **Testado: sozinho NÃO acelera nada** — vale por footprint
+      (máquina com 2 GB livres de 15,4 GB), não como fix de lentidão.
+      **Achado 05 — logs sem rotação**: stderr 129 MB (1.038.419 linhas) +
+      stdout 58 MB (700.175). 629.378 linhas de log de acesso do Werkzeug,
+      173.845 `FutureWarning` de `pd.concat` (18 call-sites), 40.630 "porta
+      já ocupada". **Dois itens reais no meio do ruído**: 9.983x
+      "Atualização incremental WIN/WDO falhou: símbolo **WINQ26** não
+      respondeu" — contrato VENCIDO, sendo que o mesmo log detecta WINV26
+      como vigente; e 1.559x `IndexError` dentro do `_prepare_callback` do
+      Dash (callback que não executou, em silêncio).
+      **Achado 06 — 3 bugs de callback silenciosa no Diário**: (a)
+      `diario-edit-upload-imagem` só existe dentro do drawer, mas é `Input`
+      de 2 callbacks (`preview_imagem_editar_trade`,
+      `auto_salvar_print_editar_trade`) -> `ReferenceError: A nonexistent
+      object was used in an Input` (mesma classe do fix de
+      `ea-campo-imagem-principal` de 06/08); (b)
+      **`testes/auditoria_ids_callbacks.py` está FALHANDO (exit 1)** —
+      `diario-tabela-estrategias.children` existe só na aba Estratégias mas a
+      callback dispara como GLOBAL; (c) `Minified React error #31` +
+      `Invalid prop 'children' ... expected a ReactNode` a cada carga do
+      Diário — confirmei que NÃO vem do layout estático nem do retorno de
+      nenhuma callback server-side (varri as 2 árvores, deu zero); sobra o
+      caminho clientside, **não isolei até a linha**.
+      **Achado 07** — `atualizar_candle_atual` (`dashboard.py:7643`) segurou
+      o `lock` global por **5,51 s** (chamada MT5 dentro do lock). Os outros
+      29 usos do lock estão corretos — a disciplina de 2026-08-02 se manteve.
+      **SAUDÁVEL (não mexer)**: `/_dash-layout` 15–33 ms e 13,5 KB na rede
+      (Brotli ok); repouso 0,2% de um núcleo (gate do `interval-live` ok);
+      `extrair_metricas` 1,4–2,2 ms mesmo com 224 mil candles; leitura de
+      parquet 30–90 ms; 8/9 suítes passando; console do dashboard **zero
+      erros** nas 11 seções.
+      **NÃO é bug**: Dashboard mostrando R$ 0,00 com 291 trades — último
+      trade é 27/08, hoje é 06/09, é o filtro de período. Base íntegra
+      (266 trades reais, saldo −R$ 10.575,99).
+      **ORDEM RECOMENDADA**: (1) circuit-breaker no `_com_retry` + tirar MT5
+      do caminho da requisição; (2) filtrar persistência de tick; (3)
+      memoizar Quant Lab por último candle; (4) rotação de log + WINQ26;
+      (5) `category` nas 8 colunas; (6) os 3 bugs do Diário + o lock.
+
 - [ ] `[UX/design]` **CORREÇÃO 2026-08-26 — o item de MT5 logo abaixo está
       RESOLVIDO**: o Jesué explicou a causa (o MT5 pede token do Google
       Authenticator a cada início e ele não tinha autenticado, por não estar

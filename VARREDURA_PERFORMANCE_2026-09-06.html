@@ -1,0 +1,609 @@
+<title>Varredura de Performance do Super Quant</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<style>
+  :root {
+    color-scheme: light;
+    --ground:      #FAF9F6;
+    --surface:     #FFFFFF;
+    --surface-2:   #F3F1EC;
+    --ink:         #16161A;
+    --ink-2:       #56534C;
+    --ink-3:       #857F75;
+    --rule:        #DFDBD2;
+    --rule-strong: #C3BDB1;
+    --accent:      #8A6419;
+    --crit:        #A83A2E;
+    --alta:        #A5720F;
+    --media:       #4A6E8C;
+    --ok:          #35704A;
+    --serie-1:     #2a78d6;
+    --serie-2:     #eb6834;
+    --sh: 0 1px 2px rgba(22,22,26,.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --ground:      #131318;
+      --surface:     #1B1B22;
+      --surface-2:   #22222B;
+      --ink:         #EAE8E3;
+      --ink-2:       #ADA89F;
+      --ink-3:       #837D74;
+      --rule:        #2E2E38;
+      --rule-strong: #414150;
+      --accent:      #C99C43;
+      --crit:        #E07A6C;
+      --alta:        #D9A648;
+      --media:       #7FA8C8;
+      --ok:          #66AE81;
+      --serie-1:     #3987e5;
+      --serie-2:     #d95926;
+      --sh: 0 1px 2px rgba(0,0,0,.35);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --ground:      #131318;
+    --surface:     #1B1B22;
+    --surface-2:   #22222B;
+    --ink:         #EAE8E3;
+    --ink-2:       #ADA89F;
+    --ink-3:       #837D74;
+    --rule:        #2E2E38;
+    --rule-strong: #414150;
+    --accent:      #C99C43;
+    --crit:        #E07A6C;
+    --alta:        #D9A648;
+    --media:       #7FA8C8;
+    --ok:          #66AE81;
+    --serie-1:     #3987e5;
+    --serie-2:     #d95926;
+    --sh: 0 1px 2px rgba(0,0,0,.35);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font-family: "Source Serif 4", Georgia, "Times New Roman", serif;
+    font-size: 17px;
+    line-height: 1.62;
+    margin: 0;
+    padding: 0 20px 96px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  .col  { max-width: 660px; }
+
+  h1, h2, h3, .disp {
+    font-family: Archivo, "Helvetica Neue", Arial, sans-serif;
+    text-wrap: balance;
+    margin: 0;
+  }
+  .mono, code, td.num, th.num, .chip, .kpi-v, .bar-v, .rank {
+    font-family: "IBM Plex Mono", ui-monospace, "SF Mono", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+  a { color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  header { padding: 56px 0 0; }
+  .eyebrow {
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 11.5px; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--ink-3); margin-bottom: 20px;
+  }
+  h1 { font-size: clamp(34px, 5.2vw, 52px); font-weight: 700; line-height: 1.04; letter-spacing: -.022em; }
+  .dek { font-size: 20px; color: var(--ink-2); margin-top: 18px; max-width: 620px; }
+  .meta {
+    display: flex; flex-wrap: wrap; gap: 8px 28px; margin-top: 30px;
+    padding-top: 18px; border-top: 1px solid var(--rule);
+    font-family: "IBM Plex Mono", monospace; font-size: 12.5px; color: var(--ink-3);
+  }
+  .meta b { color: var(--ink-2); font-weight: 500; }
+
+  section { margin-top: 60px; }
+  h2 {
+    font-size: 13px; font-weight: 600; letter-spacing: .13em; text-transform: uppercase;
+    color: var(--accent); padding-bottom: 10px; border-bottom: 1px solid var(--rule);
+    margin-bottom: 26px;
+  }
+  h3 { font-size: 21px; font-weight: 600; letter-spacing: -.012em; margin-bottom: 8px; }
+  p { margin: 0 0 15px; }
+  .col p:last-child, .col ul:last-child { margin-bottom: 0; }
+  ul { margin: 0 0 15px; padding-left: 20px; }
+  li { margin-bottom: 7px; }
+  strong { font-weight: 600; }
+  code {
+    font-size: .86em; background: var(--surface-2); padding: .1em .34em;
+    border-radius: 3px; color: var(--ink);
+  }
+
+  .veredito {
+    background: var(--surface); border: 1px solid var(--rule-strong);
+    border-left: 4px solid var(--crit); border-radius: 3px;
+    padding: 28px 32px; box-shadow: var(--sh);
+  }
+  .veredito .lab {
+    font-family: "IBM Plex Mono", monospace; font-size: 11px; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--crit); margin-bottom: 12px;
+  }
+  .veredito p { font-size: 19px; line-height: 1.55; margin: 0; }
+
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
+    gap: 1px; background: var(--rule); border: 1px solid var(--rule);
+    margin: 30px 0 0;
+  }
+  .kpi { background: var(--surface); padding: 17px 18px; }
+  .kpi-k {
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--ink-3); margin-bottom: 8px;
+  }
+  .kpi-v { font-size: 25px; font-weight: 600; line-height: 1.1; color: var(--ink); }
+  .kpi-s { font-size: 13px; color: var(--ink-2); margin-top: 5px; line-height: 1.35; }
+
+  figure { margin: 0; }
+  .fig {
+    background: var(--surface); border: 1px solid var(--rule);
+    padding: 26px 28px 22px; border-radius: 3px;
+  }
+  .fig-t { font-family: Archivo, sans-serif; font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+  .fig-s { font-size: 14px; color: var(--ink-2); margin-bottom: 20px; }
+  .legend {
+    display: flex; gap: 20px; flex-wrap: wrap; margin-bottom: 20px;
+    font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--ink-2);
+  }
+  .legend i { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 7px; vertical-align: -1px; }
+  .rows { display: flex; flex-direction: column; gap: 17px; }
+  .row-l {
+    font-family: "IBM Plex Mono", monospace; font-size: 12.5px; color: var(--ink);
+    margin-bottom: 7px;
+  }
+  .row-l span { color: var(--ink-3); }
+  .track { display: flex; flex-direction: column; gap: 2px; }
+  .bar { display: flex; align-items: center; gap: 9px; }
+  .bar i { height: 13px; border-radius: 0 4px 4px 0; display: block; min-width: 2px; }
+  .bar-v { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+  figcaption { font-size: 13.5px; color: var(--ink-3); margin-top: 18px; line-height: 1.5; }
+
+  .achado {
+    background: var(--surface); border: 1px solid var(--rule);
+    border-left: 3px solid var(--sev); border-radius: 3px;
+    padding: 24px 28px; margin-bottom: 18px;
+  }
+  .achado-h { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+  .rank { font-size: 12px; color: var(--sev); font-weight: 600; letter-spacing: .06em; }
+  .achado-h h3 { flex: 1 1 340px; margin: 0; }
+  .chip {
+    font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; font-weight: 600;
+    color: var(--sev); border: 1px solid var(--sev); border-radius: 2px; padding: 3px 8px;
+    white-space: nowrap;
+  }
+  .achado p, .achado ul { font-size: 16px; }
+  .linha {
+    display: grid; grid-template-columns: 104px 1fr; gap: 6px 16px;
+    margin: 16px 0 0; padding-top: 15px; border-top: 1px dotted var(--rule-strong);
+    font-size: 15.5px;
+  }
+  .linha dt {
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .1em;
+    text-transform: uppercase; color: var(--ink-3); padding-top: 5px;
+  }
+  .linha dd { margin: 0; }
+  .sev-crit  { --sev: var(--crit); }
+  .sev-alta  { --sev: var(--alta); }
+  .sev-media { --sev: var(--media); }
+  .sev-feito { --sev: var(--ok); }
+  .chip-feito {
+    font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; font-weight: 600;
+    color: var(--ground); background: var(--ok); border: 1px solid var(--ok);
+    border-radius: 2px; padding: 3px 8px; white-space: nowrap;
+    font-family: "IBM Plex Mono", monospace;
+  }
+  .resultado {
+    margin-top: 16px; padding: 16px 18px; border: 1px solid var(--ok);
+    border-radius: 3px; background: var(--surface-2);
+  }
+  .resultado .lab {
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .12em;
+    text-transform: uppercase; color: var(--ok); margin-bottom: 10px; font-weight: 600;
+  }
+  .resultado table { font-size: 14px; }
+  .resultado th, .resultado td { padding: 6px 10px; }
+  .resultado thead th { background: transparent; }
+
+  .scroll { overflow-x: auto; border: 1px solid var(--rule); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+  th, td { text-align: left; padding: 9px 15px; border-bottom: 1px solid var(--rule); }
+  thead th {
+    font-family: "IBM Plex Mono", monospace; font-size: 10.5px; letter-spacing: .09em;
+    text-transform: uppercase; color: var(--ink-3); font-weight: 500;
+    background: var(--surface-2); white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  td.nome { font-family: "IBM Plex Mono", monospace; font-size: 13px; white-space: nowrap; }
+  .flag { color: var(--crit); font-weight: 600; }
+  .bom  { color: var(--ok); font-weight: 600; }
+
+  .nota {
+    font-size: 14.5px; color: var(--ink-2); background: var(--surface-2);
+    border-left: 2px solid var(--rule-strong); padding: 14px 18px; margin: 22px 0 0;
+  }
+
+  ol.ordem { list-style: none; padding: 0; counter-reset: p; margin: 0; }
+  ol.ordem li {
+    counter-increment: p; display: grid; grid-template-columns: 34px 1fr;
+    gap: 16px; padding: 15px 0; border-bottom: 1px solid var(--rule); margin: 0;
+  }
+  ol.ordem li:last-child { border-bottom: none; }
+  ol.ordem li::before {
+    content: counter(p); font-family: "IBM Plex Mono", monospace; font-size: 13px;
+    font-weight: 600; color: var(--accent); padding-top: 4px;
+  }
+  .ordem-t { font-weight: 600; }
+  .ordem-d { font-size: 15px; color: var(--ink-2); margin-top: 2px; }
+
+  footer {
+    margin-top: 64px; padding-top: 20px; border-top: 1px solid var(--rule);
+    font-family: "IBM Plex Mono", monospace; font-size: 12px; color: var(--ink-3);
+    line-height: 1.7;
+  }
+  @media (max-width: 640px) {
+    body { font-size: 16px; }
+    .achado, .veredito { padding: 20px 18px; }
+    .linha { grid-template-columns: 1fr; }
+  }
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">Super Quant &middot; Anticovardia &middot; Diagnóstico</div>
+  <h1>Varredura de Performance do Super Quant</h1>
+  <p class="dek">Sete achados, ranqueados por impacto medido. O primeiro explicava sozinho quase toda a lentidão — <strong>já está corrigido</strong>, e a tela mais lenta ficou 18,7&times; mais rápida. Os outros seis seguem abertos.</p>
+  <div class="meta">
+    <span><b>Data</b> 06/09/2026</span>
+    <span><b>Escopo</b> dashboard.py + diario_app_classico.py</span>
+    <span><b>Callbacks instrumentadas</b> 180</span>
+    <span><b>Percorrido</b> 11 seções + 5 sub-abas + drawers</span>
+  </div>
+</header>
+
+<section>
+  <h2>Veredito</h2>
+  <div class="veredito">
+    <div class="lab">Causa dominante</div>
+    <p><strong>O sistema não está lento por falta de CPU nem por código pesado.</strong> Ele congela em blocos de ~5,45&nbsp;s toda vez que o IPC do MetaTrader&nbsp;5 falha. O retry do <code>mt5_loader</code> prende a thread dentro da extensão C do MT5, e isso paralisa <em>todas</em> as outras threads Python do processo — inclusive callbacks que só formatam texto e não tocam em disco, rede ou MT5.</p>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-k">CPU no pico</div>
+      <div class="kpi-v">18%</div>
+      <div class="kpi-s">de <em>um</em> núcleo, entre 16 disponíveis</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Callback mais lenta</div>
+      <div class="kpi-v">6.013 ms</div>
+      <div class="kpi-s">função que só monta strings</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Depois do fix</div>
+      <div class="kpi-v" style="color:var(--ok)">321 ms</div>
+      <div class="kpi-s">a mesma callback, 18,7&times; mais rápida</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">Fila no Quant Lab</div>
+      <div class="kpi-v">75 <span style="font-size:16px;color:var(--ink-3)">→</span> <span style="color:var(--ok)">3</span></div>
+      <div class="kpi-s">requisições em voo após 60&nbsp;s: agora drena</div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>A prova</h2>
+  <div class="col">
+    <p>Troquei <code>_com_retry</code> por uma versão que devolve <code>None</code> na hora, sem as 3 tentativas e sem o <code>shutdown()</code>+<code>conectar()</code>. Nada mais mudou: mesma máquina, mesmo MT5 fechado, mesma tela, mesmos 60&nbsp;s parado no Quant Lab.</p>
+  </div>
+
+  <figure style="margin-top:26px">
+    <div class="fig">
+      <div class="fig-t">Latência por callback e por função interna</div>
+      <div class="fig-s">Média sobre 60&nbsp;s no Quant Lab · escala compartilhada de 0 a 6.100&nbsp;ms</div>
+      <div class="legend">
+        <span><i style="background:var(--serie-2)"></i>Com o retry atual do MT5</span>
+        <span><i style="background:var(--serie-1)"></i>Com MT5 falhando na hora</span>
+      </div>
+      <div class="rows">
+
+        <div>
+          <div class="row-l">Market View <span>&middot; callback <code>mv-qm-*</code></span></div>
+          <div class="track">
+            <div class="bar"><i style="background:var(--serie-2);width:98.6%"></i><span class="bar-v">6.013 ms</span></div>
+            <div class="bar"><i style="background:var(--serie-1);width:3.7%"></i><span class="bar-v">227 ms</span></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-l">Gauges do hero <span>&middot; callback <code>gauge-forca</code></span></div>
+          <div class="track">
+            <div class="bar"><i style="background:var(--serie-2);width:59.1%"></i><span class="bar-v">3.602 ms</span></div>
+            <div class="bar"><i style="background:var(--serie-1);width:3.7%"></i><span class="bar-v">223 ms</span></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-l">Badges do menu <span>&middot; <code>atualizar_badges_menu</code>, ~7&nbsp;ms de trabalho real</span></div>
+          <div class="track">
+            <div class="bar"><i style="background:var(--serie-2);width:34.8%"></i><span class="bar-v">2.122 ms</span></div>
+            <div class="bar"><i style="background:var(--serie-1);width:0.6%"></i><span class="bar-v">7 ms</span></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-l"><code>calcular_market_view_valores</code> <span>&middot; só dict e string, zero I/O</span></div>
+          <div class="track">
+            <div class="bar"><i style="background:var(--serie-2);width:18.6%"></i><span class="bar-v">1.133 ms</span></div>
+            <div class="bar"><i style="background:var(--serie-1);width:1.3%"></i><span class="bar-v">80 ms</span></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="row-l"><code>analisar_rastreador_tendencia</code></div>
+          <div class="track">
+            <div class="bar"><i style="background:var(--serie-2);width:17.8%"></i><span class="bar-v">1.085 ms</span></div>
+            <div class="bar"><i style="background:var(--serie-1);width:0.6%"></i><span class="bar-v">29 ms</span></div>
+          </div>
+        </div>
+
+      </div>
+      <figcaption>O caso decisivo é o quarto: <code>calcular_market_view_valores</code> recebe um dicionário pronto e devolve strings formatadas. Ela não pode custar 1,1&nbsp;s por trabalho próprio — o tempo é a thread esperando o GIL, preso por outra thread parada dentro do MT5.</figcaption>
+    </div>
+  </figure>
+
+  <div class="nota"><strong>Confirmação independente.</strong> O <code>PENDENCIAS.md</code> registra que em 26/08/2026, depois que você autenticou o MT5 no Google Authenticator, a navegação caiu de <strong>5,4–6,5&nbsp;s para 245–793&nbsp;ms</strong>. São exatamente os mesmos números que medi hoje com o MT5 fechado (6,0&nbsp;s) e com ele neutralizado (0,23&nbsp;s). A observação daquela sessão e esta medição são o mesmo fenômeno — só que agora com a causa mecânica identificada.</div>
+</section>
+
+<section>
+  <h2>Como foi medido</h2>
+  <div class="col">
+    <p>Envolvi as 180 callbacks server-side dos dois processos num cronômetro, instrumentei o <code>lock</code> global do <code>dashboard.py</code> (espera para adquirir <em>e</em> tempo segurando) e expus tudo numa rota <code>/perf</code>. A navegação foi dirigida por CDP em Chrome headless, com uma sonda em <code>fetch</code> medindo cada callback fim-a-fim no navegador. Durante os travamentos, amostrei as pilhas de todas as threads via <code>sys._current_frames()</code>.</p>
+    <p><strong>Ressalva honesta:</strong> o terminal do MT5 estava fechado durante a varredura, então o sistema rodou em modo degradado. Isso não invalida os achados — é justamente o estado que produz a lentidão, é reprodutível, e o A/B isola quanto dele é penalidade do MT5. Mas os números absolutos das telas que dependem do MT5 são o pior caso, não o dia normal com o terminal autenticado.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Achados, por impacto</h2>
+
+  <article class="achado sev-feito">
+    <div class="achado-h">
+      <span class="rank">01</span>
+      <h3>O retry do MT5 congela o processo inteiro</h3>
+      <span class="chip-feito">Corrigido</span>
+    </div>
+    <p><code>mt5_loader._com_retry</code> faz 3 tentativas e, no erro <code>-10004</code>, executa <code>mt5.shutdown()</code> + <code>conectar()</code> + <code>sleep(1)</code> a cada uma. Dá os ~5,45&nbsp;s que aparecem <em>quantizados</em> em toda parte: callbacks medindo 5,5&nbsp;s, 11,1&nbsp;s e 17,0&nbsp;s são 1&times;, 2&times; e 3&times; a mesma penalidade.</p>
+    <p>Dois agravantes. <code>shutdown()</code>/<code>initialize()</code> são globais do processo e estão sendo chamados de várias threads sem sincronização — uma derruba a conexão que a outra acabou de abrir, o que ajuda a explicar por que o IPC não se recupera sozinho. E o log confirma o ciclo: <strong>35.526</strong> linhas de "Conectado ao MT5" contra <strong>39.634</strong> avisos de falha.</p>
+    <dl class="linha">
+      <dt>Evidência</dt><dd>Grupo de controle perfeito: o processo do Diário, que não importa MT5, responde em 0,11–1,39&nbsp;s em todas as abas — mesma máquina, mesmo instante.</dd>
+      <dt>Onde</dt><dd><code>mt5_loader.py:323</code> (<code>_com_retry</code>) e <code>:381</code> (<code>_com_retry_permite_vazio</code>)</dd>
+      <dt>Correção</dt><dd>Circuit-breaker de verdade: após N falhas seguidas o breaker <strong>abre</strong> e as chamadas voltam <code>None</code> na hora, com pausa exponencial (15&nbsp;s → 5&nbsp;min) e sonda half-open que fecha sozinha. <code>shutdown()</code>/<code>conectar()</code> serializados num lock do módulo, no máximo 1 reconexão por chamada. <strong><code>-10005</code> passou a contar como IPC</strong> — o código só reconhecia <code>-10004</code>, mas o erro que domina o log é o <code>-10005</code> ("IPC timeout"), que caía no <code>else</code> sem breaker e com <code>print</code> sem rate-limit. E o <code>initialize()</code> da reconexão usa 1,5&nbsp;s em vez de 5&nbsp;s: o timeout dele é, na prática, quanto tempo o processo inteiro pode congelar.</dd>
+    </dl>
+
+    <div class="resultado">
+      <div class="lab">Resultado medido — mesma máquina, MT5 fechado, 60 s parado no Quant Lab</div>
+      <div class="scroll" style="border:none;background:transparent">
+        <table>
+          <thead><tr><th></th><th class="num">Antes</th><th class="num">Depois</th><th class="num">Ganho</th></tr></thead>
+          <tbody>
+            <tr><td>callback <code>mv-qm-*</code>, média</td><td class="num">6.013 ms</td><td class="num bom">321 ms</td><td class="num">18,7&times;</td></tr>
+            <tr><td>callback <code>mv-qm-*</code>, <strong>máximo</strong></td><td class="num">17.060 ms</td><td class="num bom">854 ms</td><td class="num">20&times;</td></tr>
+            <tr><td><code>gauge-forca</code>, média</td><td class="num">3.602 ms</td><td class="num bom">189 ms</td><td class="num">19&times;</td></tr>
+            <tr><td><code>atualizar_badges_menu</code>, média</td><td class="num">2.122 ms</td><td class="num bom">141 ms</td><td class="num">15&times;</td></tr>
+            <tr><td>execuções de <code>mv-qm</code> em 60 s</td><td class="num">19</td><td class="num bom">59</td><td class="num">3,1&times;</td></tr>
+            <tr><td>requisições em voo no fim</td><td class="num">81</td><td class="num bom">3</td><td class="num">—</td></tr>
+            <tr><td>pico de requisições simultâneas</td><td class="num">97</td><td class="num bom">32</td><td class="num">—</td></tr>
+            <tr><td>threads no processo</td><td class="num">41 → 49</td><td class="num bom">41 → 42</td><td class="num">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="font-size:14.5px;color:var(--ink-2);margin:14px 0 0">Os picos quantizados de 5,5 / 11,1 / 17,0&nbsp;s <strong>sumiram</strong>. A CPU subiu de 18% para 42% de um núcleo — sinal certo: o processo voltou a trabalhar em vez de ficar bloqueado. Novo <code>testes/teste_mt5_circuit_breaker.py</code> (8 cenários, dublê da extensão C, não toca em MT5 real); regressão de 18 suítes passando; console limpo; Quant Lab conferido na tela.</p>
+    </div>
+  </article>
+
+  <article class="achado sev-crit">
+    <div class="achado-h">
+      <span class="rank">02</span>
+      <h3>O Quant Lab acumula fila sem limite</h3>
+      <span class="chip">Crítico</span>
+    </div>
+    <p><code>interval-live</code> dispara a cada <strong>1&nbsp;s</strong> e move 4 callbacks pesadas. Como cada uma leva segundos, e o navegador só mantém 6 conexões por origem, o excedente enfileira. Em 60&nbsp;s parado na tela: <strong>133 requisições disparadas, 75 ainda em voo no fim, pico de 97 simultâneas</strong>, com latências chegando a <strong>41&nbsp;s</strong>. A fila cresce mais rápido do que drena e não se recupera sozinha.</p>
+    <p>Além disso, essas callbacks recalculam o histórico <em>inteiro</em> a cada segundo para um dado que só muda quando fecha candle novo — ou seja, <strong>a cada 5 minutos</strong>. Memoizar por (ativo, último candle) num A/B cortou 40% das falhas de página, derrubou as falhas de disco de 212/s para 62/s e acelerou os gauges em ~2&times;.</p>
+    <dl class="linha">
+      <dt>Onde</dt><dd><code>dashboard.py:8810</code> <code>atualizar_market_view_rastreador_valores</code> e <code>:8735</code> <code>atualizar_hero_gauges_valores</code></dd>
+      <dt>Correção</dt><dd>Memoizar <code>extrair_metricas</code>, <code>series_alinhamento_medias</code>, <code>analisar_alinhamento_medias</code> e <code>detectar_pivo_oculto</code> por último candle. Fundir as 4 callbacks do Lab numa só — todas partem do mesmo <code>df_ativo</code> e hoje cada uma refaz <code>extrair_metricas</code> por conta própria. E avaliar 2&nbsp;s no <code>interval-live</code>: nenhuma delas tem resolução menor que o candle M5.</dd>
+    </dl>
+  </article>
+
+  <article class="achado sev-alta">
+    <div class="achado-h">
+      <span class="rank">03</span>
+      <h3>Tick sendo gravado para 1.071 símbolos que você não opera</h3>
+      <span class="chip">Alta</span>
+    </div>
+    <p>O cliente cTrader assina spot de <em>todos</em> os símbolos da corretora (<code>req.symbolId.extend(self._ativo_por_symbol_id.keys())</code>) e o <code>_drenar_ticks</code> persiste tudo que chega, sem filtro nenhum. Resultado em <code>data/base_processada/ticks/</code>: <strong>1.071 pastas de símbolo, 1,3&nbsp;GB</strong> — ZECUSD, HYPEUSD, TAOUSD, GBPTRY, XAUJPY, GBPNOK…</p>
+    <p>Pior que o espaço é o padrão de escrita: <code>apensar_ticks_periodo</code> <strong>lê o arquivo do dia inteiro, concatena, deduplica, ordena e reescreve tudo</strong> a cada lote de ticks. É quadrático, numa pasta sincronizada pelo OneDrive. É o candidato número um para os incidentes já registrados de <code>ArrowInvalid</code> (parquet corrompido) e <code>PermissionError</code> do OneDrive.</p>
+    <dl class="linha">
+      <dt>Ironia</dt><dd>A função que resolve isso já existe e nunca é chamada: <code>contas_ativos.ativos_com_tick_persistencia()</code>.</dd>
+      <dt>Onde</dt><dd><code>ctrader_sync_worker.py:189</code> (<code>_drenar_ticks</code>) e <code>ctrader_openapi_loader.py:1090</code> (assinatura)</dd>
+      <dt>Correção</dt><dd>Filtrar o ativo contra <code>ativos_com_tick_persistencia()</code> antes de persistir, e restringir a própria assinatura de spot aos símbolos usados. Depois, decidir o que fazer com os ~1,3&nbsp;GB já gravados.</dd>
+    </dl>
+  </article>
+
+  <article class="achado sev-alta">
+    <div class="achado-h">
+      <span class="rank">04</span>
+      <h3>541 MB de RAM em bases, dois terços evitáveis</h3>
+      <span class="chip">Alta</span>
+    </div>
+    <p><code>estado['bases']</code> carrega 6 ativos inteiros no boot e ocupa <strong>541&nbsp;MB</strong>. Dessa conta, 8 colunas de texto respondem por ~69% — e todas têm no máximo 7 valores distintos (<code>sessao</code>, <code>janela_pregao</code>, <code>tipo_candle</code>, <code>fonte</code>, <code>fase_tendencia</code>, <code>dia_semana</code>, <code>saude_tendencia</code>, <code>estado_tendencia</code>; três delas têm <em>um</em> valor só).</p>
+    <p>Convertê-las para <code>category</code> na carga: <strong>541&nbsp;MB → 181&nbsp;MB</strong>, medido ativo por ativo. Verifiquei ao vivo — o processo caiu de 1.851&nbsp;MB para 1.348&nbsp;MB privados. A máquina tem 15,4&nbsp;GB com apenas 2&nbsp;GB livres, então isso importa.</p>
+    <dl class="linha">
+      <dt>Sinceridade</dt><dd>Testei e <strong>sozinha essa mudança não acelerou nada</strong> — a latência ficou igual. Ela vale por reduzir footprint e pressão de memória, não como correção de lentidão. A lentidão é o achado 01.</dd>
+      <dt>Correção</dt><dd>Categorizar em <code>persistencia.carregar_candles</code>. Avaliar também carga sob demanda: hoje XAUUSD, US100, USDJPY e EURUSD (458 dos 541&nbsp;MB) entram na memória no boot mesmo que você nunca abra o seletor.</dd>
+    </dl>
+  </article>
+
+  <article class="achado sev-alta">
+    <div class="achado-h">
+      <span class="rank">05</span>
+      <h3>Logs sem rotação: 187 MB, quase tudo ruído</h3>
+      <span class="chip">Alta</span>
+    </div>
+    <p><code>dashboard_stderr.log</code> está com <strong>129&nbsp;MB</strong> (1.038.419 linhas) e <code>dashboard_stdout.log</code> com <strong>58&nbsp;MB</strong> (700.175 linhas). Nenhum dos dois tem rotação. A composição é quase inteiramente repetição:</p>
+    <div class="scroll" style="margin:16px 0">
+      <table>
+        <thead><tr><th class="num">Linhas</th><th>O que é</th><th>Onde nasce</th></tr></thead>
+        <tbody>
+          <tr><td class="num">629.378</td><td>Log de acesso HTTP do Werkzeug</td><td class="nome">servidor de desenvolvimento</td></tr>
+          <tr><td class="num">173.845</td><td><code>FutureWarning</code> de <code>pd.concat</code></td><td class="nome">persistencia.py:1249 + diario_trade.py</td></tr>
+          <tr><td class="num">40.630</td><td>"porta 8090 já ocupada"</td><td class="nome">gerenciador_processos</td></tr>
+          <tr><td class="num">39.634</td><td>Falha de IPC do MT5</td><td class="nome">mt5_loader (achado 01)</td></tr>
+          <tr><td class="num">35.526</td><td>"Conectado ao MT5"</td><td class="nome">mt5_loader (achado 01)</td></tr>
+          <tr><td class="num flag">9.983</td><td class="flag">"Atualização incremental WIN/WDO falhou: símbolo WINQ26 não respondeu"</td><td class="nome">contrato vencido</td></tr>
+          <tr><td class="num flag">1.559</td><td class="flag"><code>IndexError</code> dentro de <code>_prepare_callback</code> do Dash</td><td class="nome">cliente antigo × servidor reiniciado</td></tr>
+          <tr><td class="num flag">33</td><td class="flag">Parquet corrompido (<code>ArrowInvalid</code> / thrift)</td><td class="nome">escrita de tick (achado 03)</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Duas linhas merecem atenção além do volume. O <strong>WINQ26</strong> é um contrato já vencido — e o próprio log mostra o sistema detectando <code>WINV26</code> como vigente na mesma execução. Ou seja: a atualização incremental de WIN e WDO falhou ~10 mil vezes contra um ticker morto. E os <strong>1.559 <code>IndexError</code></strong> acontecem <em>antes</em> da sua callback rodar — cada um é uma callback que simplesmente não executou, em silêncio.</p>
+    <dl class="linha">
+      <dt>Correção</dt><dd><code>RotatingFileHandler</code> nos dois arquivos; silenciar o log de acesso do Werkzeug; eliminar o <code>FutureWarning</code> trocando <code>pd.concat([df, pd.DataFrame([linha])])</code> por atribuição em índice novo (são 18 call-sites, todos inserção de 1 registro); e investigar por que o contrato vigente ainda resolve para WINQ26.</dd>
+    </dl>
+  </article>
+
+  <article class="achado sev-media">
+    <div class="achado-h">
+      <span class="rank">06</span>
+      <h3>Três bugs de callback silenciosa no Diário</h3>
+      <span class="chip">Média</span>
+    </div>
+    <p>Todos da mesma família — a que o <code>CLAUDE.md</code> chama de causa número um de "o botão não faz nada":</p>
+    <ul>
+      <li><strong><code>diario-edit-upload-imagem</code> não existe fora do drawer.</strong> O console cospe <code>ReferenceError: A nonexistent object was used in an Input of a Dash callback</code>. Duas callbacks o têm como <code>Input</code> — <code>preview_imagem_editar_trade</code> e <code>auto_salvar_print_editar_trade</code> — e o Dash rejeita as duas por inteiro enquanto o drawer está fechado. É o mesmo bug de <code>ea-campo-imagem-principal</code> corrigido em 06/08, com a mesma correção: manter o componente sempre montado.</li>
+      <li><strong>A sua própria auditoria está falhando.</strong> <code>testes/auditoria_ids_callbacks.py</code> sai com código 1: <code>diario-tabela-estrategias.children</code> só existe na aba Estratégias, mas a callback que escreve nele dispara como GLOBAL.</li>
+      <li><strong>Erro de render do React.</strong> <code>Minified React error #31</code> mais <code>Invalid prop 'children' supplied, expected a ReactNode</code>, com um componente já serializado (<code>{props, type, namespace}</code>) chegando em <code>children</code>. Reproduzível a cada carga do Diário. Confirmei que <em>não</em> vem do layout estático nem do retorno de nenhuma callback server-side — varri as duas árvores em Python e deu zero. Sobra o caminho clientside, que não consegui isolar até a linha.</li>
+    </ul>
+    <dl class="linha">
+      <dt>Contraste</dt><dd>O console do <code>dashboard.py</code> está <strong>limpo</strong>: zero erros ao percorrer as 11 seções.</dd>
+    </dl>
+  </article>
+
+  <article class="achado sev-media">
+    <div class="achado-h">
+      <span class="rank">07</span>
+      <h3>Uma chamada MT5 dentro do lock global</h3>
+      <span class="chip">Média</span>
+    </div>
+    <p>O <code>lock</code> global do <code>dashboard.py</code> é usado em ~30 pontos. Auditei todos: <strong>29 estão corretos</strong> — a disciplina estabelecida em 02/08/2026, de deixar chamadas bloqueantes fora do lock, se manteve. Sobrou um: <code>atualizar_candle_atual</code> segurou o lock por <strong>5,51&nbsp;s</strong> na medição, o valor exato da penalidade do MT5.</p>
+    <p>Enquanto isso, todo o resto do app espera para ler <code>estado</code>. Como a espera média pelo lock ficou perto de zero nas outras callbacks, é um caso isolado e não a causa principal — mas é a mesma classe de bug que já congelou a navegação inteira uma vez.</p>
+    <dl class="linha">
+      <dt>Onde</dt><dd><code>dashboard.py:7643</code></dd>
+      <dt>Correção</dt><dd>Mesmo padrão dos outros 29: a chamada bloqueante roda fora, só a escrita em <code>estado</code> entra no <code>with lock:</code>.</dd>
+    </dl>
+  </article>
+</section>
+
+<section>
+  <h2>Tempos medidos, tela por tela</h2>
+  <div class="col">
+    <p>O Diário foi medido no seu próprio processo, sem interferência do MT5 — por isso os números são limpos e servem de referência do que o sistema consegue entregar quando nada o bloqueia.</p>
+  </div>
+  <div class="scroll" style="margin-top:22px">
+    <table>
+      <thead>
+        <tr>
+          <th>Tela</th><th class="num">Parede</th><th class="num">Requisições</th>
+          <th class="num">Pico simult.</th><th class="num">CPU servidor</th><th class="num">Pior callback</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td class="nome">Diário › Padrões</td><td class="num bom">0,11 s</td><td class="num">1</td><td class="num">1</td><td class="num">0,01 s</td><td class="num">7 ms</td></tr>
+        <tr><td class="nome">Diário › Posição</td><td class="num bom">0,21 s</td><td class="num">7</td><td class="num">4</td><td class="num">0,14 s</td><td class="num">49 ms</td></tr>
+        <tr><td class="nome">Diário › Bem-Estar</td><td class="num bom">0,40 s</td><td class="num">4</td><td class="num">2</td><td class="num">0,13 s</td><td class="num">117 ms</td></tr>
+        <tr><td class="nome">Diário › Histórico</td><td class="num bom">0,52 s</td><td class="num">14</td><td class="num">5</td><td class="num">0,15 s</td><td class="num">136 ms</td></tr>
+        <tr><td class="nome">Diário › Estratégias</td><td class="num bom">1,39 s</td><td class="num">20</td><td class="num">6</td><td class="num">0,33 s</td><td class="num">181 ms</td></tr>
+        <tr><td class="nome">Drawer Novo Trade</td><td class="num bom">0,44 s</td><td class="num">14</td><td class="num">7</td><td class="num">0,07 s</td><td class="num">47 ms</td></tr>
+        <tr><td class="nome">Drawer Importar Extrato</td><td class="num bom">0,11 s</td><td class="num">4</td><td class="num">3</td><td class="num">0,00 s</td><td class="num">1 ms</td></tr>
+        <tr><td class="nome">Dashboard, 60 s parado</td><td class="num">—</td><td class="num">119</td><td class="num flag">24</td><td class="num flag">68,2 s</td><td class="num flag">5.575 ms</td></tr>
+        <tr><td class="nome">Quant Lab, 60 s parado</td><td class="num">—</td><td class="num">133</td><td class="num flag">97</td><td class="num flag">267,6 s</td><td class="num flag">17.060 ms</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="nota">A "CPU servidor" soma o tempo de todas as threads e por isso passa de 60&nbsp;s — que é exatamente a assinatura do problema: muitas threads paradas, cada uma contando tempo, com o processo usando só 18% de um núcleo. As seções Backtesting, Simulador MC, Contas &amp; Carteiras e Configurações têm callbacks próprias baratas (0,2–0,4&nbsp;s); os tempos altos que apareceram nelas na primeira varredura eram a fila do Quant Lab ainda drenando, não custo delas.</div>
+</section>
+
+<section>
+  <h2>O que está saudável</h2>
+  <div class="col">
+    <p>Vale registrar para você não gastar esforço onde não precisa — em particular, o trabalho das Fases 1 a 5 do upgrade de UX se sustentou na medição:</p>
+    <ul>
+      <li><strong>Carga estática:</strong> <code>/_dash-layout</code> em 15–33&nbsp;ms, <strong>13,5&nbsp;KB na rede</strong> contra 115&nbsp;KB crus. O Brotli está funcionando.</li>
+      <li><strong>Repouso:</strong> com a aba aberta e ninguém mexendo, 0,37 execuções/s e <strong>0,2% de um núcleo</strong>. O desligamento do <code>interval-live</code> fora do Quant Lab funciona.</li>
+      <li><strong>Motor de features:</strong> <code>extrair_metricas</code> custa 1,4–2,2&nbsp;ms mesmo sobre 224 mil candles; <code>analisar_alinhamento_medias</code> e <code>detectar_pivo_oculto</code>, 33–107&nbsp;ms. Nada disso é gargalo.</li>
+      <li><strong>Disco:</strong> ler <code>WIN_candles.parquet</code> leva 30&nbsp;ms; <code>US100_candles.parquet</code> (21&nbsp;MB), 90&nbsp;ms. O OneDrive não está atrapalhando a leitura.</li>
+      <li><strong>Suíte de testes:</strong> 8 de 9 passando. A única que falha é a auditoria de acoplamento — fazendo exatamente o trabalho dela (achado 06).</li>
+      <li><strong>Console do dashboard:</strong> zero erros nas 11 seções.</li>
+    </ul>
+    <p class="nota" style="margin-top:22px"><strong>Não é bug:</strong> o Dashboard mostrando R$&nbsp;0,00 e 0 operações com 291 trades na base. O último trade é de 27/08 e hoje é 06/09 — é o filtro de período fazendo o que deve. A base está íntegra: 266 trades reais, saldo &minus;R$&nbsp;10.575,99.</p>
+  </div>
+</section>
+
+<section>
+  <h2>Ordem recomendada</h2>
+  <ol class="ordem">
+    <li>
+      <div>
+        <div class="ordem-t" style="color:var(--ok)">✓ Circuit-breaker no <code>_com_retry</code> — FEITO</div>
+        <div class="ordem-d">Achado 01. Entregue: <code>mv-qm</code> 6.013 → 321&nbsp;ms, máximo 17.060 → 854&nbsp;ms, fila drenando. 18 suítes de regressão passando. Falta commitar.</div>
+      </div>
+    </li>
+    <li>
+      <div>
+        <div class="ordem-t">Filtrar a persistência de tick por <code>ativos_com_tick_persistencia()</code></div>
+        <div class="ordem-d">Duas linhas. Para a escrita quadrática em 1.071 arquivos e provavelmente encerra os incidentes de parquet corrompido.</div>
+      </div>
+    </li>
+    <li>
+      <div>
+        <div class="ordem-t">Memoizar as funções do Quant Lab por último candle</div>
+        <div class="ordem-d">Elimina o recálculo de 1&nbsp;s para um dado de 5&nbsp;min. Medido: &minus;40% de falhas de página, gauges 2&times; mais rápidos.</div>
+      </div>
+    </li>
+    <li>
+      <div>
+        <div class="ordem-t">Rotação de log e o contrato WINQ26</div>
+        <div class="ordem-d">187&nbsp;MB de log, e ~10 mil falhas de atualização incremental contra um ticker vencido.</div>
+      </div>
+    </li>
+    <li>
+      <div>
+        <div class="ordem-t"><code>category</code> nas 8 colunas de texto</div>
+        <div class="ordem-d">&minus;360&nbsp;MB de RAM. Não acelera por si só, mas a máquina está com 2&nbsp;GB livres de 15,4&nbsp;GB.</div>
+      </div>
+    </li>
+    <li>
+      <div>
+        <div class="ordem-t">Os três bugs de callback do Diário e o lock em <code>atualizar_candle_atual</code></div>
+        <div class="ordem-d">Correções pontuais, de baixo risco, em código cuja classe de bug já é conhecida no projeto.</div>
+      </div>
+    </li>
+  </ol>
+</section>
+
+<footer>
+  Medido em 06/09/2026 · MT5 fechado durante a varredura (modo degradado, reprodutível) · 180 callbacks instrumentadas<br>
+  dashboard.py 10.280 linhas · diario_app_classico.py 11.413 linhas · SQ'98 fora de escopo, não foi lido nem executado
+</footer>
+
+</div>

@@ -129,6 +129,93 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-09-06 — `mt5_loader`: circuit breaker de verdade no IPC — **a causa raiz da lentidão do sistema inteiro**
+
+Varredura de performance (relatório em `VARREDURA_PERFORMANCE_2026-09-06.html`)
+achou e este commit corrige a causa dominante: **quando o IPC do MT5 falha, o
+processo inteiro do dashboard congela**.
+
+**O mecanismo.** O que existia em `_com_retry`/`_com_retry_permite_vazio` era
+chamado de "Circuit Breaker" mas nunca ABRIA: a cada tentativa falha repetia
+`mt5.shutdown()` + `conectar()` + `sleep(1)`, para sempre. Como `conectar()` faz
+`mt5.initialize(timeout=5_000)` e `MetaTrader5` é uma extensão C que **não libera
+o GIL** (fato já documentado no comentário da própria `conectar()`, desde o fix
+de 2026-08-02), cada chamada falha custava ~5,45 s de processo Python inteiro
+parado — não só a thread que chamou. As ~12 falhas/min das threads de sync
+mantinham o app travado o tempo todo.
+
+**A prova de que não era código pesado.** `calcular_market_view_valores` só monta
+dict e string — zero I/O, zero pandas — e media **1.133 ms**. Com o MT5 falhando
+rápido, **80 ms**. A CPU do processo no pico era 18% de UM núcleo entre 16: não
+faltava CPU, estava tudo bloqueado. Grupo de controle: o processo do Diário, que
+não importa MT5, respondia em 0,11–1,39 s na mesma máquina, no mesmo instante.
+Isso reconcilia a observação já registrada em `PENDENCIAS.md` em 2026-08-26 (a
+navegação caiu de 5,4–6,5 s pra 245–793 ms depois que o Jesué autenticou o MT5)
+— mesmos números, agora com o mecanismo identificado.
+
+**O que mudou (`mt5_loader.py`):**
+1. **O breaker abre.** Após `cfg.IPC_FALHAS_PARA_PAUSAR` falhas seguidas, as
+   chamadas voltam `None` na hora, sem tocar no MT5 e sem dormir. A pausa dobra
+   a cada falha (15s → 30 → 60 … teto de 5 min).
+2. **Volta sozinho (half-open).** Passada a pausa, a próxima chamada passa como
+   sonda; sucesso zera tudo, falha dobra a pausa. As threads de sync (3s) fazem
+   essas sondas naturalmente — ninguém precisa reiniciar nada.
+3. **Reconexão serializada e com intervalo mínimo.** `shutdown()`/`initialize()`
+   mexem no estado GLOBAL da extensão C; várias threads fazendo isso ao mesmo
+   tempo derrubavam a conexão uma da outra — é o que impedia o IPC de voltar
+   sozinho (log real: 35.526 "Conectado" contra 39.634 falhas). Agora no máximo
+   1 reconexão por chamada e 1 a cada `IPC_INTERVALO_RECONEXAO_SEGUNDOS` no
+   processo todo.
+4. **`-10005` conta como IPC.** Bug real: o código só reconhecia `-10004`, mas o
+   erro que DOMINAVA o log é o `-10005` ("IPC timeout") — ele caía no `else`,
+   sem breaker e com `print` **sem rate-limit** (39.634 linhas idênticas no
+   stderr). Confirmado ao vivo: a UI mostra `(-10005, 'IPC timeout')`.
+5. **`conectar(timeout_ms=...)`.** O timeout de `initialize()` é, na prática,
+   quanto tempo o processo pode congelar. 5 s continua no startup; a RE-conexão
+   de recuperação usa 1,5 s — desistir rápido e deixar a próxima sonda tentar.
+   Foi o que eliminou os picos residuais.
+6. **Log rate-limitado por código de erro** (não um limite global), pra um erro
+   novo/diferente ainda aparecer na hora em vez de ficar escondido atrás do
+   rate-limit de outro. E `conectar()` só imprime 1x/min (era 35.526 linhas).
+
+**Medido ao vivo, mesma máquina, MT5 fechado, 60 s parado no Quant Lab:**
+
+| | antes | depois |
+|---|---|---|
+| callback `mv-qm-*` (média) | 6.013 ms | **321 ms** (18,7×) |
+| callback `mv-qm-*` (máx) | 17.060 ms | **854 ms** (20×) |
+| `gauge-forca` (média) | 3.602 ms | **189 ms** (19×) |
+| `atualizar_badges_menu` (média) | 2.122 ms | **141 ms** (15×) |
+| execuções de `mv-qm` em 60 s | 19 | **59** (a fila drena) |
+| requisições ainda em voo no fim | 81 | **3** |
+| pico de requisições simultâneas | 97 | **32** |
+| threads no processo | 41 → 49 | 41 → **42** |
+
+A CPU subiu de 18% pra 42% de um núcleo — sinal certo: o processo voltou a
+trabalhar em vez de ficar bloqueado. Os picos quantizados de 5,5 / 11,1 / 17,0 s
+(1×, 2×, 3× a penalidade) **sumiram**.
+
+**Não mudou:** o retry para falha TRANSITÓRIA, que foi validado como necessário
+em 30/06/2026 (`copy_ticks_from` falhando com dado real disponível) — ele
+continua igual; o que passou a ser tratado diferente é a falha PERSISTENTE.
+Tupla vazia em `_com_retry_permite_vazio` segue sendo sucesso imediato.
+
+Novo `testes/teste_mt5_circuit_breaker.py` (8 cenários, dublê da extensão C,
+não toca em MT5 real nem em disco): breaker abre e para de custar tempo; no
+máximo 1 reconexão por chamada; `-10005` reconhecido; falha transitória ainda
+funciona; sucesso fecha o breaker; pausa exponencial com teto; 12 threads
+simultâneas não multiplicam reconexão; e o mesmo comportamento no
+`_com_retry_permite_vazio`. Regressão completa (18 suítes) passando, console do
+dashboard sem erros, Quant Lab conferido na tela.
+
+**Achado colateral registrado, não corrigido:** `TIMEFRAME_MT5`,
+`RETRY_TENTATIVAS` e `RETRY_DELAY_SEGUNDOS` estão declarados **duas vezes** em
+`config_backtest.py` (valores iguais hoje, mas vale o bloco de baixo — editar o
+de cima não tem efeito). Deixei um aviso no arquivo em vez de remover a
+duplicata junto com esta correção.
+
+---
+
 ## 2026-08-27 — Fase 4.5: cadastros legados viram Mantine, e 2 bugs reais aparecem no caminho
 
 Última dívida do plano de upgrade de UX/Design. 51 controles de formulário

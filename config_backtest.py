@@ -167,6 +167,14 @@ TIMEFRAME_MT5 = "M5"  # usado apenas para referência/log — a constante real
 # Retry para chamadas de tick — validado como necessário em 30/06/2026
 # (falhas transitórias do tipo "Terminal: Call failed" mesmo com dado real
 # disponível, confirmado por reteste bem-sucedido das mesmas chamadas)
+#
+# ATENÇÃO (2026-09-06): estas 3 constantes (TIMEFRAME_MT5/RETRY_TENTATIVAS/
+# RETRY_DELAY_SEGUNDOS) estão declaradas DUAS VEZES neste arquivo — aqui e
+# de novo em "PARÂMETROS DE COLETA MT5", mais abaixo. Os valores são iguais
+# hoje, então nada quebra, mas **quem vale é o bloco de baixo** (a segunda
+# atribuição sobrescreve esta). Editar SÓ aqui não tem efeito nenhum.
+# Não removi a duplicata nesta passagem pra não misturar com a correção do
+# circuit breaker do IPC; fica registrado como armadilha conhecida.
 RETRY_TENTATIVAS = 3
 RETRY_DELAY_SEGUNDOS = 1.5
 
@@ -310,6 +318,26 @@ RETRY_TENTATIVAS = 3
 RETRY_DELAY_SEGUNDOS = 1.5
 
 TICKS_POR_CHAMADA = 100000
+
+# Circuit breaker do IPC do MT5 (2026-09-06) — ver `mt5_loader._com_retry`.
+# Motivo medido: com o IPC caído, cada chamada falha custava ~5,45 s (3
+# tentativas x shutdown+initialize+sleep) e, como `MetaTrader5` é extensão C
+# que NÃO libera o GIL, isso congelava o processo Python INTEIRO — callbacks
+# que nem tocam em MT5 mediam 6 s. Com o breaker, N falhas seguidas colocam o
+# IPC em pausa e as chamadas seguintes voltam None na hora, sem bloquear.
+IPC_FALHAS_PARA_PAUSAR = 3        # falhas seguidas antes de abrir o breaker
+IPC_PAUSA_INICIAL_SEGUNDOS = 15.0  # 1ª pausa; dobra a cada nova falha
+IPC_PAUSA_MAX_SEGUNDOS = 300.0     # teto da pausa (5 min)
+IPC_INTERVALO_RECONEXAO_SEGUNDOS = 10.0  # nunca reconectar mais que 1x nesse intervalo
+
+# `mt5.initialize()` não libera o GIL: o timeout dele é, na prática, quanto
+# tempo o processo Python INTEIRO pode congelar numa tentativa. 5 s é razoável
+# no startup (vale esperar pra subir), mas caro numa RE-conexão de recuperação,
+# que acontece de novo a cada sonda do breaker — aqui o certo é desistir rápido
+# e deixar a próxima sonda tentar. Medido: encurtar isso derruba o pico de
+# latência das callbacks do Quant Lab.
+IPC_TIMEOUT_STARTUP_MS = 5_000
+IPC_TIMEOUT_RECONEXAO_MS = 1_500
 
 # -----------------------------------------------------------------------------
 # PARÂMETROS DE FEATURES

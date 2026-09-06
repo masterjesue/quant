@@ -14,6 +14,7 @@ import pandas as pd
 import numpy as np
 import time
 import re
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -39,8 +40,10 @@ import contas_ativos
 # ambiguidade de vez.
 CAMINHO_TERMINAL_REAL = r"C:\Program Files\MetaTrader 5\terminal64.exe"
 
+_ultimo_log_conexao = 0.0
 
-def conectar(path: str | None = None):
+
+def conectar(path: str | None = None, timeout_ms: int | None = None):
     """
     2026-08-02, bug real: `mt5.initialize()` sem `timeout=` usa o default
     interno do pacote (dezenas de segundos) — quando o terminal está aberto
@@ -68,15 +71,24 @@ def conectar(path: str | None = None):
     (reinstalação futura, outra máquina), cai de volta pro auto-detect antigo
     em vez de falhar.
     """
+    timeout = timeout_ms or cfg.IPC_TIMEOUT_STARTUP_MS
     if path:
-        ok = mt5.initialize(path=path, timeout=5_000)
+        ok = mt5.initialize(path=path, timeout=timeout)
     elif Path(CAMINHO_TERMINAL_REAL).exists():
-        ok = mt5.initialize(path=CAMINHO_TERMINAL_REAL, timeout=5_000)
+        ok = mt5.initialize(path=CAMINHO_TERMINAL_REAL, timeout=timeout)
     else:
-        ok = mt5.initialize(timeout=5_000)
+        ok = mt5.initialize(timeout=timeout)
     if not ok:
         raise ConnectionError(f"Falha ao conectar no MT5: {mt5.last_error()}")
-    print(f"[mt5_loader] Conectado ao MT5 (build {mt5.terminal_info().build})")
+    # Rate-limit de 60s (2026-09-06): esta linha sozinha tinha 35.526
+    # ocorrências no `dashboard_stdout.log`, porque o retry antigo reconectava
+    # a cada tentativa falha. O startup continua imprimindo normalmente — só
+    # a repetição em rajada é que fica silenciada.
+    global _ultimo_log_conexao
+    agora = time.time()
+    if agora - _ultimo_log_conexao > 60:
+        _ultimo_log_conexao = agora
+        print(f"[mt5_loader] Conectado ao MT5 (build {mt5.terminal_info().build})")
 
 
 def desconectar():
@@ -317,53 +329,182 @@ def detectar_contrato_mais_recente(prefixo: str) -> str | None:
 # RETRY GENÉRICO E CIRCUIT BREAKER IPC
 # -----------------------------------------------------------------------------
 
-_last_ipc_error_log_time = 0
-_ipc_error_log_count = 0
+# CIRCUIT BREAKER DE VERDADE (2026-09-06) — o que existia aqui antes era um
+# "reconecta e tenta de novo" chamado de circuit breaker, mas ele nunca ABRIA:
+# a cada chamada falha repetia o ciclo completo `mt5.shutdown()` + `conectar()`
+# + `sleep(1)`, uma vez por tentativa.
+#
+# Por que isso era grave (medido em 2026-09-06, varredura de performance):
+# `conectar()` faz `mt5.initialize(timeout=5_000)`, e o próprio comentário de
+# `conectar()` já registrava o mecanismo — `MetaTrader5` é uma extensão C que
+# NÃO libera o GIL, então uma thread parada ali congela o processo Python
+# INTEIRO, não só ela mesma. Com o IPC caído, cada chamada custava ~5,45 s
+# (3 tentativas x (shutdown+initialize+sleep)) e as ~12 falhas/min das threads
+# de sync deixavam o dashboard travado o tempo todo. A prova: uma callback que
+# só monta dict e string (`calcular_market_view_valores`, zero I/O) media
+# 1.133 ms; com o MT5 falhando rápido, 80 ms. A callback `mv-qm-*` ia de
+# 6.013 ms pra 227 ms — 26x, sem tocar em uma linha dela.
+#
+# O que mudou:
+#   1. O breaker ABRE. Depois de `IPC_FALHAS_PARA_PAUSAR` falhas seguidas, as
+#      chamadas seguintes voltam `None` NA HORA, sem tocar no MT5 e sem dormir.
+#      A pausa dobra a cada nova falha (15s -> 30 -> 60 ... até 5 min).
+#   2. Volta sozinho. Passada a pausa, a próxima chamada passa como sonda
+#      (half-open): se der certo, zera tudo; se falhar, dobra a pausa. As
+#      threads de sync (3s) fazem essas sondas naturalmente — ninguém precisa
+#      reiniciar nada.
+#   3. Reconexão SERIALIZADA e com intervalo mínimo. `shutdown()`/`initialize()`
+#      mexem no estado GLOBAL da extensão C: duas threads fazendo isso ao mesmo
+#      tempo derrubavam a conexão uma da outra, o que explica o IPC nunca se
+#      recuperar sozinho (o log tinha 35.526 "Conectado" contra 39.634 falhas).
+#      Agora só uma thread reconecta por vez, no máximo 1x a cada
+#      `IPC_INTERVALO_RECONEXAO_SEGUNDOS`, e no máximo 1x por chamada.
+#   4. -10005 conta como IPC. O código antigo só reconhecia -10004; o erro que
+#      DOMINAVA o log real era o -10005, que caía no `else` — sem breaker e,
+#      pior, com `print` SEM rate-limit (39.634 linhas idênticas no stderr).
+
+_ERROS_IPC = (-10004, -10005)
+
+_lock_ipc = threading.Lock()        # protege o estado do breaker e do log
+_lock_reconexao = threading.Lock()  # serializa shutdown()+initialize()
+
+_ipc_falhas_seguidas = 0
+_ipc_pausado_ate = 0.0
+_ipc_pausa_atual = 0.0
+_ipc_ultima_reconexao = 0.0
+
+# rate-limit de log POR CÓDIGO DE ERRO — assim um erro novo/diferente aparece
+# na hora em vez de ficar escondido atrás do rate-limit de outro erro.
+_log_por_erro: dict = {}
+
+
+def _e_erro_ipc(erro) -> bool:
+    return bool(erro) and erro[0] in _ERROS_IPC
+
+
+def ipc_em_pausa() -> bool:
+    """True enquanto o breaker está aberto — chamada MT5 nem deve ser tentada."""
+    with _lock_ipc:
+        return time.time() < _ipc_pausado_ate
+
+
+def estado_ipc() -> dict:
+    """Diagnóstico do breaker, pra quem quiser mostrar 'MT5 indisponível' na
+    tela em vez de simplesmente não ter dado."""
+    with _lock_ipc:
+        agora = time.time()
+        return {
+            'pausado': agora < _ipc_pausado_ate,
+            'segundos_restantes': max(0.0, _ipc_pausado_ate - agora),
+            'falhas_seguidas': _ipc_falhas_seguidas,
+            'pausa_atual': _ipc_pausa_atual,
+        }
+
+
+def _registrar_sucesso_ipc() -> None:
+    """Fecha o breaker: qualquer chamada bem-sucedida zera o histórico."""
+    global _ipc_falhas_seguidas, _ipc_pausado_ate, _ipc_pausa_atual
+    with _lock_ipc:
+        if _ipc_falhas_seguidas or _ipc_pausa_atual:
+            _ipc_falhas_seguidas = 0
+            _ipc_pausado_ate = 0.0
+            _ipc_pausa_atual = 0.0
+
+
+def _registrar_falha_ipc() -> float:
+    """Conta a falha e, no limiar, abre o breaker com pausa exponencial.
+    Devolve os segundos de pausa aplicados (0.0 se ainda não abriu)."""
+    global _ipc_falhas_seguidas, _ipc_pausado_ate, _ipc_pausa_atual
+    with _lock_ipc:
+        _ipc_falhas_seguidas += 1
+        if _ipc_falhas_seguidas < cfg.IPC_FALHAS_PARA_PAUSAR:
+            return 0.0
+        _ipc_pausa_atual = (cfg.IPC_PAUSA_INICIAL_SEGUNDOS if not _ipc_pausa_atual
+                            else min(_ipc_pausa_atual * 2, cfg.IPC_PAUSA_MAX_SEGUNDOS))
+        _ipc_pausado_ate = time.time() + _ipc_pausa_atual
+        return _ipc_pausa_atual
+
+
+def _tentar_reconectar_ipc() -> bool:
+    """`shutdown()` + `conectar()` serializados e com intervalo mínimo.
+    Se outra thread acabou de reconectar, aproveita a conexão dela em vez de
+    derrubá-la — era exatamente essa disputa que impedia o IPC de voltar."""
+    global _ipc_ultima_reconexao
+    with _lock_reconexao:
+        if time.time() - _ipc_ultima_reconexao < cfg.IPC_INTERVALO_RECONEXAO_SEGUNDOS:
+            return True
+        try:
+            mt5.shutdown()
+            # timeout curto de propósito: `initialize()` congela o processo
+            # inteiro enquanto espera (extensão C, sem liberar o GIL). Numa
+            # RE-conexão vale desistir rápido — a próxima sonda do breaker
+            # tenta de novo daqui a pouco, sem custo nenhum no meio-tempo.
+            conectar(timeout_ms=cfg.IPC_TIMEOUT_RECONEXAO_MS)
+            return True
+        except Exception:
+            return False
+        finally:
+            _ipc_ultima_reconexao = time.time()
+
+
+def _logar_falha_retry(tentativas: int, ultimo_erro) -> None:
+    """Um print por código de erro por minuto, no máximo. Sem emoji de
+    propósito — ver o BUG REAL registrado em `_com_retry_permite_vazio`
+    (UnicodeEncodeError no console cp1252 do Windows MATAVA a thread de sync)."""
+    codigo = ultimo_erro[0] if ultimo_erro else None
+    agora = time.time()
+    with _lock_ipc:
+        ultima, silenciados = _log_por_erro.get(codigo, (0.0, 0))
+        if agora - ultima <= 60:
+            _log_por_erro[codigo] = (ultima, silenciados + 1)
+            return
+        _log_por_erro[codigo] = (agora, 0)
+        restante = _ipc_pausado_ate - agora
+    sufixo = f" (silenciados: {silenciados})" if silenciados else ""
+    pausa = f" IPC pausado por {restante:.0f}s." if restante > 0 else ""
+    print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. "
+          f"Ultimo erro: {ultimo_erro}.{pausa}{sufixo}")
+
 
 def _com_retry(funcao, *args, tentativas=None, delay=None, **kwargs):
     """
     Executa uma chamada MT5 com retry. Validado como necessário em teste real
     (30/06/2026): chamadas a copy_ticks_from() falharam de forma transitória
     ("Terminal: Call failed") mesmo quando o dado existia e foi confirmado
-    disponível em reteste imediato.
+    disponível em reteste imediato — por isso o retry CONTINUA existindo para
+    falha transitória; o que mudou é que falha PERSISTENTE agora abre o
+    breaker em vez de repetir o ciclo caro pra sempre (ver bloco acima).
     """
     tentativas = tentativas or cfg.RETRY_TENTATIVAS
     delay = delay or cfg.RETRY_DELAY_SEGUNDOS
 
+    if ipc_em_pausa():
+        return None
+
     ultimo_erro = None
+    ja_reconectou = False
     for tentativa in range(1, tentativas + 1):
         resultado = funcao(*args, **kwargs)
         if resultado is not None and len(resultado) > 0:
+            _registrar_sucesso_ipc()
             return resultado
         ultimo_erro = mt5.last_error()
-        
-        # Circuit Breaker para perda de IPC (-10004)
-        if ultimo_erro and ultimo_erro[0] == -10004:
-            mt5.shutdown()
-            conectar()
-            time.sleep(1) # Dá um fôlego pro IPC
+
+        if _e_erro_ipc(ultimo_erro):
+            # No máximo UMA reconexão por chamada: se logo depois dela o IPC
+            # ainda falhar, insistir só queima mais 5s de GIL travado.
+            if ja_reconectou:
+                break
+            ja_reconectou = True
+            _tentar_reconectar_ipc()
             continue
 
         if tentativa < tentativas:
             time.sleep(delay)
 
-    # Sem emoji de propósito — ver o mesmo print em `_com_retry_permite_vazio`
-    # logo abaixo pro bug real que isso corrige (UnicodeEncodeError no
-    # console cp1252 do Windows matando a thread de sync a cada retry
-    # esgotado).
-    if ultimo_erro and ultimo_erro[0] == -10004:
-        global _last_ipc_error_log_time, _ipc_error_log_count
-        agora = time.time()
-        if agora - _last_ipc_error_log_time > 60:
-            silenciados = f" (Erros silenciados: {_ipc_error_log_count})" if _ipc_error_log_count > 0 else ""
-            print(f"[mt5_loader] AVISO: Falha de IPC continua (-10004) apos {tentativas} tentativas.{silenciados}")
-            _last_ipc_error_log_time = agora
-            _ipc_error_log_count = 0
-        else:
-            _ipc_error_log_count += 1
-    else:
-        print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
-    
+    if _e_erro_ipc(ultimo_erro):
+        _registrar_falha_ipc()
+    _logar_falha_retry(tentativas, ultimo_erro)
     return None
 
 
@@ -381,50 +522,48 @@ def _com_retry_permite_vazio(funcao, *args, tentativas=None, delay=None, **kwarg
     tentativas = tentativas or cfg.RETRY_TENTATIVAS
     delay = delay or cfg.RETRY_DELAY_SEGUNDOS
 
+    if ipc_em_pausa():
+        return None
+
     ultimo_erro = None
+    ja_reconectou = False
     for tentativa in range(1, tentativas + 1):
         resultado = funcao(*args, **kwargs)
         if resultado is not None:
+            _registrar_sucesso_ipc()
             return resultado
         ultimo_erro = mt5.last_error()
 
-        # Circuit Breaker para perda de IPC (-10004)
-        if ultimo_erro and ultimo_erro[0] == -10004:
-            mt5.shutdown()
-            conectar()
-            time.sleep(1) # Dá um fôlego pro IPC
+        # Circuit breaker de IPC — ver o bloco longo acima de `_com_retry`.
+        if _e_erro_ipc(ultimo_erro):
+            if ja_reconectou:
+                break
+            ja_reconectou = True
+            _tentar_reconectar_ipc()
             continue
 
         if tentativa < tentativas:
             time.sleep(delay)
 
-    # BUG REAL (2026-07-17): o emoji (U+26A0 U+FE0F) não tem mapeamento no
-    # codepage cp1252 do console do Windows — imprimir isso levantava
-    # UnicodeEncodeError e MATAVA a própria thread de sincronização (rodando
-    # em background a cada 3s, `interval-posicao-sync`), sempre bem no meio
-    # de `buscar_execucoes_periodo`. Resultado: o preço/hora de saída REAL de
-    # um trade fechado nunca conseguia ser confirmado (a exceção acontecia
-    # antes do resultado do MT5 ser sequer usado), a posição ficava presa
-    # pra sempre em `saida_estimada=True` — e por até 1-2h (atraso conhecido
-    # do MT5 pra parar de listar um ticket já fechado) o "auto-recuperação"
-    # dessa mesma função revertia a posição pra 'aberta' a cada ciclo,
-    # apagando a correção manual que o usuário acabou de preencher no
-    # formulário "Finalizar e gravar no Diário" — explica o achado real de
-    # Jesué: preencheu a correção, clicou em finalizar, nada foi salvo.
-    if ultimo_erro and ultimo_erro[0] == -10004:
-        global _last_ipc_error_log_time, _ipc_error_log_count
-        agora = time.time()
-        if agora - _last_ipc_error_log_time > 60:
-            silenciados = f" (Erros silenciados: {_ipc_error_log_count})" if _ipc_error_log_count > 0 else ""
-            print(f"[mt5_loader] AVISO: Falha de IPC continua (-10004) apos {tentativas} tentativas.{silenciados}")
-            _last_ipc_error_log_time = agora
-            _ipc_error_log_count = 0
-        else:
-            _ipc_error_log_count += 1
-    else:
-        print(f"[mt5_loader] AVISO: falhou apos {tentativas} tentativas. Ultimo erro: {ultimo_erro}")
-    
+    if _e_erro_ipc(ultimo_erro):
+        _registrar_falha_ipc()
+    _logar_falha_retry(tentativas, ultimo_erro)
     return None
+
+
+# POR QUE NENHUM PRINT DESTE MÓDULO PODE TER EMOJI — BUG REAL (2026-07-17):
+# o emoji (U+26A0 U+FE0F) não tem mapeamento no codepage cp1252 do console do
+# Windows; imprimir isso levantava UnicodeEncodeError e MATAVA a própria thread
+# de sincronização (background a cada 3s, `interval-posicao-sync`), sempre bem
+# no meio de `buscar_execucoes_periodo`. Resultado: o preço/hora de saída REAL
+# de um trade fechado nunca conseguia ser confirmado (a exceção acontecia antes
+# do resultado do MT5 ser sequer usado), a posição ficava presa pra sempre em
+# `saida_estimada=True` — e por até 1-2h (atraso conhecido do MT5 pra parar de
+# listar um ticket já fechado) a "auto-recuperação" dessa mesma função revertia
+# a posição pra 'aberta' a cada ciclo, apagando a correção manual que o usuário
+# acabou de preencher no formulário "Finalizar e gravar no Diário" — explica o
+# achado real de Jesué: preencheu a correção, clicou em finalizar, nada foi
+# salvo. O print centralizado hoje é `_logar_falha_retry`, sem emoji.
 
 
 # -----------------------------------------------------------------------------
