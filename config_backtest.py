@@ -327,7 +327,14 @@ TICKS_POR_CHAMADA = 100000
 # IPC em pausa e as chamadas seguintes voltam None na hora, sem bloquear.
 IPC_FALHAS_PARA_PAUSAR = 3        # falhas seguidas antes de abrir o breaker
 IPC_PAUSA_INICIAL_SEGUNDOS = 15.0  # 1ª pausa; dobra a cada nova falha
-IPC_PAUSA_MAX_SEGUNDOS = 300.0     # teto da pausa (5 min)
+# Teto da pausa = quanto o sistema pode demorar pra PERCEBER que o MT5 voltou.
+# Começou em 300 s e desceu pra 120 s depois de ver na tela "IPC em pausa por
+# mais 272s": se o Jesué autentica o MT5 (que é o caso real — o terminal pede
+# token do Google Authenticator a cada início), esperar 5 min pro dado voltar é
+# demais. O custo de encurtar é uma sonda a mais: ~1,5 s de processo parado a
+# cada 2 min ENQUANTO o MT5 está caído. Com o MT5 no ar o breaker nunca abre e
+# esse custo é zero — por isso vale favorecer a recuperação rápida.
+IPC_PAUSA_MAX_SEGUNDOS = 120.0
 IPC_INTERVALO_RECONEXAO_SEGUNDOS = 10.0  # nunca reconectar mais que 1x nesse intervalo
 
 # `mt5.initialize()` não libera o GIL: o timeout dele é, na prática, quanto

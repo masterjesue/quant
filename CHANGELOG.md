@@ -129,6 +129,86 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-09-06 — Quant Lab: cache por candle + o último buraco do breaker (achado 02)
+
+Segundo achado da varredura de performance. Com o achado 01 corrigido a fila já
+drenava; o que sobrava era **desperdício**: o `interval-live` roda a cada 1 s e
+move 4 callbacks que recalculavam o histórico INTEIRO — só que o insumo delas é
+o candle **M5**. Entre um fechamento e o próximo, ~300 chamadas devolviam
+rigorosamente o mesmo número.
+
+**O agravante que ninguém veria de fora:** `analisar_alinhamento_medias` e
+`detectar_pivo_oculto` chamam `series_alinhamento_medias` POR DENTRO
+(`metricas.py` ~961 e ~1115). Por isso as três mediam quase o mesmo tempo
+(38,5 / 33,6 / 33,1 ms) — era a mesma conta de 5 séries longas refeita 3x por
+tique, por callback.
+
+**Novo `metricas.cache_por_candle`** — memoização com chave no último candle,
+aplicada em `extrair_metricas`, `analisar_rastreador_tendencia`,
+`series_alinhamento_medias`, `analisar_alinhamento_medias`,
+`detectar_pivo_oculto` e `indice_medo_ganancia.calcular_indice_medo_ganancia`.
+Nada expira por tempo: se nenhum candle fechou, o valor cacheado continua
+correto por definição.
+
+Custo por tique do `interval-live`, medido: **91,3 ms → 0,136 ms** (671x).
+
+**Dois cuidados que o desenho exigiu (e viraram teste):**
+1. **Envenenamento do cache.** `dashboard.py:8618` faz `m['preco'] = ...` no
+   dict devolvido por `extrair_metricas` (injeta o preço vivo do tique de 1 s).
+   Devolver o objeto cacheado direto faria essa escrita vazar o preço vivo pra
+   todas as outras leituras. Todo retorno `dict` sai como **cópia rasa**.
+2. **Colisão entre ativos.** `id()` sozinho não serve (o CPython reusa id de
+   objeto coletado) e `(len, último datetime)` sozinho também não — WIN e WDO
+   fecham o MESMO candle M5 no MESMO instante e podem ter o mesmo tamanho. A
+   chave usa os dois mais o último fechamento.
+
+**O último buraco do breaker do achado 01.** Depois do cache, os picos de
+~5,7 s continuavam. Causa: `dashboard.carregar_bases` chama
+`mt5_loader.conectar()` **direto**, fora de `_com_retry`, a cada ciclo de 30 s —
+o breaker não cobria esse caminho e cada ciclo congelava o processo inteiro por
+até 5 s no `initialize()`. Novo parâmetro `conectar(respeitar_breaker=True)`,
+usado só pelos loops de fundo: em pausa levanta `ConnectionError` (que o
+`except` existente já trata) e o ciclo é pulado. **Não** é o default — startup e
+ação explícita do usuário (ex.: Replay de trade no Diário) devem tentar de
+verdade mesmo em pausa.
+
+**`IPC_PAUSA_MAX_SEGUNDOS` 300 → 120 s.** Vendo na tela "IPC em pausa por mais
+272s" ficou claro que o teto era ruim pro caso real: o MT5 pede token do Google
+Authenticator a cada início, e esperar 5 min pro dado voltar depois de
+autenticar é demais. O custo de encurtar é ~1,5 s de processo parado a cada
+2 min **enquanto o MT5 está caído**; com o MT5 no ar o breaker nunca abre e esse
+custo é zero.
+
+**Medido ao vivo, mesma máquina, MT5 fechado, 60 s parado no Quant Lab:**
+
+| | baseline | após achado 01 | após achado 02 |
+|---|---|---|---|
+| `mv-qm-*` média | 6.013 ms | 321 ms | **39,0 ms** |
+| `mv-qm-*` máximo | 17.060 ms | 854 ms | **398,7 ms** |
+| `gauge-forca` média | 3.602 ms | 189 ms | **30,2 ms** |
+| `atualizar_badges_menu` | 2.122 ms | 141 ms | **32,5 ms** |
+| pico de requisições simultâneas | 97 | 32 | **13** |
+| threads no processo | 41 → 49 | 41 → 42 | **41 → 41** |
+| falhas de página DURAS (disco) | 212/s | ~98/s | **53/s** |
+
+`mv-qm` acumula **154x** desde o início, e o pior caso caiu 43x. Os picos de
+5,7 s sumiram.
+
+Novo `testes/teste_cache_por_candle.py` (8 cenários): valor igual, mutação
+externa não envenena, candle novo invalida, WIN×WDO não colidem, kwargs entram
+na chave, chave impossível cai fora sem quebrar, as 6 funções reais estão
+decoradas e batem com o valor recalculado do zero, e 24 threads veem o mesmo
+valor. Regressão completa (19 suítes) passando, console do dashboard sem erros,
+Quant Lab conferido na tela.
+
+**Não mexido de propósito:** a cadência de 1 s do `interval-live` (com o cache,
+o custo por tique virou 0,1 ms — não há motivo pra piorar a sensação de "ao
+vivo") e a fusão das 4 callbacks do Lab numa só (o cache já eliminou a
+duplicação de `extrair_metricas` entre elas, com risco de regressão muito menor
+do que reescrever callbacks que gravam na tela).
+
+---
+
 ## 2026-09-06 — `mt5_loader`: circuit breaker de verdade no IPC — **a causa raiz da lentidão do sistema inteiro**
 
 Varredura de performance (relatório em `VARREDURA_PERFORMANCE_2026-09-06.html`)

@@ -247,7 +247,17 @@ def carregar_bases():
                         estado['erro'] = None
                 else:
                     try:
-                        mt5_loader.conectar()
+                        # `respeitar_breaker=True` (2026-09-06, achado 01/02 da
+                        # varredura de performance): este ciclo roda a cada 30s
+                        # e `conectar()` congela o processo INTEIRO enquanto o
+                        # `initialize()` espera (extensão C, sem liberar o GIL).
+                        # Com o IPC caído isso reaparecia como pico de ~5,7s nas
+                        # callbacks do Quant Lab mesmo depois do breaker entrar
+                        # em `_com_retry`. Em pausa, levanta ConnectionError e o
+                        # `except` abaixo trata como qualquer falha de conexão —
+                        # o ciclo é pulado, os dados já carregados seguem
+                        # servindo, e a sonda do breaker religa sozinha.
+                        mt5_loader.conectar(respeitar_breaker=True)
                         for ativo in contas_ativos.ativos_motor():
                             if persistencia.base_existe(ativo):
                                 df_novo = run_backtest.atualizar_incremental_silencioso(ativo)

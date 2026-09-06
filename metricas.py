@@ -12,11 +12,92 @@
 # (ver `segmentos_cor_por_sinal` abaixo).
 # =============================================================================
 
+import functools
+import threading
+
 import pandas as pd
 import numpy as np
 
 import config_backtest as cfg
 import features
+
+
+# =============================================================================
+# CACHE POR CANDLE (2026-09-06) — achado 02 da varredura de performance
+# =============================================================================
+# O Quant Lab roda `interval-live` a cada 1 s e move 4 callbacks que
+# recalculam estas funções sobre o histórico INTEIRO. Só que o insumo delas é
+# o candle M5: entre um fechamento e o próximo, 300 chamadas devolvem
+# rigorosamente o mesmo número. Medido antes: `series_alinhamento_medias`
+# 38,5 ms, `analisar_alinhamento_medias` 33,6 ms e `detectar_pivo_oculto`
+# 33,1 ms — os três praticamente o MESMO custo, porque os dois últimos
+# chamam o primeiro por dentro (linhas ~961 e ~1115). Ou seja: a mesma conta
+# de 5 séries longas era refeita 3x por tique, por callback.
+#
+# A chave é o último candle, não o relógio: se nada fechou, o resultado
+# cacheado continua correto por definição. Nada aqui expira por tempo.
+#
+# CUIDADO QUE MOTIVOU O `dict(...)` NA DEVOLUÇÃO: `dashboard.py:8618` faz
+# `m['preco'] = ...` no dict devolvido por `extrair_metricas` (injeta o preço
+# vivo do tique de 1 s). Devolver o objeto cacheado direto faria essa escrita
+# ENVENENAR o cache e vazar o preço vivo pra todas as outras leituras. Por
+# isso todo retorno `dict` sai como cópia rasa. As `pd.Series` dentro de
+# `series_alinhamento_medias` continuam compartilhadas — são só lidas
+# (`.iloc`, comparação), nunca mutadas; se algum dia alguém precisar mutar
+# uma delas, tem que copiar antes.
+
+_CACHE_MAX_ENTRADAS = 64
+
+
+def _chave_df(df):
+    """Identidade barata e segura de um DataFrame de candles.
+
+    `id()` sozinho não serve (o CPython reusa o id de um objeto já coletado)
+    e `(len, último datetime)` sozinho também não — WIN e WDO fecham o MESMO
+    candle M5 no MESMO instante e podem ter o mesmo tamanho. Os três juntos,
+    mais o último fechamento, tornam colisão irrelevante na prática."""
+    if df is None:
+        return None
+    if len(df) == 0:
+        return (id(df), 0)
+    return (id(df), len(df),
+            df['datetime'].iloc[-1], float(df['close'].iloc[-1]))
+
+
+def cache_por_candle(func):
+    """Memoiza por (DataFrames de entrada + demais argumentos). Se a chave não
+    puder ser montada (df sem `datetime`/`close`, argumento não-hasheável),
+    cai fora e chama a função original — nunca falha por causa do cache."""
+    cache: dict = {}
+    trava = threading.Lock()
+
+    @functools.wraps(func)
+    def envolvida(*args, **kwargs):
+        try:
+            chave = (
+                tuple(_chave_df(a) if isinstance(a, pd.DataFrame) else a for a in args),
+                tuple(sorted(kwargs.items())),
+            )
+            hash(chave)
+        except Exception:
+            return func(*args, **kwargs)
+
+        with trava:
+            if chave in cache:
+                guardado = cache[chave]
+                return dict(guardado) if type(guardado) is dict else guardado
+
+        resultado = func(*args, **kwargs)
+
+        with trava:
+            if len(cache) >= _CACHE_MAX_ENTRADAS:
+                cache.clear()
+            cache[chave] = resultado
+        return dict(resultado) if type(resultado) is dict else resultado
+
+    envolvida.limpar_cache = cache.clear
+    envolvida.tamanho_cache = lambda: len(cache)
+    return envolvida
 
 
 _SIMBOLO_MOEDA = {"BRL": "R$", "USD": "US$"}
@@ -68,6 +149,7 @@ def segmentos_cor_por_sinal(xs: list, ys: list) -> list:
     return segmentos
 
 
+@cache_por_candle
 def extrair_metricas(df: pd.DataFrame, n_snapshot: int = cfg.JANELA_SNAPSHOT_CURTO_PRAZO) -> dict:
     """
     Extrai métricas do snapshot atual (últimos `n_snapshot` candles — 5
@@ -757,6 +839,7 @@ def _classificar_tendencia_serie(valores: np.ndarray, atrs: np.ndarray, janela: 
     return 'lateral'
 
 
+@cache_por_candle
 def analisar_rastreador_tendencia(df: pd.DataFrame) -> dict:
     """
     Seção "Rastreador de Tendência" (Modo Aprendizagem.txt, 2026-07-20) —
@@ -892,6 +975,7 @@ def _serie_mme9_15m(df: pd.DataFrame) -> pd.Series:
     return mme9_15m
 
 
+@cache_por_candle
 def series_alinhamento_medias(df: pd.DataFrame) -> dict[str, pd.Series]:
     """As 5 séries do Alinhamento de Médias (MME9/VWAP/MMA20/MMA200/
     MME9-15m), calculadas 1x sobre o histórico completo — nunca truncar
@@ -926,6 +1010,7 @@ def alinhamento_medias_para_grafico(df: pd.DataFrame, n: int = 300) -> dict[str,
     return saida
 
 
+@cache_por_candle
 def analisar_alinhamento_medias(df: pd.DataFrame) -> dict:
     """
     Padrão de alinhamento de médias — DIFERENTE da MME21 (`analisar_mme21`
@@ -1081,6 +1166,7 @@ def _checar_alinhamento_medias(valores_medias: dict, close: float) -> str | None
     return None
 
 
+@cache_por_candle
 def detectar_pivo_oculto(df: pd.DataFrame, ativo: str | None = None) -> dict:
     """
     "Pivô Oculto" — padrão DIFERENTE da Confluência 1/2

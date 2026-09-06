@@ -31,6 +31,42 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [x] `[performance]` **ACHADO 02 CORRIGIDO (2026-09-06) — cache por candle no
+      Quant Lab + o último buraco do breaker.** Ver entrada de 2026-09-06 no
+      `CHANGELOG.md`. Novo `metricas.cache_por_candle` memoiza 6 funções
+      (`extrair_metricas`, `analisar_rastreador_tendencia`,
+      `series_alinhamento_medias`, `analisar_alinhamento_medias`,
+      `detectar_pivo_oculto`, `calcular_indice_medo_ganancia`) pela chave do
+      último candle — o `interval-live` roda a 1 s mas o insumo é o candle M5.
+      Custo por tique **91,3 ms → 0,136 ms (671x)**. Achado que explicava o
+      resto: `analisar_alinhamento_medias` e `detectar_pivo_oculto` chamam
+      `series_alinhamento_medias` POR DENTRO — a mesma conta de 5 séries longas
+      era refeita 3x por tique, por callback.
+      **2 armadilhas resolvidas (e viradas teste):** (a) `dashboard.py:8618`
+      MUTA o dict de `extrair_metricas` (`m['preco'] = ...`) — cache devolve
+      cópia rasa, senão o preço vivo vazaria pra todas as leituras; (b) WIN e
+      WDO fecham o MESMO candle M5 no MESMO instante e podem ter o mesmo
+      tamanho, então a chave é `(id, len, último datetime, último close)`.
+      **Último buraco do breaker fechado**: `dashboard.carregar_bases` chamava
+      `mt5_loader.conectar()` DIRETO (fora do `_com_retry`) a cada 30 s,
+      congelando o processo por até 5 s — era o pico de ~5,7 s que sobrava.
+      Novo `conectar(respeitar_breaker=True)`, só pros loops de fundo.
+      `IPC_PAUSA_MAX_SEGUNDOS` 300 → **120 s** (o MT5 pede token do Google
+      Authenticator a cada início; esperar 5 min pro dado voltar depois de
+      autenticar é demais — o custo é ~1,5 s a cada 2 min SÓ enquanto o MT5
+      está caído).
+      **Números acumulados (baseline → 01 → 02):** `mv-qm` média
+      6.013 → 321 → **39,0 ms** (154x no total); MÁXIMO 17.060 → 854 →
+      **398,7 ms** (43x); `gauge-forca` 3.602 → 189 → **30,2 ms**; pico
+      simultâneo 97 → 32 → **13**; threads 41→49 vira **41→41**; falhas de
+      página duras 212/s → **53/s**.
+      Novo `testes/teste_cache_por_candle.py` (8 cenários); regressão de 19
+      suítes OK; console limpo; Quant Lab conferido na tela.
+      **NÃO mexido de propósito**: cadência de 1 s do `interval-live` (o custo
+      virou 0,1 ms, não há motivo pra piorar a sensação de "ao vivo") e a fusão
+      das 4 callbacks do Lab (o cache já eliminou a duplicação, com risco de
+      regressão muito menor). **Continuam abertos os achados 03 a 07.**
+
 - [x] `[performance]` **ACHADO 01 CORRIGIDO (2026-09-06) — circuit breaker de
       verdade no IPC do MT5.** Ver entrada de 2026-09-06 no `CHANGELOG.md` pro
       mecanismo completo. Resumo: `_com_retry`/`_com_retry_permite_vazio` agora

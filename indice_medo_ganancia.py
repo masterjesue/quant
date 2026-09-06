@@ -20,6 +20,9 @@ import numpy as np
 import pandas as pd
 
 import diario_trade
+# Cache por candle (2026-09-06, achado 02 da varredura) — ver o bloco longo
+# em `metricas.py`. `metricas` não importa este módulo, então não há ciclo.
+from metricas import cache_por_candle
 
 JANELA_MOMENTUM_DIAS = 21       # ~1 mês de pregões (proxy do "125-day" da CNN, reduzido pro tamanho da amostra)
 JANELA_VOLATILIDADE_DIAS = 50   # mesma janela conceitual do "VIX vs média de 50 dias"
@@ -65,6 +68,7 @@ def _zscore_para_0_100(valor_atual: float, serie_historica: pd.Series, inverter:
     return (z + _Z_CLIP) / (2 * _Z_CLIP) * 100
 
 
+@cache_por_candle
 def calcular_indice_medo_ganancia(df_win: pd.DataFrame | None, df_wdo: pd.DataFrame | None) -> dict | None:
     """
     Índice de Medo e Ganância ADAPTADO (3 fatores, não os 7 da CNN — ver
