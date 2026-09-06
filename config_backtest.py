@@ -346,6 +346,24 @@ IPC_INTERVALO_RECONEXAO_SEGUNDOS = 10.0  # nunca reconectar mais que 1x nesse in
 IPC_TIMEOUT_STARTUP_MS = 5_000
 IPC_TIMEOUT_RECONEXAO_MS = 1_500
 
+# Cadência de gravação de tick ao vivo (2026-09-06 — achado 03 da varredura).
+# `persistencia.apensar_ticks_periodo` LÊ o arquivo do dia inteiro, concatena,
+# deduplica, ordena e REESCREVE tudo a cada lote — ou seja, o custo cresce com
+# o tamanho do dia. Medido contra um dia real de XAUUSD (418 mil ticks, 3,6 MB):
+# **303 ms pra acrescentar 20 ticks**. Rodando junto do ciclo de 3 s do
+# `ctrader_sync_worker`, isso era ~10% do tempo do worker reescrevendo UM
+# arquivo, numa pasta sincronizada pelo OneDrive (o gatilho já documentado dos
+# incidentes de `ArrowInvalid`/`PermissionError`).
+# Desacoplado: posição/deal continuam a cada 3 s (dado de trade real, não pode
+# atrasar); o tick acumula na fila e vai pro disco a cada 30 s — 10x menos
+# reescrita, com lote 10x maior (o custo por lote é ~o mesmo, ele depende do
+# tamanho do ARQUIVO, não do lote).
+# RESSALVA: num encerramento sujo do worker (ele sai por `os._exit` no
+# heartbeat do pai, sem hook de shutdown) perde-se até 30 s de tick. Tick
+# alimenta o Replay, não o registro de trade — perda aceitável pelo ganho.
+TICK_FLUSH_INTERVALO_SEGUNDOS = 30.0
+TICK_FLUSH_MAX_ACUMULADO = 20_000  # trava de memória: fila cheia grava na hora
+
 # -----------------------------------------------------------------------------
 # PARÂMETROS DE FEATURES
 # -----------------------------------------------------------------------------

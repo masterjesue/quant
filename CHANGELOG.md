@@ -129,6 +129,73 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-09-06 — Tick: para de gravar 1.071 símbolos que o sistema não usa (achado 03)
+
+Terceiro achado da varredura. `ctrader_openapi_loader._assinar_cotacoes` assina
+spot de **todos** os símbolos da corretora — isso é de propósito e continua
+assim: a COTAÇÃO é um dict em memória, barata, e serve pra qualquer instrumento
+que apareça numa posição. O problema é que o tick de todos eles também ia pro
+**disco**, porque `ctrader_sync_worker._drenar_ticks` persistia tudo que chegava
+na fila, sem filtro nenhum.
+
+Estado real encontrado em `data/base_processada/ticks/`: **1.071 pastas de
+símbolo**, das quais 1.067 fora de uso, ocupando **1.177 MB** contra 64,7 MB dos
+4 ativos reais (EURUSD/WDO/WIN/XAUUSD). ZECUSD, HYPEUSD, TAOUSD, GBPTRY,
+XAUJPY, GBPNOK, USDNOK, GBPSEK...
+
+A função que resolve isso **já existia e nunca era chamada**:
+`contas_ativos.ativos_com_tick_persistencia()`.
+
+**Duas correções:**
+
+1. **Allowlist na entrada da fila** (`_ao_receber_tick`), não só no dreno — pra
+   não acumular na memória o tick de ~1.000 símbolos que seriam descartados 3 s
+   depois. Guarda de contrato repetida em `_drenar_ticks` pra quem um dia
+   escrever direto na fila. A allowlist tem **TTL de 60 s** porque ela lê um
+   Parquet (~0,3 ms quente, ~46 ms frio) e o filtro roda no caminho de CADA
+   tick, na thread do reactor, onde a disciplina do arquivo é "zero I/O".
+   Numa falha de leitura mantém a lista anterior e **não** atualiza o carimbo
+   (tenta de novo na hora); sem lista anterior persiste nada — perder alguns
+   ticks é melhor que voltar a gravar 1.071 símbolos.
+
+2. **Cadência de gravação desacoplada do ciclo de 3 s.**
+   `persistencia.apensar_ticks_periodo` LÊ o arquivo do dia inteiro, concatena,
+   deduplica, ordena e REESCREVE tudo a cada lote — o custo depende do tamanho
+   do ARQUIVO, não do lote. Medido contra um dia real de XAUUSD (418.071 ticks,
+   3,6 MB): **303 ms pra acrescentar 20 ticks**, ou seja ~10% do tempo do worker
+   reescrevendo UM arquivo, numa pasta sincronizada pelo OneDrive — o gatilho já
+   documentado dos incidentes de `ArrowInvalid` (parquet truncado) e
+   `PermissionError`. Agora posição/deal seguem a cada 3 s (dado de trade real,
+   não pode atrasar) e o tick acumula, indo pro disco a cada 30 s
+   (`cfg.TICK_FLUSH_INTERVALO_SEGUNDOS`): **10x menos reescrita**, com lote 10x
+   maior pelo mesmo preço. Trava de memória em 20.000 na fila força a gravação.
+   **Ressalva assumida:** num encerramento sujo do worker (ele sai por
+   `os._exit` no heartbeat do pai, sem hook de shutdown) perde-se até 30 s de
+   tick. Tick alimenta o Replay, não o registro de trade.
+
+**Novo `limpar_ticks_fora_allowlist.py`** pro passivo de 1,15 GB que ficou pra
+trás. **Dry-run por padrão** (só apaga com `--apagar`), e com duas redes de
+segurança: nunca remove ativo da allowlist de tick, nem ativo que apenas conste
+do cadastro de Ativos (a flag pode ser ligada depois e o histórico não voltaria).
+Dry-run real: 1.065 pastas, 1.163 MB. **Não executado** — apagar dado é decisão
+do Jesué.
+
+Novo `testes/teste_tick_allowlist.py` (9 cenários): só a allowlist entra na
+fila; o dreno filtra mesmo com a fila furada; 500 ticks fazem 1 leitura de
+allowlist; o TTL expira e um ativo recém-cadastrado passa a ser gravado sem
+reiniciar o worker; falha de leitura nunca degrada pra "grava tudo" e não fica
+cacheada; a cadência de 30 s não perde tick (a fila acumula); fila cheia força
+gravação; e um teste de integração com o `persistencia` REAL em pasta scratch
+provando que de 12 símbolos recebidos só 3 viram pasta no disco. Regressão
+completa (20 suítes) passando.
+
+**Não mexido de propósito:** a assinatura de spot continua cobrindo todos os
+símbolos. Restringi-la economizaria rede/CPU, mas a cotação em memória é o que
+permite mostrar preço de um instrumento inesperado que apareça numa posição —
+risco maior que o ganho, e o custo caro (disco) já foi eliminado aqui.
+
+---
+
 ## 2026-09-06 — Quant Lab: cache por candle + o último buraco do breaker (achado 02)
 
 Segundo achado da varredura de performance. Com o achado 01 corrigido a fila já

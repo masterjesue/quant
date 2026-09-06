@@ -31,6 +31,42 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [x] `[performance]` **ACHADO 03 CORRIGIDO (2026-09-06) — tick parou de gravar
+      1.071 símbolos que o sistema não usa.** Ver entrada de 2026-09-06 no
+      `CHANGELOG.md`. `ctrader_sync_worker._drenar_ticks` persistia TUDO que
+      chegava do stream de spot, sem filtro. Estado achado:
+      **1.071 pastas em `data/base_processada/ticks/`, 1.067 fora de uso,
+      1.177 MB** contra 64,7 MB dos 4 ativos reais. A função que resolvia já
+      existia e nunca era chamada: `contas_ativos.ativos_com_tick_persistencia()`.
+      **(1)** Allowlist aplicada na ENTRADA da fila (`_ao_receber_tick`), com
+      TTL de 60 s (a função lê Parquet, ~0,3 ms quente / 46 ms frio, e o filtro
+      roda por tick na thread do reactor). Falha de leitura mantém a lista
+      anterior, não fica cacheada, e sem lista anterior não persiste nada —
+      nunca degrada pra "grava tudo".
+      **(2)** Cadência de gravação desacoplada do ciclo de 3 s:
+      `apensar_ticks_periodo` reescreve o arquivo do dia INTEIRO por lote —
+      medido **303 ms pra acrescentar 20 ticks** num dia real de XAUUSD (418 mil
+      ticks, 3,6 MB), ~10% do tempo do worker, em pasta OneDrive. Agora tick vai
+      a disco a cada 30 s (`cfg.TICK_FLUSH_INTERVALO_SEGUNDOS`), 10x menos
+      reescrita; posição/deal seguem em 3 s. Trava de 20.000 na fila força
+      gravação. **Ressalva**: encerramento sujo do worker perde até 30 s de tick
+      (alimenta o Replay, não o registro de trade).
+      Novo `testes/teste_tick_allowlist.py` (9 cenários, inclui integração com o
+      `persistencia` real em scratch: de 12 símbolos, só 3 viram pasta).
+      Regressão de 20 suítes OK.
+      - [ ] **FALTA O JESUÉ DECIDIR — apagar o passivo de 1,15 GB.** Criado
+            `limpar_ticks_fora_allowlist.py`, **dry-run por padrão**, só apaga
+            com `--apagar`. Redes de segurança: nunca remove ativo da allowlist
+            nem ativo que conste do cadastro de Ativos. Dry-run real:
+            **1.065 pastas, 1.163 MB**. NÃO executei — apagar dado é decisão
+            dele. Rodar com o sistema PARADO (arquivo em uso pelo OneDrive/worker
+            faz o `rmtree` falhar).
+      - [ ] **Não mexido de propósito**: a assinatura de spot segue cobrindo
+            todos os símbolos. Restringir economizaria rede/CPU, mas é a cotação
+            em memória que permite mostrar preço de um instrumento inesperado
+            numa posição — risco maior que o ganho, e o custo caro (disco) já
+            foi eliminado.
+
 - [x] `[performance]` **ACHADO 02 CORRIGIDO (2026-09-06) — cache por candle no
       Quant Lab + o último buraco do breaker.** Ver entrada de 2026-09-06 no
       `CHANGELOG.md`. Novo `metricas.cache_por_candle` memoiza 6 funções

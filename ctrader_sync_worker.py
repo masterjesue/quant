@@ -51,6 +51,7 @@ if not log_sync_posicoes.handlers:
     _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     log_sync_posicoes.addHandler(_handler)
 
+import config_backtest as cfg
 import config_operacional
 import contas_ativos
 import credenciais_ctrader as cred
@@ -149,7 +150,62 @@ def _ao_receber_deal(linha: dict) -> None:
     _fila_deals.put(linha)
 
 
+# =============================================================================
+# ALLOWLIST DE PERSISTÊNCIA DE TICK (2026-09-06 — achado 03 da varredura)
+# =============================================================================
+# `_assinar_cotacoes` (ctrader_openapi_loader) assina spot de TODOS os símbolos
+# da corretora — de propósito, porque a COTAÇÃO em memória é barata e serve pra
+# qualquer instrumento que apareça numa posição. O problema era que o tick de
+# todos eles também ia pro DISCO: 1.071 pastas em `data/base_processada/ticks/`
+# e 1,3 GB, com ZECUSD, HYPEUSD, TAOUSD, GBPTRY, XAUJPY... contra os 4 ativos
+# que o sistema realmente usa. E `persistencia.apensar_ticks_periodo` LÊ o
+# arquivo do dia inteiro, concatena, deduplica, ordena e REESCREVE tudo a cada
+# lote — quadrático, numa pasta sincronizada pelo OneDrive. É o principal
+# suspeito dos incidentes já registrados de `ArrowInvalid` (parquet truncado) e
+# `PermissionError` do OneDrive.
+#
+# A função que resolve isso já existia e nunca era chamada:
+# `contas_ativos.ativos_com_tick_persistencia()` (hoje EURUSD/WDO/WIN/XAUUSD).
+#
+# TTL porque ela lê um Parquet (~0,3 ms quente, ~46 ms frio) e este filtro roda
+# no caminho de CADA tick — em mercado ativo são milhares por segundo, na
+# thread do reactor, onde a disciplina do arquivo é "zero I/O".
+
+_TTL_ALLOWLIST_TICK_SEGUNDOS = 60.0
+_allowlist_tick = {'ativos': None, 'lido_em': 0.0}
+_lock_allowlist_tick = threading.Lock()
+_ultimo_flush_tick = 0.0
+
+
+def _ativos_para_persistir_tick() -> set:
+    """Allowlist com TTL. Numa falha de leitura mantém a lista anterior e NÃO
+    atualiza o carimbo (a próxima chamada tenta de novo na hora, sem esperar o
+    TTL). Sem lista anterior devolve vazio — perder alguns ticks de um ciclo é
+    melhor que voltar a gravar 1.071 símbolos."""
+    agora = time.monotonic()
+    with _lock_allowlist_tick:
+        atual = _allowlist_tick['ativos']
+        if atual is not None and agora - _allowlist_tick['lido_em'] < _TTL_ALLOWLIST_TICK_SEGUNDOS:
+            return atual
+    try:
+        novos = set(contas_ativos.ativos_com_tick_persistencia())
+    except Exception:
+        log_sync_posicoes.exception('Falha ao ler allowlist de tick — mantendo a anterior')
+        with _lock_allowlist_tick:
+            return _allowlist_tick['ativos'] or set()
+    with _lock_allowlist_tick:
+        _allowlist_tick['ativos'] = novos
+        _allowlist_tick['lido_em'] = agora
+        return novos
+
+
 def _ao_receber_tick(ativo: str, bid, ask, momento) -> None:
+    # Filtra ANTES da fila (e não só no dreno) pra não acumular na memória o
+    # tick de ~1.000 símbolos que seriam descartados 3s depois. A COTAÇÃO
+    # desses símbolos continua chegando normalmente por `_ao_receber_cotacao`
+    # — este filtro é só sobre o que vai pro disco.
+    if ativo not in _ativos_para_persistir_tick():
+        return
     _fila_ticks.put({'ativo': ativo, 'bid': bid, 'ask': ask, 'momento': momento})
 
 
@@ -191,6 +247,18 @@ def _drenar_ticks() -> None:
     (não importada de `dashboard.py` de propósito: este processo não deve
     depender do módulo do Dash app, que traz consigo o app inteiro e o
     import de `MetaTrader5`/afins)."""
+    # Gravação de tick DESACOPLADA do ciclo de 3s (2026-09-06, achado 03):
+    # `apensar_ticks_periodo` reescreve o arquivo do dia INTEIRO a cada lote,
+    # então o custo depende do tamanho do ARQUIVO, não do lote — juntar 10
+    # ciclos num só sai praticamente pelo mesmo preço e reescreve 10x menos.
+    # Posição/deal seguem a cada 3s (isso aqui é só o tick).
+    global _ultimo_flush_tick
+    agora = time.monotonic()
+    fila_cheia = _fila_ticks.qsize() >= cfg.TICK_FLUSH_MAX_ACUMULADO
+    if not fila_cheia and agora - _ultimo_flush_tick < cfg.TICK_FLUSH_INTERVALO_SEGUNDOS:
+        return
+    _ultimo_flush_tick = agora
+
     ticks_acumulados = []
     while True:
         try:
@@ -201,7 +269,13 @@ def _drenar_ticks() -> None:
         return
     import pandas as pd
     df = pd.DataFrame(ticks_acumulados)
+    permitidos = _ativos_para_persistir_tick()
     for ativo, grupo in df.groupby('ativo'):
+        # Guarda de contrato: `_ao_receber_tick` já filtra na entrada da fila,
+        # mas quem escrever direto na fila um dia não pode furar a allowlist —
+        # é ela que separa "4 ativos" de "1.071 pastas no disco".
+        if ativo not in permitidos:
+            continue
         preco = grupo[['bid', 'ask']].mean(axis=1, skipna=True)
         linha = pd.DataFrame({
             'datetime': grupo['momento'].values,
