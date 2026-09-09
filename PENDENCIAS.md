@@ -31,6 +31,35 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [x] `[performance]` **ACHADO 05, parte NÃO-LOG (2026-09-09) — a sonda de
+      saúde do MT5 testava contrato VENCIDO.** `checar_conectividade`/
+      `exigir_conexao_saudavel` tinham default no literal `"WINQ26"`, já
+      vencido: 9.983 linhas de "Atualização incremental WIN/WDO falhou:
+      Símbolo WINQ26 não respondeu" enquanto o mesmo log resolvia **WINV26**
+      como vigente; e `merge_fontes.atualizar_incremental` chamava sem
+      argumento pra TODO ativo, então a checagem do **WDO** sondava contrato
+      de **WIN**. Correção NÃO foi trocar o literal (seria o mesmo bug com
+      validade nova): `ticker_teste=None` virou default e não sonda símbolo
+      nenhum — checa terminal + servidor + latência (via `account_info()`,
+      que não depende de contrato vigente). `merge_fontes` passou a chamar 2x:
+      conexão antes da carga, símbolo DEPOIS de
+      `detectar_contrato_mais_recente(prefixo)`, com o contrato certo.
+      **Também conserta um erro MEU de staging**: o commit `e83512b` (achado
+      02) ficou quebrado em isolamento — commitei `dashboard.py` chamando
+      `conectar(respeitar_breaker=True)` sem a DEFINIÇÃO do parâmetro em
+      `mt5_loader.py`. Working tree nunca esteve quebrado, só o histórico.
+
+- [x] `[performance]` **ACHADO 07 ERA DIAGNÓSTICO ERRADO MEU — não existe
+      (2026-09-09).** Eu registrei que `atualizar_candle_atual`
+      (`dashboard.py`) segurava o `lock` global por 5,51 s por ter chamada MT5
+      dentro dele. **Errado**: o `with lock:` ali é minúsculo (só
+      `bases = estado['bases']`) e a chamada MT5 vem DEPOIS, fora do lock —
+      igual aos outros 29 usos. O que medi era a thread sendo CONGELADA pelo
+      MT5 enquanto por acaso segurava o lock, ou seja **sintoma do achado 01**,
+      não bug próprio. Com o 01 corrigido sumiu (pico de callback caiu pra
+      399 ms). Não há nada a fazer aqui — deixado registrado porque a entrada
+      errada já estava neste arquivo e alguém ia perseguir um bug inexistente.
+
 - [x] `[performance]` **ACHADO 03 CORRIGIDO (2026-09-06) — tick parou de gravar
       1.071 símbolos que o sistema não usa.** Ver entrada de 2026-09-06 no
       `CHANGELOG.md`. `ctrader_sync_worker._drenar_ticks` persistia TUDO que

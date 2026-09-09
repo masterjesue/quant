@@ -129,6 +129,40 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-09-09 — `WINQ26`: a sonda de saúde do MT5 testava um contrato vencido (achado 05)
+
+O último pedaço do achado 05 que não era log. `mt5_loader.checar_conectividade`
+e `exigir_conexao_saudavel` tinham como default o **literal `"WINQ26"`** — um
+contrato **já vencido**. Duas consequências reais no `dashboard_stdout.log`:
+
+1. **9.983 linhas** de "Atualização incremental WIN/WDO falhou: Símbolo WINQ26
+   não respondeu" — a atualização incremental de candle falhando contra um
+   ticker morto, enquanto o próprio log mostrava `detectar_contrato_mais_recente`
+   resolvendo **WINV26** corretamente na mesma execução.
+2. Mais sutil: `merge_fontes.atualizar_incremental` chamava sem argumento **pra
+   todo ativo**, então a checagem de saúde do **WDO** sondava um contrato de
+   **WIN**.
+
+**A correção não foi trocar o literal por outro** — seria o mesmo bug com data
+de validade nova. `ticker_teste=None` virou o default e **não sonda símbolo
+nenhum**: checa terminal + conexão com o servidor + latência, que é o que "a
+conexão está saudável?" de fato significa. A latência passa a ser medida contra
+`account_info()`, que é uma ida real ao terminal e não depende de nenhum
+contrato estar vigente nem no Market Watch. Quem quer confirmar um símbolo passa
+o ticker VIGENTE: `merge_fontes` agora chama duas vezes — a de conexão antes da
+carga, e a de símbolo **depois** de `detectar_contrato_mais_recente(prefixo)`,
+com o contrato certo daquele ativo.
+
+**Também completa o commit `e83512b`** (achado 02), que ficou quebrado em
+isolamento por erro meu de staging: eu commitei o CHAMADOR
+(`dashboard.py` passando `conectar(respeitar_breaker=True)`) sem a DEFINIÇÃO do
+parâmetro em `mt5_loader.conectar()`. Quem desse checkout naquele commit teria
+`TypeError` no loop de 30 s. O working tree nunca esteve quebrado — só o
+histórico; corrigido aqui com um commit a mais em vez de reescrever história
+numa branch compartilhada.
+
+---
+
 ## 2026-09-06 — Tick: para de gravar 1.071 símbolos que o sistema não usa (achado 03)
 
 Terceiro achado da varredura. `ctrader_openapi_loader._assinar_cotacoes` assina

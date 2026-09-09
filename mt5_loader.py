@@ -43,7 +43,8 @@ CAMINHO_TERMINAL_REAL = r"C:\Program Files\MetaTrader 5\terminal64.exe"
 _ultimo_log_conexao = 0.0
 
 
-def conectar(path: str | None = None, timeout_ms: int | None = None):
+def conectar(path: str | None = None, timeout_ms: int | None = None,
+             respeitar_breaker: bool = False):
     """
     2026-08-02, bug real: `mt5.initialize()` sem `timeout=` usa o default
     interno do pacote (dezenas de segundos) — quando o terminal está aberto
@@ -71,6 +72,19 @@ def conectar(path: str | None = None, timeout_ms: int | None = None):
     (reinstalação futura, outra máquina), cai de volta pro auto-detect antigo
     em vez de falhar.
     """
+    # `respeitar_breaker=True` (2026-09-06): pros LOOPS DE FUNDO que chamam
+    # `conectar()` direto, fora de `_com_retry` — hoje o ciclo de 30s de
+    # `dashboard.carregar_bases`. Sem isso o breaker não os cobria e cada ciclo
+    # congelava o processo inteiro por até 5 s no `initialize()`, que foi o que
+    # sobrou aparecendo como pico de ~5,7 s nas callbacks depois do fix do
+    # `_com_retry`. NÃO é o default: startup e ação explícita do usuário (ex.:
+    # Replay de trade no Diário) devem tentar de verdade, mesmo em pausa.
+    if respeitar_breaker and ipc_em_pausa():
+        est = estado_ipc()
+        raise ConnectionError(
+            f"IPC do MT5 em pausa pelo circuit breaker por mais "
+            f"{est['segundos_restantes']:.0f}s (ciclo pulado sem congelar o processo)")
+
     timeout = timeout_ms or cfg.IPC_TIMEOUT_STARTUP_MS
     if path:
         ok = mt5.initialize(path=path, timeout=timeout)
@@ -79,7 +93,13 @@ def conectar(path: str | None = None, timeout_ms: int | None = None):
     else:
         ok = mt5.initialize(timeout=timeout)
     if not ok:
-        raise ConnectionError(f"Falha ao conectar no MT5: {mt5.last_error()}")
+        erro = mt5.last_error()
+        # Só o caminho dos loops de fundo alimenta o breaker aqui — o caminho
+        # de `_com_retry` já contabiliza a falha por conta própria, e contar
+        # duas vezes faria a pausa abrir antes do limiar configurado.
+        if respeitar_breaker and _e_erro_ipc(erro):
+            _registrar_falha_ipc()
+        raise ConnectionError(f"Falha ao conectar no MT5: {erro}")
     # Rate-limit de 60s (2026-09-06): esta linha sozinha tinha 35.526
     # ocorrências no `dashboard_stdout.log`, porque o retry antigo reconectava
     # a cada tentativa falha. O startup continua imprimindo normalmente — só
@@ -104,7 +124,7 @@ def desconectar():
 # ANTES de iniciar operações pesadas (ex: carga inicial de 2 anos de dado),
 # para alertar o usuário em vez de só tentar e falhar silenciosamente.
 
-def checar_conectividade(ticker_teste: str = "WINQ26") -> dict:
+def checar_conectividade(ticker_teste: str | None = None) -> dict:
     """
     Testa a saúde da conexão com o MT5: terminal conectado, latência de
     uma chamada simples (tick atual), e confirma que dados básicos
@@ -112,6 +132,22 @@ def checar_conectividade(ticker_teste: str = "WINQ26") -> dict:
 
     Retorna dict com status e métricas. Não lança exceção — quem chama
     decide se interrompe ou avisa e segue.
+
+    BUG REAL CORRIGIDO (2026-09-06, achado 05 da varredura de performance):
+    o default era o literal `"WINQ26"` — um contrato **vencido**. Duas
+    consequências no log real (`dashboard_stdout.log`):
+      - **9.983 linhas** de "Atualização incremental WIN/WDO falhou: Símbolo
+        WINQ26 não respondeu", ou seja a atualização incremental de candle
+        falhando contra um ticker morto, enquanto o próprio log mostrava
+        `detectar_contrato_mais_recente` resolvendo WINV26 corretamente;
+      - a checagem de saúde do **WDO** sondava um contrato de **WIN**
+        (`merge_fontes.atualizar_incremental` chamava sem argumento pra todo
+        ativo).
+    Agora `ticker_teste=None` (o novo default) **não sonda símbolo nenhum** —
+    checa terminal + conexão com o servidor + latência, que é o que "a conexão
+    está saudável?" realmente significa. Quem quiser confirmar um símbolo
+    específico passa o ticker VIGENTE (ver `detectar_contrato_mais_recente`),
+    nunca um literal.
     """
     resultado = {
         'terminal_conectado': False,
@@ -131,7 +167,23 @@ def checar_conectividade(ticker_teste: str = "WINQ26") -> dict:
         resultado['status'] = 'sem_conexao_servidor'
         return resultado
 
-    # Mede latência de uma chamada simples e real
+    # Mede latência de uma chamada simples e real. Sem `ticker_teste`, mede
+    # contra a conta (`account_info`) em vez de um símbolo — é igualmente uma
+    # ida real ao terminal, mas não depende de nenhum contrato estar vigente
+    # nem no Market Watch.
+    if ticker_teste is None:
+        t0 = time.time()
+        resposta = mt5.account_info()
+        t1 = time.time()
+        resultado['latencia_ms'] = round((t1 - t0) * 1000, 1)
+        resultado['symbol_responde'] = None  # não foi perguntado
+        if resposta is None:
+            resultado['status'] = 'sem_conexao_servidor'
+            return resultado
+        resultado['status'] = ('latencia_alta' if resultado['latencia_ms'] > 2000
+                               else 'ok')
+        return resultado
+
     t0 = time.time()
     tick = mt5.symbol_info_tick(ticker_teste)
     t1 = time.time()
@@ -179,10 +231,15 @@ def tipo_conta_atual() -> str | None:
     return "real" if info.trade_mode == mt5.ACCOUNT_TRADE_MODE_REAL else "simulador"
 
 
-def exigir_conexao_saudavel(ticker_teste: str = "WINQ26", latencia_max_ms: float = 2000):
+def exigir_conexao_saudavel(ticker_teste: str | None = None, latencia_max_ms: float = 2000):
     """
     Checa conectividade e levanta erro claro se não estiver saudável.
     Usar antes de operações pesadas (carga inicial de 2 anos de histórico).
+
+    `ticker_teste=None` (default desde 2026-09-06) checa só terminal +
+    servidor + latência. Passe um ticker VIGENTE quando quiser confirmar
+    também que aquele contrato responde — nunca um literal, ver o bug do
+    "WINQ26" na docstring de `checar_conectividade`.
     """
     status = checar_conectividade(ticker_teste)
 

@@ -134,6 +134,9 @@ def setup_inicial(prefixo: str, buscar_tick_historico: bool = True) -> pd.DataFr
     ticker_atual = mt5_loader.detectar_contrato_mais_recente(prefixo)
     if ticker_atual is None:
         raise RuntimeError(f"Não foi possível detectar contrato vigente para {prefixo}")
+    # Confirma o símbolo VIGENTE antes da carga pesada — a checagem lá em cima
+    # é só de conexão (ver o bug do "WINQ26", 2026-09-06).
+    mt5_loader.exigir_conexao_saudavel(ticker_atual)
 
     df_mt5_recente = mt5_loader.buscar_candles_apos(ticker_atual, ultima_data_csv)
 
@@ -215,6 +218,11 @@ def atualizar_incremental(prefixo: str) -> pd.DataFrame:
         )
 
     mt5_loader.conectar()
+    # Saúde da conexão SEM sondar símbolo (2026-09-06): antes esta chamada ia
+    # sem argumento e caía no default literal "WINQ26" — contrato vencido —,
+    # o que fazia a atualização incremental de WIN **e de WDO** falhar contra
+    # um ticker morto (9.983 linhas no `dashboard_stdout.log`). A confirmação
+    # do símbolo passou pra baixo, contra o contrato VIGENTE de fato.
     mt5_loader.exigir_conexao_saudavel()
 
     df_existente = persistencia.carregar_candles(prefixo)
@@ -226,6 +234,7 @@ def atualizar_incremental(prefixo: str) -> pd.DataFrame:
     ticker_atual = mt5_loader.detectar_contrato_mais_recente(prefixo)
     if ticker_atual is None:
         raise RuntimeError(f"Não foi possível detectar contrato vigente para {prefixo}")
+    mt5_loader.exigir_conexao_saudavel(ticker_atual)
 
     # --- Candles novos
     df_novo = mt5_loader.buscar_candles_apos(ticker_atual, ultima_data.to_pydatetime())
