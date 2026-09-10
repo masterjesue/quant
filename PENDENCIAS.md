@@ -31,6 +31,57 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [ ] `[performance/diário]` **ACHADO 06 — 2 de 3 corrigidos, MAS O CÓDIGO NÃO
+      ESTÁ COMMITADO (2026-09-09).** Mudanças só em `diario_app_classico.py`,
+      vivas no working tree, com regressão de **21 suítes passando**.
+      **(a) CORRIGIDO e verificado ao vivo — o print do Editar Operação não
+      salvava.** `diario-edit-upload-imagem` só existia depois que o Drawer
+      abria; enquanto isso o Dash REJEITAVA por inteiro
+      `preview_imagem_editar_trade` e `auto_salvar_print_editar_trade`
+      (`ReferenceError: A nonexistent object was used in an Input`). Mesma
+      classe do bug de `ea-campo-imagem-principal` (2026-08-06). Fix: novo
+      `_pre_montar_conteudo_drawers()` no fim do arquivo pré-monta o conteúdo
+      dos Drawers de Editar Operação e Novo Trade, então os ids existem desde
+      o 1º carregamento. Precisou de 3 coisas: `_bloco_editar_trade` tolerar
+      Series vazia (`id_trade` virou `.get`), extrair
+      `_conteudo_drawer_editar_trade` (pra callback e pré-monte usarem a MESMA
+      árvore — duplicar era garantir que divergissem) e hastear as cascas dos
+      2 Drawers em variáveis de módulo antes do `app.layout`. Ficou no fim do
+      arquivo porque `_bloco_editar_trade` + 2 helpers são definidos DEPOIS do
+      layout, e mover ~250 linhas num arquivo de 11 mil é pior. **Verificado
+      no navegador: o ReferenceError sumiu.**
+      **(b) CORRIGIDO — `testes/auditoria_ids_callbacks.py` está VERDE (0
+      acoplamentos, exit 0) pela 1ª vez.** `atualizar_grid_estrategias` foi
+      REMOVIDA: o Output dela (`diario-tabela-estrategias.children`) era
+      DESCENDENTE do Output de `montar_sub_aba_diario`. O cabeçalho de
+      `assets/estrategia_cards.js` já tinha achado, em 2026-08-29, que escrever
+      num Output aninhado dentro de outro corrompe a árvore do cliente
+      ("React error #31") e joga a página pro layout estático — o "vira
+      Histórico sozinho". Na época só a PAGINAÇÃO saiu desse caminho; SALVAR/
+      DESATIVAR estratégia continuava passando por ele. Agora
+      `store-diario-estrategias-refresh` é Input direto de
+      `montar_sub_aba_diario` (Output de topo).
+      **(c) NÃO CORRIGIDO — React #31 no CARREGAMENTO.** É outro caminho, não
+      o (b) (aquela callback tinha `prevent_initial_call`). O que apurei:
+      o filho ofensor é um **`DashIconify` cru** (`{props,type,namespace}`,
+      props `icon`+`width`) chegando dentro de `children`; varri o JSON servido
+      em `/_dash-layout` e os retornos de TODAS as callbacks server-side — os
+      dois estão limpos; e **com os bundles de desenvolvimento
+      (`dev_tools_serve_dev_bundles=True`) o erro NÃO reproduz**, só com os
+      minificados. Some com ele o `TypeError: undefined does not have a method
+      named "join"`, provavelmente o mesmo caminho. Próximo passo sugerido:
+      envolver `React.createElement` via
+      `Page.addScriptToEvaluateOnNewDocument` **nos bundles minificados** e
+      capturar a pilha no momento do erro (a técnica está em
+      `$CLAUDE_JOB_DIR/tmp/caca31.py`, que já isolou o DashIconify).
+      **POR QUE NÃO COMMITEI**: `diario_app_classico.py` está sendo editado por
+      outra sessão em voo (log_execucao, Fase 4.6 de toasts, reforma do
+      Histórico). Filtrar por hunk não serve — os hunks grandes misturam as
+      duas coisas por adjacência; e reconstruir a partir do HEAD **descartaria
+      correções deles** (o HEAD desse arquivo nem tem o `prevent_initial_call`
+      de `montar_sub_aba_diario`). Quem fechar a reforma daquele arquivo:
+      **commite o arquivo inteiro**, as minhas mudanças já estão lá e testadas.
+
 - [x] `[performance]` **ACHADO 05, parte NÃO-LOG (2026-09-09) — a sonda de
       saúde do MT5 testava contrato VENCIDO.** `checar_conectividade`/
       `exigir_conexao_saudavel` tinham default no literal `"WINQ26"`, já
