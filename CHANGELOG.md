@@ -129,6 +129,61 @@ Lista viva — mover pra uma entrada datada quando resolvida, apagar daqui.
 
 ---
 
+## 2026-09-11 — 361 MB a menos presos em memória: rótulo de candle vira `category` (achado 04)
+
+`estado['bases']` do `dashboard.py` segura as 6 bases em memória enquanto o
+processo vive, e isso custava **558 MB**. Oito colunas de TEXTO respondiam por
+~65% do total — todas com no máximo **7 valores distintos**, e três delas
+(`fonte`, `janela_pregao`, `sessao`) com **um valor só** em algumas bases.
+Como `category`: **558 → 198 MB**.
+
+| ativo | antes | depois | |
+|---|---|---|---|
+| WIN | 59 MB | 33 MB | −44% |
+| WDO | 41 MB | 16 MB | −62% |
+| EURUSD | 48 MB | 15 MB | −68% |
+| XAUUSD | 135 MB | 44 MB | −67% |
+| US100 | 131 MB | 43 MB | −68% |
+| USDJPY | 144 MB | 47 MB | −68% |
+| **total** | **558 MB** | **198 MB** | **−65%** |
+
+**SINCERIDADE SOBRE O QUE ISSO RESOLVE:** medi antes/depois ao vivo e a
+**latência não mudou**. A lentidão era o achado 01 (o MT5 congelando o
+processo), já corrigido. Isto vale por footprint — a máquina tem 15,4 GB com
+~2 GB livres — e não como aceleração. Quem ler isto depois: não espere ganho
+de tempo daqui.
+
+**A pegadinha que quase fez isso não valer nada:** converter só na LEITURA
+cobria o boot e mais nada. `run_backtest.atualizar_incremental_silencioso`
+recalcula as features a cada ciclo de 30 s, `features.py` reescreve essas
+colunas como `object`, e esse mesmo DataFrame volta pro `estado['bases']` — o
+ganho evaporava no primeiro ciclo. Por isso `salvar_candles` também compacta,
+e **de propósito** o df de quem chamou fica compacto junto. Coberto por teste
+que monta exatamente esse cenário.
+
+**Por que é seguro (auditado ANTES de aplicar, não depois):** as 8 colunas só
+recebem atribuição de COLUNA INTEIRA (`df['col'] = ...` em `features.py`,
+`csv_loader`, `mt5_loader`, `dukascopy_loader`, `merge_fontes`), que substitui
+coluna e dtype juntos. Não existe nenhum `df.loc[mask,'col'] = x` parcial — que
+é o que estouraria com valor fora das categorias; nem `groupby` nessas colunas
+(mudaria semântica com `observed=False`); nem `.str`. Verificado também em
+execução: rodando `features.calcular_todos_features` sobre a base em `object` e
+em `category`, as **51 colunas do resultado saem idênticas (0 divergentes)** e
+`extrair_metricas` devolve as mesmas 33 chaves.
+
+Confirmado ao vivo depois de um ciclo incremental real: o processo caiu de
+**1.851 MB → 1.356 MB** privados, e os Parquet regravados passaram a guardar as
+colunas como `dictionary<values=string, indices=int8>` — o mesmo que
+`tamanho_candle`/`dp_qualidade` já faziam, ou seja o formato já era usado aqui.
+
+Novo `testes/teste_compactar_categoricas.py` (6 cenários): converte só as 8 e
+não o texto livre; conteúdo idêntico; round-trip salvar/carregar em scratch;
+o cenário do caminho incremental; atribuir coluna inteira com valor NOVO
+continua funcionando (é o padrão real do código); e nada disso pode ser motivo
+de uma base não carregar. Regressão completa (22 suítes) passando.
+
+---
+
 ## 2026-09-09 — `WINQ26`: a sonda de saúde do MT5 testava um contrato vencido (achado 05)
 
 O último pedaço do achado 05 que não era log. `mt5_loader.checar_conectividade`

@@ -31,6 +31,28 @@ pendências em geral, não só feedback de teste no Chrome).
 
 ## Pendências abertas
 
+- [x] `[performance]` **ACHADO 04 CORRIGIDO (2026-09-11) — 361 MB a menos
+      presos em memória.** Ver entrada de 2026-09-11 no `CHANGELOG.md`. As 8
+      colunas de rótulo do candle viraram `category` em
+      `persistencia._compactar_categoricas`: `estado['bases']` do
+      `dashboard.py` cai de **558 → 198 MB (−65%)**. Confirmado ao vivo após um
+      ciclo incremental real: processo de **1.851 → 1.356 MB** privados.
+      **NÃO ACELERA NADA** — medi antes/depois e a latência é a mesma; a
+      lentidão era o achado 01. Isto é footprint (PC com 15,4 GB e ~2 GB
+      livres), não velocidade.
+      **Pegadinha que quase anulou o ganho**: converter só na LEITURA cobria o
+      boot e mais nada, porque `atualizar_incremental_silencioso` recalcula
+      features a cada 30 s, `features.py` reescreve as colunas como `object` e
+      o df volta pro `estado['bases']`. Por isso `salvar_candles` também
+      compacta, e de propósito o df de quem chamou fica compacto junto.
+      **Segurança auditada ANTES**: as 8 colunas só recebem atribuição de
+      COLUNA INTEIRA (substitui dtype junto); não há `.loc` parcial, `groupby`
+      nem `.str` nelas. Em execução: `calcular_todos_features` sai com as 51
+      colunas IDÊNTICAS (0 divergentes) em object vs category.
+      Novo `testes/teste_compactar_categoricas.py` (6 cenários); regressão de
+      22 suítes OK. Parquet regravado passou a usar
+      `dictionary<values=string,indices=int8>`.
+
 - [ ] `[performance/diário]` **ACHADO 06 — 2 de 3 corrigidos, MAS O CÓDIGO NÃO
       ESTÁ COMMITADO (2026-09-09).** Mudanças só em `diario_app_classico.py`,
       vivas no working tree, com regressão de **21 suítes passando**.

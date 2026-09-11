@@ -239,6 +239,56 @@ def _processo_vivo(pid: int) -> bool:
     return True
 
 
+# Colunas de texto do candle que sao, na pratica, um punhado de rotulos
+# repetidos milhoes de vezes (2026-09-06, achado 04 da varredura de
+# performance). Medido nas 6 bases reais: `estado['bases']` do `dashboard.py`
+# ocupava **558 MB**, e estas 8 colunas respondiam por ~65% disso — todas com
+# no MAXIMO 7 valores distintos, e tres delas (`fonte`, `janela_pregao`,
+# `sessao`) com UM valor so em algumas bases. Como `category`: 558 -> 198 MB,
+# ou seja **361 MB a menos** presos em memoria enquanto o dashboard vive.
+#
+# SINCERIDADE SOBRE O QUE ISSO RESOLVE: medi o antes/depois ao vivo e a
+# LATENCIA nao mudou — a lentidao era o achado 01 (MT5 congelando o processo).
+# Isto vale por footprint, num PC com 15,4 GB e ~2 GB livres, nao como
+# aceleracao. Nao espere ganho de tempo daqui.
+#
+# Por que e seguro (auditado antes de aplicar): as 8 colunas so recebem
+# atribuicao de COLUNA INTEIRA (`df['col'] = ...` em `features.py`,
+# `csv_loader`, `mt5_loader`, `dukascopy_loader`, `merge_fontes`), que
+# substitui a coluna e o dtype junto. Nao ha nenhum `df.loc[mask,'col'] = x`
+# parcial, que e o que estouraria com um valor fora do conjunto de categorias;
+# nem `groupby` nessas colunas (que mudaria semantica com `observed=False`);
+# nem uso de `.str`. Verificado tambem em execucao: rodando
+# `features.calcular_todos_features` sobre a base em object e em category, as
+# 51 colunas do resultado saem IDENTICAS (0 divergentes), e `extrair_metricas`
+# devolve as mesmas 33 chaves.
+_COLUNAS_CATEGORICAS_CANDLE = (
+    'sessao', 'janela_pregao', 'tipo_candle', 'fonte',
+    'fase_tendencia', 'dia_semana', 'saude_tendencia', 'estado_tendencia',
+)
+
+# Teto de seguranca: se uma coluna vier com MUITO valor distinto, `category`
+# deixa de compensar (guarda os rotulos + os codigos) e provavelmente nao e
+# mais um rotulo, e sim texto livre — nesse caso deixa como esta.
+_MAX_CATEGORIAS = 64
+
+
+def _compactar_categoricas(df: pd.DataFrame) -> pd.DataFrame:
+    """Converte as colunas de rotulo do candle pra `category`. Best-effort:
+    qualquer coluna que nao exista, nao seja `object` ou estoure o teto fica
+    exatamente como estava — isto NUNCA pode ser motivo de uma base nao
+    carregar."""
+    for col in _COLUNAS_CATEGORICAS_CANDLE:
+        try:
+            if col not in df.columns or df[col].dtype != object:
+                continue
+            if df[col].nunique(dropna=True) <= _MAX_CATEGORIAS:
+                df[col] = df[col].astype('category')
+        except Exception:
+            continue
+    return df
+
+
 def salvar_candles(ativo: str, df: pd.DataFrame):
     """Salva a série de candles consolidada (CSV+MT5+features) em Parquet."""
     cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
@@ -249,6 +299,17 @@ def salvar_candles(ativo: str, df: pd.DataFrame):
         # to_parquet tenta serializar attrs como JSON, o que quebra com ndarray.
         df = df.copy()
         df.attrs = {}
+    # Compacta ANTES de gravar (2026-09-06, achado 04) por dois motivos:
+    # (1) o Parquet sai guardando as 8 colunas de rotulo como dicionario — o
+    #     mesmo que `tamanho_candle`/`dp_qualidade` ja faziam;
+    # (2) **de proposito, o DataFrame de quem chamou tambem fica compacto.**
+    #     Sem isso o ganho evaporava em 30 s: `run_backtest.
+    #     atualizar_incremental_silencioso` recalcula as features (e
+    #     `features.py` reescreve essas colunas como `object`) e devolve esse
+    #     mesmo df pro `estado['bases']` do `dashboard.py`, que segura a base
+    #     em memoria pra sempre. Converter so na leitura cobria o boot e mais
+    #     nada.
+    df = _compactar_categoricas(df)
     _salvar_parquet_atomico(caminho, df)
     print(f"[persistencia] {ativo}: {len(df)} candles salvos em {caminho}")
 
@@ -259,6 +320,10 @@ def carregar_candles(ativo: str) -> pd.DataFrame | None:
     if not caminho.exists():
         return None
     df = pd.read_parquet(caminho)
+    # Cobre os arquivos gravados ANTES desta mudanca, que ainda estao em
+    # `object` no disco — o `salvar_candles` so os converte quando houver uma
+    # regravacao.
+    df = _compactar_categoricas(df)
     print(f"[persistencia] {ativo}: {len(df)} candles carregados de {caminho}")
     return df
 
