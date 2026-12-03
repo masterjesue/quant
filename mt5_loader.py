@@ -20,6 +20,7 @@ from pathlib import Path
 
 import config_backtest as cfg
 import contas_ativos
+import log_execucao
 
 
 # -----------------------------------------------------------------------------
@@ -349,8 +350,17 @@ def detectar_contrato_mais_recente(prefixo: str) -> str | None:
         volume = sum(r['tick_volume'] for r in rates)
         if volume > 0:
             candidatos_com_negociacao.append((chave, ticker, volume))
-            print(f"[mt5_loader] {ticker}: negociação ativa confirmada "
-                  f"(volume últimos 5 candles = {volume})")
+            # Periódico (2026-09-06, achado 05): esta detecção roda por ativo
+            # a cada ciclo de 30 s e imprime uma linha POR CANDIDATO — eram
+            # 9.992 linhas pra cada um de WINZ26/WING26/WINV26 e 9.980 pra
+            # cada um dos 5 candidatos de WDO, ~100 mil linhas ao todo. A
+            # chave inclui o ticker pra que um candidato NOVO (rolagem de
+            # contrato, que é justamente quando isto interessa) apareça na
+            # hora, em vez de herdar o silêncio do candidato anterior.
+            log_execucao.imprimir_periodico(
+                f'mt5_loader.candidato.{ticker}',
+                f"[mt5_loader] {ticker}: negociação ativa confirmada "
+                f"(volume últimos 5 candles = {volume})")
 
     if not candidatos_com_negociacao:
         # Nenhum com negociação agora (ex: mercado fechado) — usa o de
@@ -376,8 +386,13 @@ def detectar_contrato_mais_recente(prefixo: str) -> str | None:
     candidatos_com_negociacao.sort(key=lambda x: x[2], reverse=True)  # por volume, maior primeiro
     chave_final, ticker_final, volume_final = candidatos_com_negociacao[0]
 
-    print(f"[mt5_loader] Contrato vigente para {prefixo}: {ticker_final} "
-          f"(maior volume absoluto: {volume_final})")
+    # Chave por (prefixo, ticker) de propósito: enquanto o contrato vigente
+    # for o mesmo, isto é repetição; no dia em que ele ROLA, a chave muda e a
+    # linha sai na hora — que é o único momento em que ela é notícia.
+    log_execucao.imprimir_periodico(
+        f'mt5_loader.contrato_vigente.{prefixo}.{ticker_final}',
+        f"[mt5_loader] Contrato vigente para {prefixo}: {ticker_final} "
+        f"(maior volume absoluto: {volume_final})")
 
     return ticker_final
 

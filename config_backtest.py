@@ -83,6 +83,72 @@ ATIVOS_QUANT_LAB = ATIVOS + ATIVOS_CTRADER
 ATIVOS_NINJATRADER = ["MNQ 09-26"]
 ATIVOS_DIARIO = ATIVOS_DIARIO + ATIVOS_NINJATRADER
 
+# -----------------------------------------------------------------------------
+# DUKASCOPY — motor forex (2026-09-01)
+# -----------------------------------------------------------------------------
+# Fonte de candle histórico FUNDO pro Quant Lab e pro backtest Price Levels
+# Anticovardia. Nasceu porque o cTrader/IC Markets só tem XAU/EUR desde 2020
+# e o MT5/BTG só cobre B3 — a pesquisa (ver FONTES_DADOS_BACKTEST_PriceLevels.md)
+# fechou no arquivo público bi5 da Dukascopy: XAU/EUR desde 2003, Nasdaq
+# (USATECHIDXUSD) desde 2011, sem login. Feed spot/CFD (não futuro de bolsa)
+# — irrelevante pro estudo de % de reação, que é o tipo de referência que o
+# método usa.
+#
+# v1 (2026-09-01): SÓ M5, só candle. Ticks / multi-timeframe (5m/1m/15s) e
+# painel Forex dedicado no Quant Lab ficam pra Fase 2 (ver PENDENCIAS.md).
+#
+# XAUUSD/EURUSD são RE-SOURCE: o histórico passa a vir da Dukascopy (muito
+# mais fundo); o cTrader continua só pra cotação ao vivo. US100/GBPUSD/USDJPY
+# são ativos NOVOS no Quant Lab.
+DUKASCOPY_BASE_URL = "https://datafeed.dukascopy.com/datafeed"
+ATIVOS_DUKASCOPY = ["XAUUSD", "EURUSD", "US100", "GBPUSD", "USDJPY"]
+
+# ativo interno -> símbolo no caminho do arquivo bi5
+DUKASCOPY_SIMBOLO = {
+    "XAUUSD": "XAUUSD",
+    "EURUSD": "EURUSD",
+    "GBPUSD": "GBPUSD",
+    "USDJPY": "USDJPY",
+    "US100":  "USATECHIDXUSD",
+}
+
+# Divisor aplicado ao preço inteiro do registro bi5 de candle. Validado no
+# "Passo 0" da implementação (script scratch) contra preços reais conhecidos.
+# FX majors = 1e5; pares JPY e metais/índices cotados em 2-3 casas = 1e3.
+DUKASCOPY_ESCALA_PRECO = {
+    "XAUUSD": 1000,
+    "EURUSD": 100000,
+    "GBPUSD": 100000,
+    "USDJPY": 1000,
+    "US100":  1000,
+}
+
+# Data mais antiga que a Dukascopy tem candle 1m de cada símbolo — usada pra
+# não bombardear o servidor com milhares de 404 antes da origem quando
+# `--anos 0`. FX/metais ~mai/2003; índice Nasdaq ~set/2011 (dukascopy-node.app,
+# conferido em parte no "Passo 0"). Sobra 1 mês de folga.
+DUKASCOPY_ORIGEM = {
+    "XAUUSD": "2003-05-01",
+    "EURUSD": "2003-05-01",
+    "GBPUSD": "2003-05-01",
+    "USDJPY": "2003-05-01",
+    "US100":  "2011-09-01",
+}
+
+# --setup-dukascopy sem --anos: quantos anos de histórico buscar por padrão.
+# `--anos 0` = tudo desde a origem do instrumento (download longo).
+DUKASCOPY_LOOKBACK_PADRAO_ANOS = 8
+
+# --atualizar-dukascopy: quantos dias rebaixar do fim. A Dukascopy publica
+# com lag de alguns dias, então uma janela folgada cobre o atraso.
+DUKASCOPY_JANELA_ATUALIZACAO_DIAS = 10
+
+# Entra no seletor do Quant Lab junto com WIN/WDO/XAUUSD/EURUSD. XAUUSD/EURUSD
+# já estavam via `ATIVOS_CTRADER`; `dict.fromkeys` remove a duplicata
+# preservando a ordem. (`MOEDA_ATIVO`/`UNIDADE_PONTUACAO_ATIVO`/`TAMANHO_PIP`
+# dos ativos novos entram nas tabelas de sempre, mais abaixo.)
+ATIVOS_QUANT_LAB = list(dict.fromkeys(ATIVOS_QUANT_LAB + ATIVOS_DUKASCOPY))
+
 # Nome da conta NinjaTrader consultada pela ATI (não é segredo — diferente
 # das credenciais OAuth da cTrader, a ATI não usa token, só o nome exato da
 # conta configurada no próprio NinjaTrader). "Sim101" é a conta de
@@ -363,6 +429,26 @@ IPC_TIMEOUT_RECONEXAO_MS = 1_500
 # alimenta o Replay, não o registro de trade — perda aceitável pelo ganho.
 TICK_FLUSH_INTERVALO_SEGUNDOS = 30.0
 TICK_FLUSH_MAX_ACUMULADO = 20_000  # trava de memória: fila cheia grava na hora
+
+# Log de execução (2026-09-06 — achado 05 da varredura). Nada rotacionava:
+# 432,5 MB acumulados em 3 arquivos (`dashboard_stderr.log` 129,9 MB,
+# `dashboard_stdout.log` 58,2 MB, `log_sync_posicoes.log` 244,4 MB), todos
+# dentro da pasta sincronizada pelo OneDrive. Ver `log_execucao.py` pro
+# mecanismo e pra por que reduzir o VOLUME importa mais que rotacionar.
+# 20 MB x 3 backups = teto de 80 MB por arquivo de log (4 gerações), contra
+# os 432 MB sem teto de antes. Com o ruído removido, 20 MB deixaram de ser
+# ~2 h de execução e passaram a cobrir semanas.
+LOG_TAMANHO_MAX_MB = 20
+LOG_BACKUPS = 3
+
+# Espaçamento das linhas de ESTADO de loop de fundo (`log_execucao.
+# imprimir_periodico`). 5 min é o suficiente pra alguém abrir o log e ver o
+# que o sistema está fazendo agora, e corta 3 ordens de grandeza de
+# repetição: o supervisor do `ctrader_sync_worker` imprimia a cada 15 s
+# (41.115 linhas) e o ciclo de carga a cada 30 s (~101 mil linhas).
+# Mudança de estado NÃO espera este intervalo — quem muda de estado chama
+# `esquecer_periodico` e volta a imprimir na hora.
+LOG_INTERVALO_REPETICAO_SEGUNDOS = 300.0
 
 # -----------------------------------------------------------------------------
 # PARÂMETROS DE FEATURES
@@ -849,7 +935,9 @@ VALOR_PONTO = {"WIN": 0.20, "WDO": 10.0, "BIT": 0.01, "MNQ 09-26": 2.0}
 # sempre converte pra BRL usando o preço do WDO como proxy de câmbio
 # (decisão do Jesué: não usa API de câmbio externa).
 MOEDA_ATIVO = {"WIN": "BRL", "WDO": "BRL", "BIT": "BRL", "XAUUSD": "USD", "EURUSD": "USD",
-               "MNQ 09-26": "USD"}
+               "MNQ 09-26": "USD",
+               # forex Dukascopy (2026-09-01) — análise só, não operados
+               "US100": "USD", "GBPUSD": "USD", "USDJPY": "USD"}
 
 # Unidade de pontuação (Alvo/Stop/Resultado) por ativo — 2026-08-05, pedido
 # do Jesué: "o XAUUSD (cTrader) geralmente traz resultados, alvos e stops
@@ -860,7 +948,8 @@ MOEDA_ATIVO = {"WIN": "BRL", "WDO": "BRL", "BIT": "BRL", "XAUUSD": "USD", "EURUS
 # detalhe do trade, Gerenciamento de Risco) — nunca converte o número em
 # si, é decisão do próprio dado de origem (extrato cTrader já vem em pips).
 UNIDADE_PONTUACAO_ATIVO = {"WIN": "pts", "WDO": "pts", "BIT": "pts", "XAUUSD": "pips", "EURUSD": "pips",
-                            "MNQ 09-26": "pts"}  # índice futuro, não par de câmbio -- pontos, não pips
+                            "MNQ 09-26": "pts",  # índice futuro, não par de câmbio -- pontos, não pips
+                            "US100": "pts", "GBPUSD": "pips", "USDJPY": "pips"}
 
 # Tamanho de 1 pip por ativo (Fase 3 cTrader, 2026-08-11) — nem a FIX nem a
 # Open API da cTrader trazem o campo "Pips" pronto que o extrato importado
@@ -870,12 +959,30 @@ UNIDADE_PONTUACAO_ATIVO = {"WIN": "pts", "WDO": "pts", "BIT": "pts", "XAUUSD": "
 # escala de pips do import, decisão confirmada com o Jesué (não usar delta
 # de preço bruto, que ficaria numa escala diferente do trade importado do
 # mesmo ativo). WIN/WDO/BIT não entram aqui — usam `VALOR_PONTO` acima.
-TAMANHO_PIP = {"XAUUSD": 0.01, "EURUSD": 0.0001}
+TAMANHO_PIP = {"XAUUSD": 0.01, "EURUSD": 0.0001,
+               "GBPUSD": 0.0001, "USDJPY": 0.01}
 
 # Teto de largura (px) aplicado a qualquer imagem salva no diário (upload ou
 # colar do clipboard) — sem isso o volume de `diario_imagens/` cresce sem
 # controle a cada print colado em resolução nativa.
 DIARIO_IMAGEM_LARGURA_MAX = 1600
+
+# Mídia do Cadastro de Estratégias (2026-08-28, upgrade modelado no ebook
+# "5 Estratégias para o Gráfico de 1 Minuto") — ilustrações (diagramas do
+# setup) e anexos (PDF/doc de estudo) por estratégia. Pasta PRÓPRIA, separada
+# de `PASTA_DIARIO_IMAGENS` (que é presa ao naming `{id_trade}_{ativo}_
+# {data}.png`/`rascunho_{id}_{seq}.png` de trade/posição) — evita qualquer
+# colisão de regex/whitelist entre os dois domínios.
+PASTA_ESTRATEGIA_MIDIAS = PASTA_BASE_PROCESSADA / "estrategia_midias"
+PASTA_ESTRATEGIA_IMAGENS = PASTA_ESTRATEGIA_MIDIAS / "ilustracoes"
+PASTA_ESTRATEGIA_ANEXOS = PASTA_ESTRATEGIA_MIDIAS / "anexos"
+
+# Anexo de estudo (PDF/doc/txt) — não existia mecanismo de upload genérico
+# (não-imagem) em lugar nenhum do sistema antes disto; extensão E tamanho
+# são validados em `diario_trade.salvar_anexo_estrategia` antes de gravar
+# qualquer byte em disco.
+EXTENSOES_ANEXO_ESTRATEGIA_PERMITIDAS = {".pdf", ".doc", ".docx", ".txt", ".md", ".png", ".jpg", ".jpeg"}
+ANEXO_ESTRATEGIA_TAMANHO_MAX_MB = 20
 
 # Paciência da trava de `posicoes_abertas.parquet` para AÇÕES DO USUÁRIO
 # (finalizar, salvar campo, colar print) — ver persistencia.lock_posicoes_abertas.

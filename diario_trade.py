@@ -156,7 +156,29 @@ def classificar_sentimento_mercado(valor) -> tuple[str, str] | None:
 # slug, sumir da tabela quebraria o Histórico.
 # -----------------------------------------------------------------------------
 
-COLUNAS_ESTRATEGIAS = ["id", "slug", "nome", "descricao", "checklist", "categoria", "ativo", "criado_em"]
+COLUNAS_ESTRATEGIAS = [
+    "id", "slug", "nome", "descricao", "checklist", "categoria", "ativo", "criado_em",
+    # Upgrade 2026-08-28 (ebook "5 Estratégias para o Gráfico de 1 Minuto",
+    # trazido pelo Jesué de `referencia/`) — campos que espelham a estrutura
+    # de cada capítulo do ebook (Ativo ideal / Janela / Stop / Alvo / Passo a
+    # passo / Quando NÃO operar / Erro mais comum), generalizados pra
+    # qualquer estratégia cadastrada, não só as 5 novas. Todos opcionais/
+    # retrocompatíveis — `listar_estrategias`/`criar_estrategia`/
+    # `editar_estrategia` já fazem `reindex(columns=COLUNAS_ESTRATEGIAS)`
+    # antes de ler ou escrever, então um parquet antigo sem estas colunas
+    # nunca dá KeyError (mesmo cuidado já documentado no bug de
+    # Gerenciamento de Risco, 2026-08-05).
+    "ativo_ideal", "janela_ideal", "regra_stop", "regra_alvo",
+    "passo_a_passo", "quando_nao_operar", "erro_mais_comum",
+    # Mídia — mesma disciplina "nome do arquivo em disco, nunca o path
+    # completo" já usada em `imagem_arquivo`/`imagens_adicionais` do trade.
+    "imagem_capa", "imagens_ilustracao", "anexos",
+]
+
+# Colunas de lista dentro do schema acima — voltam do parquet como numpy
+# array (mesma pegadinha de `_para_lista`/`COLUNAS_LISTA_TRADE`); usado por
+# `criar_estrategia`/`editar_estrategia` pra normalizar antes de gravar.
+COLUNAS_LISTA_ESTRATEGIA = ["checklist", "passo_a_passo", "quando_nao_operar", "imagens_ilustracao", "anexos"]
 
 # Categoria da estratégia (2026-07-30, "upgrade diario.docx") — característica
 # do SETUP em si (definição padrão dos livros de price action), não do
@@ -234,6 +256,164 @@ def _slugificar(nome: str) -> str:
     return s or "sem_nome"
 
 
+# Seed dos 5 setups do ebook "5 Estratégias para o Gráfico de 1 Minuto"
+# (referencia/5-estrategias-mercado-internacional.pdf, trazido pelo Jesué
+# 2026-08-28) — todo o texto abaixo é PARÁFRASE PRÓPRIA da lógica de cada
+# setup, nunca transcrição do PDF, e os títulos já são termos genéricos de
+# mercado (nenhum atrelado a curso/professor específico — mesmo cuidado de
+# direitos autorais do caso "Método Prime", ver CHANGELOG 2026-08-19).
+# Inserido de forma ADITIVA e IDEMPOTENTE (`_seed_estrategias_ebook_se_
+# necessario`, abaixo) — só grava os que ainda não existem pelo `slug`.
+_SEED_ESTRATEGIAS_EBOOK = [
+    {
+        "nome": "Rompimento da Abertura", "categoria": "tendencia",
+        "descricao": "Marca o range dos primeiros candles da sessão e entra na direção do rompimento "
+                     "confirmado por fechamento fora dele — funciona melhor na abertura de Nova York.",
+        "ativo_ideal": "US100 (também funciona em XAUUSD na abertura de NY)",
+        "janela_ideal": "Primeiros 30–45 min da sessão de Nova York",
+        "regra_stop": "No lado oposto do range de abertura",
+        "regra_alvo": "Altura do range projetada na direção do rompimento (mínimo 1:1,5) — realizar "
+                      "parcial e proteger o restante na entrada",
+        "passo_a_passo": [
+            "Marcar a máxima e a mínima dos primeiros candles da sessão — esse é o range de abertura",
+            "Aguardar um candle fechar fora do range (fechamento, não só pavio)",
+            "Entrar no início do candle seguinte, na direção do rompimento",
+            "Stop no lado oposto do range — se ficar largo demais, pular a operação",
+            "Alvo: altura do range projetada; realizar parcial e mover o stop pra entrada",
+        ],
+        "quando_nao_operar": [
+            "Range de abertura estreito demais (rompimento sem força) ou largo demais (stop impagável)",
+            "Dias de decisão de juros/payroll — a abertura vira ruído",
+            "Depois que a força inicial da abertura já se dissipou",
+        ],
+        "erro_mais_comum": "Entrar no pavio que fura o range sem esperar o fechamento do candle — "
+                           "metade desses furos volta pra dentro.",
+    },
+    {
+        "nome": "Pullback na Estrutura", "categoria": "tendencia",
+        "descricao": "Price action puro: lê topos e fundos direto no gráfico e entra na retomada da "
+                     "tendência após o pullback até a estrutura rompida, sem nenhum indicador.",
+        "ativo_ideal": "Qualquer ativo com tendência clara em andamento",
+        "janela_ideal": None,
+        "regra_stop": "Abaixo do fundo mais recente (compra) / acima do topo mais recente (venda)",
+        "regra_alvo": "Projeção do último impulso a partir da zona de entrada (mínimo 1:1,5)",
+        "passo_a_passo": [
+            "Ler a estrutura: topos e fundos ascendentes = tendência de alta (invertido pra baixa)",
+            "Marcar o último topo rompido — essa região vira piso após o rompimento",
+            "Aguardar o pullback até essa região sem formar um fundo abaixo do anterior",
+            "Esperar um candle de força na direção da tendência dentro da zona",
+            "Entrar no rompimento da máxima do candle de força; stop abaixo do fundo do pullback",
+        ],
+        "quando_nao_operar": [
+            "Estrutura ilegível (topos/fundos desencontrados, mercado de lado)",
+            "Pullback que devora mais de 70% do impulso anterior",
+            "Contra a estrutura de um tempo gráfico maior",
+        ],
+        "erro_mais_comum": "Entrar no meio do pullback só por 'ter chegado na zona' — sem o candle de "
+                           "força, ainda não há confirmação.",
+    },
+    {
+        "nome": "Rejeição na VWAP", "categoria": "reversao",
+        "descricao": "Opera a volta do preço até a VWAP quando ele estica demais e mostra exaustão — "
+                     "o preço como um elástico preso na média do dia.",
+        "ativo_ideal": "XAUUSD (também funciona no US100 fora da abertura)",
+        "janela_ideal": "Fora da 1ª hora de pregão (VWAP ainda instável)",
+        "regra_stop": "Acima da máxima do candle de exaustão (venda) / abaixo da mínima (compra)",
+        "regra_alvo": "A própria linha da VWAP — sair ao tocar, sem esperar atravessar",
+        "passo_a_passo": [
+            "Identificar o preço esticado longe da VWAP (banda de desvio, ou 5+ candles seguidos sem recuo)",
+            "Aguardar um candle de exaustão (pavio longo contra o movimento, ou reversão engolfando o anterior)",
+            "Entrar na direção da VWAP, no rompimento do candle de exaustão",
+            "Stop no lado oposto do candle de exaustão",
+            "Sair ao tocar a VWAP",
+        ],
+        "quando_nao_operar": [
+            "Tendência forte com preço grudado numa banda — pode esticar por horas",
+            "Perto de rompimento de máxima/mínima do dia — exaustão pode virar continuação",
+            "Primeira hora de pregão, VWAP ainda com poucos dados",
+        ],
+        "erro_mais_comum": "Vender só porque 'subiu demais' — sem o candle de exaustão confirmando, "
+                           "esticado pode esticar mais.",
+    },
+    {
+        "nome": "Sweep de Topo e Fundo (Caça de Liquidez)", "categoria": "reversao",
+        "descricao": "Entra depois que o preço varre os stops acumulados num topo/fundo óbvio e fecha "
+                     "de volta pra dentro — opera o movimento real que vem depois da caçada.",
+        "ativo_ideal": "BTCUSD e XAUUSD",
+        "janela_ideal": None,
+        "regra_stop": "Alguns pontos além do pavio da caçada",
+        "regra_alvo": "Lado oposto do range varrido (mínimo 1:1,5), parcial no meio do caminho",
+        "passo_a_passo": [
+            "Marcar um topo ou fundo óbvio (máxima/mínima do dia anterior, sessão asiática, range recente)",
+            "Aguardar o preço furar o nível com um pavio e FECHAR de volta pra dentro",
+            "Entrar na direção contrária ao furo, no rompimento do candle de varredura",
+            "Stop alguns pontos além do pavio",
+            "Alvo no extremo oposto do range, parcial no meio",
+        ],
+        "quando_nao_operar": [
+            "Candle fecha ALÉM do nível (não só o pavio) — isso é rompimento real, não varredura",
+            "Nível 'inventado' que ninguém mais enxerga",
+            "BTCUSD em fim de semana — liquidez baixa gera pavios aleatórios",
+        ],
+        "erro_mais_comum": "Antecipar a entrada antes do candle fechar de volta pra dentro — metade "
+                           "das varreduras vira rompimento de verdade.",
+    },
+    {
+        "nome": "Operando o Range (Lateralidade)", "categoria": "lateralidade",
+        "descricao": "Vende o teto e compra o piso de uma consolidação bem definida, sempre com candle "
+                     "de rejeição confirmando — a estratégia pros momentos sem direção que as outras evitam.",
+        "ativo_ideal": "XAUUSD/BTCUSD fora da abertura; US100 no horário de almoço americano",
+        "janela_ideal": "Fora de horários de abertura/notícias",
+        "regra_stop": "Alguns pontos além do extremo do range",
+        "regra_alvo": "Extremo oposto do range, parcial no meio, mover stop pra entrada na parcial",
+        "passo_a_passo": [
+            "Identificar a consolidação: teto e piso com pelo menos 2 toques cada",
+            "Medir a altura do range — precisa caber pelo menos 1,5x o stop",
+            "Aguardar o preço chegar num extremo e formar um candle de rejeição",
+            "Entrar na direção oposta ao extremo, no rompimento do candle de rejeição",
+            "Stop além do extremo; alvo no lado oposto, parcial no meio",
+        ],
+        "quando_nao_operar": [
+            "Range recém-formado com só 1 toque de cada lado",
+            "Perto de horários de abertura ou notícias — ranges se rompem exatamente aí",
+            "Depois de 4-5 idas e vindas completas — quanto mais velho, mais perto da ruptura",
+        ],
+        "erro_mais_comum": "Continuar vendendo o topo depois que o candle FECHOU acima dele — isso já "
+                           "é rompimento, não rejeição.",
+    },
+]
+
+
+def _seed_estrategias_ebook_se_necessario(df: pd.DataFrame) -> pd.DataFrame:
+    """Insere os 5 setups de `_SEED_ESTRATEGIAS_EBOOK` que ainda não existem
+    no catálogo (checagem por `slug`) — auto-terminante: depois da 1ª
+    escrita bem-sucedida (em qualquer processo), os slugs já estão no
+    parquet e esta função não escreve mais nada, só faz um `in` barato a
+    cada leitura fria (cache TTL de `listar_estrategias` cobre o resto)."""
+    df = df.reindex(columns=COLUNAS_ESTRATEGIAS)
+    existentes = set(df["slug"]) if not df.empty else set()
+    faltando = [item for item in _SEED_ESTRATEGIAS_EBOOK if _slugificar(item["nome"]) not in existentes]
+    if not faltando:
+        return df
+    criado_em = datetime.now()
+    proximo_id = _proximo_id(df)
+    novas = []
+    for i, item in enumerate(faltando):
+        novas.append({
+            "id": proximo_id + i, "slug": _slugificar(item["nome"]), "nome": item["nome"],
+            "descricao": item["descricao"], "checklist": [], "categoria": item["categoria"],
+            "ativo": True, "criado_em": criado_em,
+            "ativo_ideal": item["ativo_ideal"], "janela_ideal": item["janela_ideal"],
+            "regra_stop": item["regra_stop"], "regra_alvo": item["regra_alvo"],
+            "passo_a_passo": item["passo_a_passo"], "quando_nao_operar": item["quando_nao_operar"],
+            "erro_mais_comum": item["erro_mais_comum"],
+            "imagem_capa": None, "imagens_ilustracao": [], "anexos": [],
+        })
+    df = pd.concat([df, pd.DataFrame(novas, columns=COLUNAS_ESTRATEGIAS)], ignore_index=True)
+    persistencia.salvar_estrategias(df)
+    return df
+
+
 def _proximo_id(df: pd.DataFrame | None) -> int:
     if df is None or df.empty:
         return 1
@@ -277,6 +457,7 @@ def listar_estrategias(somente_ativas: bool = True) -> pd.DataFrame:
             for i, slug in enumerate(ESTRATEGIA_TAGS_CANONICAS)
         ], columns=COLUNAS_ESTRATEGIAS)
         persistencia.salvar_estrategias(df)
+    df = _seed_estrategias_ebook_se_necessario(df)
     df = df.reindex(columns=COLUNAS_ESTRATEGIAS)
     if somente_ativas:
         df = df[df["ativo"].astype(bool)]
@@ -286,17 +467,31 @@ def listar_estrategias(somente_ativas: bool = True) -> pd.DataFrame:
 
 
 def criar_estrategia(nome: str, descricao: str = "", checklist: list[str] | None = None,
-                      categoria: str | None = None) -> int | None:
+                      categoria: str | None = None, ativo_ideal: str | None = None,
+                      janela_ideal: str | None = None, regra_stop: str | None = None,
+                      regra_alvo: str | None = None, passo_a_passo: list[str] | None = None,
+                      quando_nao_operar: list[str] | None = None,
+                      erro_mais_comum: str | None = None) -> int | None:
+    """Imagem/anexos NÃO entram aqui de propósito — só existem depois que a
+    estratégia já tem um `slug` estável (o nome de arquivo em disco é
+    derivado dele), então a UI só habilita upload depois deste 1º save. Ver
+    `salvar_imagem_ilustracao_estrategia`/`salvar_anexo_estrategia`."""
     with persistencia.lock_estrategias() as adquirida:
         if not adquirida:
             return None
         df = persistencia.carregar_estrategias()
         if df is None:
             df = pd.DataFrame(columns=COLUNAS_ESTRATEGIAS)
+        df = df.reindex(columns=COLUNAS_ESTRATEGIAS)
         nova = {
             "id": _proximo_id(df), "slug": _slugificar(nome), "nome": nome.strip(),
             "descricao": descricao or "", "checklist": list(checklist or []),
             "categoria": categoria, "ativo": True, "criado_em": datetime.now(),
+            "ativo_ideal": ativo_ideal or None, "janela_ideal": janela_ideal or None,
+            "regra_stop": regra_stop or None, "regra_alvo": regra_alvo or None,
+            "passo_a_passo": list(passo_a_passo or []), "quando_nao_operar": list(quando_nao_operar or []),
+            "erro_mais_comum": erro_mais_comum or None,
+            "imagem_capa": None, "imagens_ilustracao": [], "anexos": [],
         }
         df = pd.concat([df, pd.DataFrame([nova])], ignore_index=True)
         persistencia.salvar_estrategias(df.reindex(columns=COLUNAS_ESTRATEGIAS))
@@ -311,9 +506,19 @@ def editar_estrategia(id_estrategia: int, **campos) -> bool:
         df = persistencia.carregar_estrategias()
         if df is None or id_estrategia not in set(df["id"]):
             return False
+        # `reindex` ANTES de mutar (2026-08-28) — sem isso, `.at[idx, chave]`
+        # numa coluna que ainda não existe no parquet (schema antigo, antes
+        # do upgrade do ebook) tem comportamento não garantido em pandas;
+        # `.reindex` já cria a coluna cheia de NaN de forma segura, mesmo
+        # princípio defensivo do bug real de Gerenciamento de Risco.
+        df = df.reindex(columns=COLUNAS_ESTRATEGIAS)
         idx = df.index[df["id"] == id_estrategia][0]
         for chave, valor in campos.items():
             if chave in COLUNAS_ESTRATEGIAS:
+                if chave in COLUNAS_LISTA_ESTRATEGIA:
+                    valor = _para_lista(valor) if not isinstance(valor, list) else valor
+                    if df[chave].dtype != object:
+                        df[chave] = df[chave].astype(object)
                 df.at[idx, chave] = valor
         persistencia.salvar_estrategias(df)
         _invalidar_cache_estrategias()
@@ -1829,6 +2034,114 @@ def salvar_imagem(conteudo_bytes: bytes, id_trade: int, ativo: str, data_op: dat
     nome_arquivo = f"{id_trade:04d}_{ativo}_{data_str}.png"
     imagem.save(cfg.PASTA_DIARIO_IMAGENS / nome_arquivo, format="PNG")
     return nome_arquivo
+
+
+# -----------------------------------------------------------------------------
+# MÍDIA DO CADASTRO DE ESTRATÉGIAS (2026-08-28) — ilustrações (galeria de
+# diagramas do setup) e anexos (PDF/doc de estudo), espelhando o padrão de
+# `salvar_imagem`/`_salvar_imagem_rascunho` acima, mas escopado por `slug` em
+# vez de `id_trade`/`id_posicao`. Funções próprias (não reaproveitam as de
+# trade/posição de propósito — mesmo motivo já documentado em
+# `_salvar_imagem_rascunho`: nomeação diferente, zero risco de colisão com
+# mudanças feitas em paralelo por outra sessão no domínio de trade).
+# -----------------------------------------------------------------------------
+
+def salvar_imagem_ilustracao_estrategia(conteudo_bytes: bytes, slug: str, sequencia: int) -> str:
+    """Salva um diagrama/ilustração da estratégia em `PASTA_ESTRATEGIA_
+    IMAGENS`, mesmo redimensionamento de `salvar_imagem` (máx.
+    `DIARIO_IMAGEM_LARGURA_MAX` de largura). Retorna só o NOME do arquivo."""
+    cfg.PASTA_ESTRATEGIA_IMAGENS.mkdir(parents=True, exist_ok=True)
+    imagem = Image.open(io.BytesIO(conteudo_bytes)).convert("RGB")
+    if imagem.width > cfg.DIARIO_IMAGEM_LARGURA_MAX:
+        nova_altura = int(imagem.height * cfg.DIARIO_IMAGEM_LARGURA_MAX / imagem.width)
+        imagem = imagem.resize((cfg.DIARIO_IMAGEM_LARGURA_MAX, nova_altura), Image.LANCZOS)
+    nome_arquivo = f"estrategia_{slug}_ilus_{sequencia:02d}.png"
+    imagem.save(cfg.PASTA_ESTRATEGIA_IMAGENS / nome_arquivo, format="PNG")
+    return nome_arquivo
+
+
+def remover_imagem_ilustracao_estrategia(id_estrategia: int, nome_arquivo: str) -> bool:
+    """Tira uma ilustração da galeria da estratégia e apaga o arquivo (não
+    há outro registro que possa citar este nome — diferente da imagem de
+    trade/posição, o nome já embute o `slug` da própria estratégia, então
+    não precisa do cheque de "em uso" que `_imagem_em_uso` faz)."""
+    df = persistencia.carregar_estrategias()
+    if df is None or id_estrategia not in set(df["id"]):
+        return False
+    linha = df[df["id"] == id_estrategia].iloc[0]
+    imagens = _para_lista(linha.get("imagens_ilustracao"))
+    if nome_arquivo not in imagens:
+        return False
+    restantes = [i for i in imagens if i != nome_arquivo]
+    capa_atual = linha.get("imagem_capa")
+    nova_capa = capa_atual if capa_atual in restantes else (restantes[-1] if restantes else None)
+    if not editar_estrategia(id_estrategia, imagens_ilustracao=restantes, imagem_capa=nova_capa):
+        return False
+    try:
+        (cfg.PASTA_ESTRATEGIA_IMAGENS / nome_arquivo).unlink()
+    except (FileNotFoundError, OSError):
+        pass
+    return True
+
+
+def escolher_capa_estrategia(id_estrategia: int, nome_arquivo: str) -> bool:
+    """Escolhe qual imagem da galeria de ilustrações vira a capa do card
+    (`imagem_capa`) — mesmo princípio de `_campo_imagem_principal`
+    (trade/posição), aqui aplicado à estratégia."""
+    df = persistencia.carregar_estrategias()
+    if df is None or id_estrategia not in set(df["id"]):
+        return False
+    linha = df[df["id"] == id_estrategia].iloc[0]
+    if nome_arquivo not in _para_lista(linha.get("imagens_ilustracao")):
+        return False
+    return editar_estrategia(id_estrategia, imagem_capa=nome_arquivo)
+
+
+def salvar_anexo_estrategia(conteudo_bytes: bytes, nome_original: str, slug: str, sequencia: int) -> str | None:
+    """Salva um arquivo de estudo (PDF/doc/txt/imagem) em `PASTA_ESTRATEGIA_
+    ANEXOS`, validando extensão (`EXTENSOES_ANEXO_ESTRATEGIA_PERMITIDAS`) e
+    tamanho (`ANEXO_ESTRATEGIA_TAMANHO_MAX_MB`) antes de gravar QUALQUER
+    byte em disco — não existia mecanismo de anexo genérico (não-imagem) em
+    lugar nenhum do sistema antes disto, então a validação aqui é a única
+    linha de defesa. Ao contrário de `salvar_imagem_ilustracao_estrategia`,
+    não faz nenhum resize/decode — grava os bytes exatamente como vieram
+    (pode não ser uma imagem). Retorna `None` (sem gravar nada) se a
+    extensão não for permitida ou o arquivo passar do teto de tamanho.
+
+    Nome em disco: `estrategia_{slug}_anexo_{seq:02d}_{stem_sanitizado}
+    {ext}` — o prefixo garante nome único e rastreável à estratégia; o
+    stem sanitizado do nome original preserva algo legível pra exibir na
+    UI (a rota Flask que serve o arquivo strippa esse prefixo de volta).
+    """
+    tamanho_mb = len(conteudo_bytes) / (1024 * 1024)
+    if tamanho_mb > cfg.ANEXO_ESTRATEGIA_TAMANHO_MAX_MB:
+        return None
+    stem_original = Path(nome_original).stem
+    ext = Path(nome_original).suffix.lower()
+    if ext not in cfg.EXTENSOES_ANEXO_ESTRATEGIA_PERMITIDAS:
+        return None
+    stem_sanitizado = _slugificar(stem_original) or "anexo"
+    cfg.PASTA_ESTRATEGIA_ANEXOS.mkdir(parents=True, exist_ok=True)
+    nome_arquivo = f"estrategia_{slug}_anexo_{sequencia:02d}_{stem_sanitizado}{ext}"
+    (cfg.PASTA_ESTRATEGIA_ANEXOS / nome_arquivo).write_bytes(conteudo_bytes)
+    return nome_arquivo
+
+
+def remover_anexo_estrategia(id_estrategia: int, nome_arquivo: str) -> bool:
+    df = persistencia.carregar_estrategias()
+    if df is None or id_estrategia not in set(df["id"]):
+        return False
+    linha = df[df["id"] == id_estrategia].iloc[0]
+    anexos = _para_lista(linha.get("anexos"))
+    if nome_arquivo not in anexos:
+        return False
+    if not editar_estrategia(id_estrategia, anexos=[a for a in anexos if a != nome_arquivo]):
+        return False
+    try:
+        (cfg.PASTA_ESTRATEGIA_ANEXOS / nome_arquivo).unlink()
+    except (FileNotFoundError, OSError):
+        pass
+    return True
 
 
 def listar_trades(

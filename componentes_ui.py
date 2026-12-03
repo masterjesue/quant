@@ -22,6 +22,8 @@ visual dela, são resoluções pros mesmos problemas que o Super Quant tinha:
   barra_comparativa() -> "está melhor ou pior que antes?", que hoje só
                          Saldo e Fator de Lucro respondem
 """
+import itertools
+
 from dash import html
 import dash_mantine_components as dmc
 from dash_iconify import DashIconify
@@ -358,11 +360,24 @@ def container_toasts():
     )
 
 
+_SEQ_TOAST = itertools.count(1)
+
+
 def toast(mensagem: str, tom: str = 'positivo', titulo: str | None = None,
           duracao: int | None = None) -> dict:
-    """Um dict de notificação pro `sendNotifications` do container."""
+    """Um dict de notificação pro `sendNotifications` do container.
+
+    O id é um CONTADOR, não um hash do conteúdo (como era até 2026-08-29).
+    O hash parecia mais limpo, mas fazia a coisa errada exatamente no caso
+    que mais importa: dois saves seguidos do mesmo campo produzem a mesma
+    mensagem, logo o mesmo id — e o Mantine trata id repetido como
+    ATUALIZAÇÃO de uma notificação existente, não como uma nova. Resultado:
+    o 2º "Salvo" dentro da janela de 4 s não aparecia. Com o auto-save da
+    Fase 4.6 disparando por campo, isso viraria silêncio justo onde o
+    usuário precisa da confirmação. `limit=3` no container já impede a
+    pilha de crescer sem fim."""
     return {
-        'id': f'toast-{abs(hash((titulo, mensagem, tom))) % 10 ** 8}',
+        'id': f'toast-{next(_SEQ_TOAST)}',
         'action': 'show',
         'title': titulo,
         'message': mensagem,

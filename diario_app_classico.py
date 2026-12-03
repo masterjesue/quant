@@ -75,14 +75,19 @@ PORTA_PAI = 8050  # dashboard.py
 # onde reclamar na tela — ex: uma finalização recusada pela trava de
 # idempotência. `print()` não serve: acento/emoji em stdout no console do
 # Windows levanta UnicodeEncodeError e mata a thread em silêncio (ver CLAUDE.md).
+import log_execucao  # rotação + poda de ruído: ver `log_execucao.py`
+
 _log_diario = logging.getLogger('diario_classico')
 if not _log_diario.handlers:
-    _handler_diario = logging.FileHandler(
-        Path(__file__).parent / 'log_diario.log', encoding='utf-8')
-    _handler_diario.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    _log_diario.addHandler(_handler_diario)
+    _log_diario.addHandler(
+        log_execucao.handler_rotativo(Path(__file__).parent / 'log_diario.log'))
     _log_diario.setLevel(logging.INFO)
     _log_diario.propagate = False
+
+# Este processo também serve HTTP (é o iframe do Diário), então também
+# produzia log de acesso do Werkzeug a cada callback — mesma poda do
+# `dashboard.py`, ver `log_execucao.configurar_processo`.
+log_execucao.configurar_processo()
 
 # =============================================================================
 # PALETA E TOKENS (mesmos tokens de dashboard.py — duplicados aqui pela mesma
@@ -281,6 +286,36 @@ def _texto_com_icone(nome_tabler: str, texto: str, cor: str | None = None, taman
     string crua com um glifo emoji (`f'⚠ {texto}'`, `f'✔ {texto}'`, etc.).
     Retorna uma LISTA, usável direto como `children`."""
     return [_icone(nome_tabler, tamanho=tamanho, cor=cor), f' {texto}']
+
+
+# ---------------------------------------------------------------------------
+# Fase 4.6 — o resultado de um salvamento nunca é só um span cinza
+# ---------------------------------------------------------------------------
+# Os formulários com botão explícito (os cadastros, Novo Trade, Roda da Vida)
+# respondiam escrevendo num `html.Span` de 11-12px ao lado do botão. Duas
+# consequências reais:
+#
+#  - "preenchi tudo, cliquei em salvar e não aconteceu nada... perdi tudo o
+#    que fiz" (Jesué, 2026-08-06, que custou a estratégia do trade #250) — a
+#    recusa por validação ESTAVA escrita na tela, num span que ninguém olha;
+#  - a mesma queixa voltou na Fase 5 com o Personalizar, pelo mesmo motivo.
+#
+# Duas vezes o mesmo diagnóstico basta. Estes dois helpers devolvem
+# EXATAMENTE o que `_texto_com_icone` devolvia (o contrato de Output não
+# muda, nenhum callback ganha saída nova) e disparam um toast por cima, via
+# `set_props`. O span fica: é a memória do que aconteceu depois do toast
+# sumir, e quem está olhando o botão continua vendo a resposta ali.
+def _status_ok(texto: str, titulo: str | None = None):
+    """Salvamento que deu certo."""
+    ui.notificar(texto, 'positivo', titulo=titulo)
+    return _texto_com_icone('tabler:check', texto)
+
+
+def _status_alerta(texto: str, tom: str = 'atencao', titulo: str | None = None):
+    """Salvamento recusado (`atencao` — validação, o caso do 2026-08-06) ou
+    que falhou de fato (`negativo` — trava de arquivo, exceção)."""
+    ui.notificar(texto, tom, titulo=titulo)
+    return _texto_com_icone('tabler:alert-triangle', texto)
 
 
 def _marca_mini_carregamento(tamanho: str = 'mini') -> html.Div:
@@ -2582,6 +2617,144 @@ def _formatar_tags_estrategia(tags, mapa_nomes: dict) -> str:
     return ', '.join(mapa_nomes.get(t, t.replace('_', ' ').title()) for t in lista) or '—'
 
 
+# `_filtrar_trades_historico`/`_indicador_resumo_historico` moradas ORIGINAIS
+# eram perto de `atualizar_historico` (linha ~8300+, bem depois de
+# `app.layout` ser montado). Movidas pra cá em 2026-08-29 (mesma corrida de
+# `atualizar_historico`, ver docstring lá) — `_construir_diario_historico`
+# logo abaixo passou a chamá-las direto pra pré-preencher o conteúdo
+# estático de Histórico, e isso só funciona se elas já existirem no
+# namespace do módulo ANTES de `app.layout` ser montado (linha ~6300, que
+# chama `_construir_diario_historico()` na hora). Puramente uma questão de
+# ORDEM de definição em Python — nenhuma mudança de lógica nas duas.
+def _filtrar_trades_historico(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
+                               filtro_cal, mostrar_simulados) -> tuple[pd.DataFrame, list | None, str | None, str | None]:
+    """Resolve os filtros compartilhados do Histórico (Carteira -> lista de
+    ativos, calendário sobrepõe o intervalo manual) e devolve o DataFrame já
+    filtrado. Extraído de dentro de `atualizar_historico` (2026-08-15, ver
+    hard test de performance) — `atualizar_evolucao_periodo` também precisa
+    disso, e antes só conseguia rodar DEPOIS de `atualizar_historico` já ter
+    ido e voltado do servidor (via `store-diario-linhas-filtradas`), um
+    segundo hop de rede sequencial só pra reaproveitar um cálculo que hoje é
+    barato (cache de `listar_ativos`/`listar_estrategias` aplicado no mesmo
+    hard test). Com os dois callbacks chamando este helper com os MESMOS
+    Inputs como gatilho direto, eles disparam em PARALELO — o preço é
+    computar o filtro 2x por troca em vez de 1x, aceitável porque cada
+    cálculo já ficou rápido; o ganho é cortar o hop sequencial inteiro."""
+    data_ini_efetivo = filtro_cal or data_ini
+    data_fim_efetivo = filtro_cal or data_fim
+    ativos = ativos or None
+    if ativos is None and carteira_id is not None:
+        df_carteira = contas_ativos.listar_carteiras()
+        linha_carteira = df_carteira[df_carteira['id'] == int(carteira_id)]
+        if not linha_carteira.empty:
+            ativos = list(linha_carteira.iloc[0]['ativos']) or None
+    df = dt.listar_trades(ativos=ativos, janela=janela, estrategia_tag=estrategia,
+                           data_ini=data_ini_efetivo, data_fim=data_fim_efetivo,
+                           is_simulated=bool(mostrar_simulados))
+    return df, ativos, data_ini_efetivo, data_fim_efetivo
+
+
+def _indicador_resumo_historico(df: pd.DataFrame) -> html.Div:
+    """Indicador do recorte filtrado, ao lado do título "Diário de Trade"
+    (2026-08-01, referência TradeZella: a contagem de trades fica junto
+    do título do Trade View, não escondida). 3 pílulas — nº de operações,
+    saldo líquido (colorido), taxa de acerto — recalculadas a cada troca
+    de filtro, nunca a base inteira."""
+    n = len(df)
+    if n == 0:
+        return ui.estado_vazio(
+            'tabler:filter-off', 'Nenhuma operação neste filtro',
+            'Amplie o período ou limpe o filtro de carteira/ativo pra ver seus trades.',
+            compacto=True)
+    saldo = pd.to_numeric(df['saldo_operacao_reais'], errors='coerce')
+    saldo_total = float(saldo.sum(skipna=True))
+    wins = int((saldo > 0).sum())
+    taxa_acerto = (wins / n * 100) if n else 0.0
+    tom_saldo = 'positivo' if saldo_total > 0 else ('negativo' if saldo_total < 0 else 'neutro')
+
+    # 2026-08-27: eram 3 `dmc.Badge` de 12px em cinza — a mesma densidade
+    # visual de uma legenda. Sao os 3 numeros que respondem "como foi o
+    # periodo que estou olhando", e estavam com menos peso na tela que o
+    # rotulo de um campo de filtro. Viraram KPIs de verdade, com a MESMA
+    # hierarquia do topo do Dashboard (sobrancelha + numero heroi), pros
+    # dois processos finalmente lerem como o mesmo produto.
+    return ui.subtiles([
+        {'rotulo': 'Operações', 'valor': str(n), 'tom': 'neutro'},
+        {'rotulo': 'Saldo do filtro',
+         'valor': f'R$ {saldo_total:+,.2f}', 'tom': tom_saldo},
+        {'rotulo': 'Taxa de acerto', 'valor': f'{taxa_acerto:.0f}%',
+         'tom': 'positivo' if taxa_acerto >= 50 else 'negativo',
+         'legenda': f'{wins} de {n}'},
+    ])
+
+
+def _computar_bloco_historico(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
+                               filtro_cal, mostrar_simulados):
+    """Corpo de verdade da callback `atualizar_historico` (perto do fim do
+    arquivo) — extraído pra cá em 2026-08-29 só por ORDEM de definição:
+    `_construir_diario_historico`, logo abaixo, chama isto direto pra
+    pré-preencher o conteúdo inicial de Histórico (fecha a corrida
+    documentada na docstring de `atualizar_historico`), e isso só funciona
+    se a função já existir no namespace do módulo ANTES de `app.layout`
+    ser montado — bem antes de onde a callback `atualizar_historico` mora
+    hoje. Retorna a MESMA tupla de 5 valores que os `Output`s da callback
+    esperam, na mesma ordem: rowData, pendências, banner de filtro de
+    calendário, linhas filtradas (pro Store compartilhado), indicador."""
+    df, ativos, data_ini_efetivo, data_fim_efetivo = _filtrar_trades_historico(
+        carteira_id, ativos, janela, estrategia, data_ini, data_fim, filtro_cal, mostrar_simulados)
+
+    # Pendências (fechamentos ao vivo + descobertas históricas, ver
+    # dt.listar_pendencias_historico) — mesmos filtros de ativo/data do
+    # Histórico, JANELA/ESTRATÉGIA não se aplicam (não existem pra uma
+    # execução ainda não preenchida).
+    pendencias = dt.listar_pendencias_historico()
+    if not pendencias.empty:
+        if ativos:
+            pendencias = pendencias[pendencias['ativo'].isin(ativos)]
+        if data_ini_efetivo:
+            pendencias = pendencias[pendencias['data'].astype(str) >= str(data_ini_efetivo)]
+        if data_fim_efetivo:
+            pendencias = pendencias[pendencias['data'].astype(str) <= str(data_fim_efetivo)]
+
+    partes_banner = []
+    if filtro_cal:
+        partes_banner.append(html.Span(f'Filtrando pelo dia {filtro_cal} (clique no calendário). ',
+                                        style={'fontSize': '12px', 'color': C['text2']}))
+        partes_banner.append(html.Button('Limpar', id='btn-diario-hist-limpar-filtro-cal', n_clicks=0, style={
+            'background': 'transparent', 'color': C['text2'], 'border': f'1px solid {C["border"]}',
+            'borderRadius': '4px', 'padding': '2px 10px', 'cursor': 'pointer', 'fontSize': '11px',
+        }))
+    banner = html.Div(partes_banner, style={'display': 'flex', 'alignItems': 'center', 'gap': '8px',
+                                            'flexWrap': 'wrap'}) if partes_banner else ''
+
+    linhas = _linhas_grid_historico(df)
+    return linhas, _bloco_pendencias_historico(pendencias), banner, linhas, _indicador_resumo_historico(df)
+
+
+def _computar_bloco_evolucao_periodo(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
+                                      filtro_cal, mostrar_simulados, tema_atual):
+    """Corpo de verdade da callback `atualizar_evolucao_periodo` — mesmo
+    motivo de `_computar_bloco_historico` acima (ordem de definição em
+    Python). Retorna a mesma tupla de 4 valores: evolução de saldo,
+    pontuação por ativo, melhor/pior trade, expectativa risco×retorno."""
+    df, *_ = _filtrar_trades_historico(
+        carteira_id, ativos, janela, estrategia, data_ini, data_fim, filtro_cal, mostrar_simulados)
+    linhas = _linhas_grid_historico(df)
+    tema_atual = tema_atual or 'light'
+    if not linhas:
+        vazio = html.Div('Nenhuma operação no período filtrado.', style={
+            'padding': '12px', 'color': C['text2'], 'fontSize': '12px'})
+        return (vazio, vazio, _bloco_melhor_pior_trade(None, None),
+                _bloco_expectativa_risco_retorno(None, None, tema_atual))
+    melhor, pior = _melhor_pior_trade_de_linhas(linhas)
+    top5_ganhos, top5_perdas = _top_n_trades_de_linhas(linhas, n=5)
+    taxa_acerto, payoff = _taxa_acerto_payoff_de_linhas(linhas)
+    return (_bloco_evolucao_periodo(linhas, tema_atual),
+            _bloco_pontuacao_por_ativo(_pontuacao_por_ativo_de_linhas(linhas)),
+            _bloco_melhor_pior_trade(melhor, pior, top5_ganhos, top5_perdas),
+            _bloco_expectativa_risco_retorno(taxa_acerto, payoff, tema_atual))
+
+
 def _construir_diario_historico() -> html.Div:
     # Feedback 2026-07-17: a seção "Pendente de Classificação" que morava
     # aqui (desde 2026-07-16) voltou pra aba Posição — trade fechado ainda
@@ -2606,6 +2779,25 @@ def _construir_diario_historico() -> html.Div:
     # nasciam vazios (mostrando TODA a base, "213 operações" sem contexto
     # nenhum de "onde eu estou agora").
     _data_ini_padrao, _data_fim_padrao = _intervalo_ultima_semana()
+
+    # Conteúdo inicial computado SÍNCRONO, aqui mesmo (2026-08-29, ver
+    # docstring de `atualizar_historico`/`atualizar_evolucao_periodo` pro
+    # relato completo da corrida que isso fecha). Diferente da versão
+    # antiga rejeitada por performance (comentário perto de `grid-
+    # historico` mais abaixo — aquela pré-preenchia com os 252 trades
+    # INTEIROS, sem filtro, um valor sempre jogado fora): aqui é o MESMO
+    # cálculo, com os MESMOS filtros padrão, que `atualizar_historico`/
+    # `atualizar_evolucao_periodo` fariam de qualquer forma no primeiro
+    # disparo — só que agora síncrono (sem ida-e-volta de rede) e sem
+    # disparo automático redundante depois (`prevent_initial_call=True`
+    # nas duas). Zero trabalho a mais, zero trabalho jogado fora.
+    (_linhas_iniciais, _pendencias_iniciais, _banner_inicial,
+     _linhas_filtradas_iniciais, _indicador_inicial) = _computar_bloco_historico(
+        None, None, None, None, _data_ini_padrao, _data_fim_padrao, None, False)
+    (_evolucao_inicial, _pontuacao_inicial, _melhor_pior_inicial,
+     _risco_retorno_inicial) = _computar_bloco_evolucao_periodo(
+        None, None, None, None, _data_ini_padrao, _data_fim_padrao, None, False, 'light')
+
     return html.Div([
         # Os 2 overlays (imagem ampliada e pop-up de pendência) NÃO moram mais
         # aqui — subiram pro `app.layout` global, logo ACIMA de
@@ -2648,7 +2840,7 @@ def _construir_diario_historico() -> html.Div:
                 # View). Preenchido por `atualizar_historico`, junto do
                 # `rowData` do grid — reflete SEMPRE o conjunto já
                 # filtrado, nunca a base inteira.
-                html.Div(id='diario-hist-indicador'),
+                html.Div(_indicador_inicial, id='diario-hist-indicador'),
             ], justify='space-between', mb='md'),
             dmc.Group([
                 dmc.Button('Novo Trade', id='btn-abrir-novo-trade', n_clicks=0, color='yellow',
@@ -2734,7 +2926,7 @@ def _construir_diario_historico() -> html.Div:
                 **ui.PROPS_CARREGAMENTO,
                 custom_spinner=_marca_mini_carregamento('mini'),
                 style={'flex': 1, 'minWidth': '320px'},
-                children=html.Div(id='diario-hist-evolucao-periodo'),
+                children=html.Div(_evolucao_inicial, id='diario-hist-evolucao-periodo'),
             ),
             # Pontuação por Ativo (2026-08-06, pedido do Jesué na sequência
             # do bug de pts/pips do calendário do Dashboard) — mesma linha,
@@ -2744,7 +2936,7 @@ def _construir_diario_historico() -> html.Div:
                 **ui.PROPS_CARREGAMENTO,
                 custom_spinner=_marca_mini_carregamento('mini'),
                 style={'minWidth': '220px'},
-                children=html.Div(id='diario-hist-pontuacao-ativo'),
+                children=html.Div(_pontuacao_inicial, id='diario-hist-pontuacao-ativo'),
             ),
         ], align='flex-start', gap='16px', wrap='wrap', mb='md'),
         # Melhor/Pior Trade do período (2026-08-06, pedido do Jesué olhando
@@ -2756,7 +2948,7 @@ def _construir_diario_historico() -> html.Div:
             **ui.PROPS_CARREGAMENTO,
             custom_spinner=_marca_mini_carregamento('mini'),
             style={'marginBottom': '16px'},
-            children=html.Div(id='diario-hist-melhor-pior-trade'),
+            children=html.Div(_melhor_pior_inicial, id='diario-hist-melhor-pior-trade'),
         ),
         # Expectativa: Risco × Retorno (2026-08-13, pedido do Jesué:
         # "mostrar no dashboard e no diário em qual nível estamos") —
@@ -2765,15 +2957,15 @@ def _construir_diario_historico() -> html.Div:
             **ui.PROPS_CARREGAMENTO,
             custom_spinner=_marca_mini_carregamento('mini'),
             style={'marginBottom': '16px'},
-            children=html.Div(id='diario-hist-risco-retorno'),
+            children=html.Div(_risco_retorno_inicial, id='diario-hist-risco-retorno'),
         ),
-        html.Div(id='diario-hist-banner-filtro-cal', style={'marginBottom': '10px'}),
-        html.Div(id='diario-hist-pendencias'),
+        html.Div(_banner_inicial, id='diario-hist-banner-filtro-cal', style={'marginBottom': '10px'}),
+        html.Div(_pendencias_iniciais, id='diario-hist-pendencias'),
         # Store único, atualizado por `atualizar_historico` (junto do
         # `rowData` do grid) — os 3 modos de visualização (Grade/Galeria/
         # Dia, Tasks #29/#30/#31) leem do MESMO conjunto já filtrado, sem
         # repetir a query/filtro cada um por conta própria.
-        dcc.Store(id='store-diario-linhas-filtradas', data=[]),
+        dcc.Store(id='store-diario-linhas-filtradas', data=_linhas_filtradas_iniciais),
         dcc.Store(id='store-diario-galeria-pagina', data=1),
         dcc.Store(id='store-diario-dia-atual', data=None),
         # Galeria como padrão (2026-08-01, pedido do Jesué) — `value`/
@@ -2831,18 +3023,24 @@ def _construir_diario_historico() -> html.Div:
             ], id='diario-galeria-nav-botoes', gap='8px', style={'display': 'none'}),
         ], justify='space-between', align='center', mb='md'),
         # Bug real 2026-08-15 (hard test — Histórico custava ~1.1-1.2s por
-        # troca de sub-aba): este shell montava a grade JÁ com as 252
-        # linhas do histórico INTEIRO computadas (`_linhas_grid_historico`,
-        # inclusive o custo por linha de `moeda_ativo`/`listar_ativos`) —
-        # resultado 100% descartado, porque `atualizar_historico` (mesmo
-        # gatilho, `store-diario-sub-aba`) sobrescreve `rowData` na
-        # sequência com a versão filtrada de verdade (padrão: última
-        # semana). Medido via cProfile: ~720-830ms (~68% do custo total da
-        # troca de aba) só nisso, sempre jogado fora. `grid-historico`
-        # precisa existir aqui (o Output de `atualizar_historico` mira
-        # nele), mas não precisa nascer pré-preenchido.
+        # troca de sub-aba): este shell chegou a montar a grade com as 252
+        # linhas do histórico INTEIRO SEM FILTRO (`_linhas_grid_historico`
+        # sobre a base toda) — resultado 100% descartado, porque
+        # `atualizar_historico` sobrescrevia `rowData` na sequência com a
+        # versão filtrada de verdade (padrão: última semana). ~720-830ms
+        # jogados fora, por isso a versão seguinte deixou de pré-preencher.
+        #
+        # 2026-08-29: volta a nascer preenchido, mas com `_linhas_iniciais`
+        # — o resultado JÁ FILTRADO (última semana) que `_computar_bloco_
+        # historico` calculou umas linhas acima pro resto do shell. Não é
+        # o mesmo bug de 2026-08-15: aquele cálculo era outro (base
+        # inteira, sempre substituído); este é o MESMO cálculo que
+        # `atualizar_historico` faria de qualquer forma — zero trabalho a
+        # mais. E agora com `prevent_initial_call=True` na callback (ver
+        # sua docstring), ela não dispara mais sozinha depois pra
+        # substituir isto — só reage a troca de filtro real do usuário.
         html.Div(id='diario-view-grid', style={'display': 'none'}, children=[
-            _grid_historico([]),
+            _grid_historico(_linhas_iniciais),
         ]),
         # Galeria (Task #30) — botões de página ESTÁTICOS (nunca recriados,
         # regra de sempre): só `diario-galeria-grade`/`-label`/`disabled`
@@ -3619,7 +3817,7 @@ def _lista_top_trades(titulo: str, trades: list, cor: str) -> html.Div:
     ], style={'flex': 1, 'minWidth': '220px'})
 
 
-def _card_destaque_trade(titulo: str, icone: str, cor: str, trade: dict | None) -> html.Div:
+def _card_destaque_trade(titulo: str, icone: str, cor: str, trade: dict | None, papel: str) -> html.Div:
     cabecalho = dmc.Group([DashIconify(icon=icone, width=16, color=cor),
                             dmc.Text(titulo, size='sm', fw=600)], gap='6px', mb='xs')
     if trade is None:
@@ -3644,8 +3842,18 @@ def _card_destaque_trade(titulo: str, icone: str, cor: str, trade: dict | None) 
     # Clicável — abre o mesmo Drawer de detalhe que Grade/Galeria/Dia usam
     # (ver `abrir_detalhe_destaque`), pra destacar sem virar um beco sem
     # saída visual (tudo mais no Histórico já é clicável).
-    return html.Div(corpo, id={'type': 'diario-hist-destaque-trade', 'index': trade['id_trade']}, n_clicks=0,
-                     style={'cursor': 'pointer', 'flex': 1, 'minWidth': '220px'})
+    #
+    # `index` composto ("melhor:123"/"pior:123", 2026-08-29) — bug real
+    # achado ao pré-preencher o Histórico estático (ver docstring de
+    # `atualizar_historico`): com só 1 trade no período, Melhor e Pior são
+    # o MESMO trade, e o `index` antigo (`trade['id_trade']` cru) gerava 2
+    # componentes com o id EM PADRÃO idêntico — `dash.exceptions.
+    # DuplicateIdError` na validação estrita do layout ESTÁTICO (uma
+    # callback normal tolera isso calado, só o `app.layout` inicial
+    # valida). O papel ("melhor"/"pior") garante unicidade sempre, mesmo
+    # quando os dois cards mostram o mesmo trade.
+    return html.Div(corpo, id={'type': 'diario-hist-destaque-trade', 'index': f'{papel}:{trade["id_trade"]}'},
+                     n_clicks=0, style={'cursor': 'pointer', 'flex': 1, 'minWidth': '220px'})
 
 
 def _bloco_melhor_pior_trade(melhor: dict | None, pior: dict | None,
@@ -3653,8 +3861,8 @@ def _bloco_melhor_pior_trade(melhor: dict | None, pior: dict | None,
     filhos = [
         dmc.Text('Melhor e Pior Trade (período selecionado)', size='sm', fw=600, mb='sm'),
         dmc.Group([
-            _card_destaque_trade('Melhor Trade', 'tabler:trophy', C['green'], melhor),
-            _card_destaque_trade('Pior Trade', 'tabler:alert-triangle', C['red'], pior),
+            _card_destaque_trade('Melhor Trade', 'tabler:trophy', C['green'], melhor, papel='melhor'),
+            _card_destaque_trade('Pior Trade', 'tabler:alert-triangle', C['red'], pior, papel='pior'),
         ], gap='12px', grow=True, wrap='wrap'),
     ]
     if top5_ganhos or top5_perdas:
@@ -3888,12 +4096,28 @@ def _chips_replay_dia(trades_do_dia: list) -> html.Div | None:
     return dmc.Group(chips, gap='8px', style={'padding': '0 4px 10px'})
 
 
-def _drawer_editor(id_base: str, titulo: str, size: str = 'lg') -> dmc.Drawer:
+def _drawer_editor(id_base: str, titulo: str, size: str = 'lg', conteudo_inicial=None) -> dmc.Drawer:
     """Casca de `dmc.Drawer` reutilizável pros pop-ups de edição (Editar
     Trade/Editar Pendência/Novo Trade — 2026-07-31, mesmo padrão do
     `drawer-detalhe-trade`). `id_base` vira `drawer-{id_base}` (visibilidade)
     e `drawer-{id_base}-conteudo` (placeholder de conteúdo, preenchido por
     uma callback própria de cada pop-up).
+
+    `conteudo_inicial` (2026-08-28, bug real: "clico em Estratégia e abre o
+    histórico") — por padrão o placeholder nasce VAZIO (nenhum filho), e só
+    ganha conteúdo quando o Drawer abre pela 1ª vez. Isso é inofensivo pros
+    outros 3 usos (Editar Trade/Pendência/Novo Trade abrem via um clique
+    direto do usuário, cedo o suficiente). Mas o Drawer de Estratégias
+    (ver `_bloco_editar_estrategia`) é referenciado por callbacks cujo
+    Input/Output vive DENTRO desse conteúdo (`btn-diario-add-estrategia`,
+    `diario-estrategia-status`) — enquanto o placeholder segue vazio, esses
+    ids não existem em NENHUM LUGAR do layout, e uma re-renderização
+    qualquer noutra parte do app (ex.: trocar de seção) faz o dash-renderer
+    revalidar o grafo de callbacks e encontrar essa referência inexistente,
+    derrubando o roteamento do Diário inteiro em silêncio (`ReferenceError`
+    no console, sem nenhum erro visível na tela). Passar `conteudo_inicial`
+    pré-preenche o placeholder desde o 1º carregamento da página — os ids
+    existem sempre, o Drawer só fica visualmente fechado até abrir.
 
     **Achado importante (2026-07-31)**: `.mantine-Drawer-inner`/`.mantine-
     Drawer-overlay` usam `position: fixed` (confirmado via
@@ -3922,7 +4146,7 @@ def _drawer_editor(id_base: str, titulo: str, size: str = 'lg') -> dmc.Drawer:
         title=titulo,
         transitionProps={'duration': 220, 'transition': 'slide-left'},
         overlayProps={'opacity': 0.15, 'blur': 2},
-        children=html.Div(id=f'drawer-{id_base}-conteudo'),
+        children=html.Div(conteudo_inicial, id=f'drawer-{id_base}-conteudo'),
     )
 
 
@@ -4506,22 +4730,165 @@ def _fmt_risco_resumo(gerenciamento: dict | None) -> str:
     return f"{gerenciamento['nome']} ({float(alvo):.0f}/{float(stop):.0f} {unidade})"
 
 
-def _tabela_estrategias(df: pd.DataFrame) -> html.Div:
+# Categoria -> (ícone temático, cor Mantine) pro badge/capa-placeholder do
+# card de Estratégia (2026-08-28) — nenhum mapeamento de cor existia antes
+# (a tabela antiga só mostrava `ROTULO_CATEGORIA_ESTRATEGIA` em texto puro).
+_VISUAL_CATEGORIA_ESTRATEGIA = {
+    'tendencia': ('tabler:trending-up', 'blue'),
+    'reversao': ('tabler:arrows-shuffle', 'grape'),
+    'lateralidade': ('tabler:arrows-horizontal', 'gray'),
+}
+
+
+def _capa_estrategia(linha: dict) -> html.Div:
+    icone_categoria, cor_categoria = _VISUAL_CATEGORIA_ESTRATEGIA.get(linha.get('categoria'), ('tabler:puzzle', 'gray'))
+    if linha.get('imagem_capa'):
+        return html.Img(src=f"/estrategia-imagens/{linha['imagem_capa']}", style={
+            'width': '100%', 'height': '120px', 'objectFit': 'cover', 'borderRadius': '10px 10px 0 0',
+            'display': 'block',
+        })
+    return html.Div(_icone(icone_categoria, 30, C[cor_categoria] if cor_categoria in C else None), style={
+        'width': '100%', 'height': '120px', 'display': 'flex', 'alignItems': 'center',
+        'justifyContent': 'center', 'background': C['bg'], 'borderRadius': '10px 10px 0 0', 'opacity': '0.7',
+    })
+
+
+def _card_estrategia(linha: dict) -> html.Div:
+    """1 card do grid de Estratégias (2026-08-28, upgrade modelado no ebook
+    "5 Estratégias para o Gráfico de 1 Minuto") — substitui `_tabela_
+    estrategias` (linha de tabela) pelo mesmo molde visual de `_card_
+    galeria_trade` (capa + metadados). Clique no corpo do card abre o
+    Drawer de edição.
+
+    "Desativar" NÃO mora mais aqui dentro (2026-08-29, bug real: "a
+    página fica alternando entre Estratégias e o Diário" ao paginar) —
+    cada card usando 2 ids em padrão (capa=editar + botão=desativar)
+    dobrava o número de componentes que a troca de página precisa
+    remover+recriar de uma vez, reproduzindo a MESMA classe de
+    congestionamento do cliente do Dash já documentada em
+    `_ESTRATEGIAS_PAGINA_TAMANHO` — só que agora disparada pela PRÓPRIA
+    paginação, não pela montagem inicial. Mover Desativar pra dentro do
+    Drawer (`_bloco_editar_estrategia`, 1 botão só, nunca por card) corta
+    o número de ids em padrão por página PELA METADE, sem perder a
+    função — só passa a exigir abrir o card antes de desativar."""
+    _, cor_categoria = _VISUAL_CATEGORIA_ESTRATEGIA.get(linha.get('categoria'), ('tabler:puzzle', 'gray'))
+    n_passos = len(_lista_segura(linha.get('passo_a_passo')))
+    n_anexos = len(_lista_segura(linha.get('anexos')))
+    rodape_partes = []
+    if n_passos:
+        rodape_partes.append(_texto_com_icone('tabler:list-numbers', f'{n_passos} passo(s)', tamanho=11))
+    if n_anexos:
+        rodape_partes.append(_texto_com_icone('tabler:paperclip', f'{n_anexos} anexo(s)', tamanho=11))
+    return html.Div([
+        # Sem id em padrão de propósito (2026-08-29, ver `assets/
+        # estrategia_cards.js`) — o clique é resolvido 100% client-side
+        # (delegação de evento + `data-estrategia-id`), nunca aparece no
+        # grafo de dependências do Dash. Único jeito de paginar sem
+        # derrubar `store-diario-sub-aba` (troca de conjunto de ids em
+        # padrão a cada página era a causa raiz do bug real "a página
+        # fica alternando entre Estratégias e o Diário").
+        html.Div(
+            _capa_estrategia(linha),
+            className='diario-estrategia-card-capa',
+            **{'data-estrategia-id': str(int(linha['id']))},
+            style={'cursor': 'pointer'},
+        ),
+        html.Div([
+            html.Div([
+                html.Span(linha['nome'], style={'fontSize': '13px', 'fontWeight': '700', 'flex': 1,
+                                                 'whiteSpace': 'nowrap', 'overflow': 'hidden', 'textOverflow': 'ellipsis'}),
+                dmc.Badge(dt.ROTULO_CATEGORIA_ESTRATEGIA.get(linha.get('categoria'), '—'),
+                          size='xs', color=cor_categoria, variant='light'),
+            ], style={'display': 'flex', 'alignItems': 'center', 'gap': '6px'}),
+            html.Div(linha.get('descricao') or '—', style={
+                'fontSize': '11px', 'color': C['text2'], 'marginTop': '4px', 'minHeight': '28px',
+                'display': '-webkit-box', 'WebkitLineClamp': '2', 'WebkitBoxOrient': 'vertical', 'overflow': 'hidden',
+            }),
+            html.Div(rodape_partes, style={'display': 'flex', 'gap': '10px', 'marginTop': '8px'}) if rodape_partes else None,
+        ], style={'padding': '8px 10px'}),
+    ], key=f'estrategia-card-{int(linha["id"])}', className='tz-card', style={
+        'borderRadius': '10px', 'overflow': 'hidden', 'background': C['panel'], 'border': f'1px solid {C["border"]}',
+    })
+
+
+# Causa raiz REAL nº2 (2026-08-29, "o bug voltou" — a correção anterior
+# abaixo, tirar os IDS em padrão da paginação, NÃO foi suficiente):
+# reproduzido de forma 100% determinística (sem nenhum id em padrão em
+# lugar nenhum — nem card, nem botão de navegação) lendo a resposta real
+# da rede (`fetch` monkey-patchado): o clique só grava em
+# `store-diario-estrategias-pagina` (Store puro, id fixo). Isso dispara
+# `atualizar_grid_estrategias`, cujo Output (`diario-tabela-estrategias.
+# children`) é um DESCENDENTE do Output de `montar_sub_aba_diario`
+# (`diario-sub-aba-conteudo.children`) — os dois Outputs mexem em partes
+# aninhadas da MESMA árvore. Aplicar essa resposta produz, no console real,
+# "React error #31: object with keys {props, type, namespace}" — o cliente
+# do Dash corrompe a própria árvore ao mesclar um Output aninhado dentro
+# de outro, e a recuperação de erro do React/Dash reseta a página INTEIRA
+# de volta pro layout estático (por isso "some e vira Histórico" — não é
+# metáfora, é literalmente `app.layout` de novo, dá pra ver pelos n_clicks
+# de componentes em padrão do Histórico voltando a 0 e disparando sozinhos
+# na sequência). Não é uma questão de ID em padrão OU disparo simultâneo —
+# é o próprio PAR DE OUTPUTS ANINHADOS (grid dentro da sub-aba) ser frágil
+# nesse cliente. CORREÇÃO REAL: parar de fazer a PAGINAÇÃO disparar
+# qualquer callback do servidor. `_grid_cards_estrategias` agora renderiza
+# TODAS as páginas de uma vez (cada uma seu próprio bloco, escondido via
+# `display:none` menos a primeira) e a troca de página vira 100% CSS/JS —
+# `assets/estrategia_cards.js` só alterna `style.display` entre os blocos
+# e atualiza o rótulo/estado dos botões, sem tocar em NENHUM Output do
+# Dash. `store-diario-estrategias-pagina` (Store + callback Input) foi
+# removido — não sobra mais Output nenhum aninhado dentro da sub-aba pra
+# essa interação.
+#
+# Causa raiz nº1 (histórico, mantida por completude — já insuficiente
+# sozinha): ids em padrão (`ALL`) trocando de CONJUNTO a cada página
+# também sobrecarregava o cliente do Dash. Paginar em 12 (mesma ordem de
+# grandeza de `_GALERIA_PAGINA_TAMANHO`) continua valendo a pena — grid
+# menor por página é mais leve de qualquer forma, mesmo sem callback nenhum.
+_ESTRATEGIAS_PAGINA_TAMANHO = 12
+
+
+def _grid_cards_estrategias(df: pd.DataFrame, pagina: int = 0) -> html.Div:
+    """`pagina` só define qual bloco nasce visível (sempre 0 na prática —
+    todo rebuild vem de `atualizar_grid_estrategias`, que só reage a
+    `store-diario-estrategias-refresh`). Navegar entre páginas depois de
+    montado é 100% client-side, ver comentário longo acima de
+    `_ESTRATEGIAS_PAGINA_TAMANHO`."""
     if df.empty:
-        return html.Div('Nenhuma estratégia cadastrada.', style={'color': C['text2'], 'fontSize': '12px', 'padding': '8px'})
-    cabecalho = html.Tr([html.Th(t, style={'textAlign': 'left', 'padding': '6px 10px', 'fontSize': '11px', 'color': C['text2']})
-                          for t in ['Nome', 'Categoria', 'Descrição', 'Checklist', '']])
-    linhas = [html.Tr([
-        _td_diario(linha['nome']),
-        _td_diario(dt.ROTULO_CATEGORIA_ESTRATEGIA.get(linha.get('categoria'), '—')),
-        _td_diario(linha['descricao'] or '—'),
-        _td_diario(f"{len(_lista_segura(linha['checklist']))} item(ns)"),
-        _td_diario(html.Div([
-            _botao_editar('diario-estrategia-editar', linha['id']),
-            _botao_desativar('diario-estrategia-desativar', linha['id']),
-        ], style={'display': 'flex'})),
-    ]) for _, linha in df.iterrows()]
-    return html.Table([html.Thead(cabecalho), html.Tbody(linhas)], style={'width': '100%', 'borderCollapse': 'collapse'})
+        return ui.estado_vazio('tabler:puzzle', 'Nenhuma estratégia cadastrada.',
+                                dica='Clique em "Nova Estratégia" pra cadastrar o primeiro setup.')
+    total = len(df)
+    total_paginas = max(1, -(-total // _ESTRATEGIAS_PAGINA_TAMANHO))
+    pagina = max(0, min(pagina or 0, total_paginas - 1))
+    blocos = []
+    for p in range(total_paginas):
+        inicio = p * _ESTRATEGIAS_PAGINA_TAMANHO
+        fatia = df.iloc[inicio:inicio + _ESTRATEGIAS_PAGINA_TAMANHO]
+        cards = [_card_estrategia(linha) for _, linha in fatia.iterrows()]
+        blocos.append(html.Div(cards, key=f'estrategia-pagina-bloco-{p}', className='diario-estrategia-pagina-bloco',
+                                **{'data-pagina': str(p)}, style={
+            'display': 'grid' if p == pagina else 'none',
+            'gridTemplateColumns': 'repeat(auto-fill, minmax(220px, 1fr))', 'gap': '14px',
+        }))
+    if total_paginas <= 1:
+        return html.Div(blocos)
+    # Nav 100% client-side (ver comentário longo acima) — `data-direcao`
+    # é só -1/+1, `assets/estrategia_cards.js` lê/atualiza `data-pagina-
+    # atual` no próprio nav e `data-total-paginas`/`data-total-itens` pro
+    # rótulo, sem NENHUM Output/Input do Dash envolvido.
+    desativado = {'opacity': '0.35', 'pointerEvents': 'none'}
+    nav = html.Div([
+        html.Div(_icone('tabler:chevron-left', 18, C['text2']),
+                  className='diario-estrategia-pag-botao', **{'data-direcao': '-1'},
+                  style={'cursor': 'pointer', **({} if pagina > 0 else desativado)}),
+        html.Span(f'Página {pagina + 1} de {total_paginas} ({total} estratégias)',
+                  className='diario-estrategia-pag-label', style={'fontSize': '12px', 'color': C['text2']}),
+        html.Div(_icone('tabler:chevron-right', 18, C['text2']),
+                  className='diario-estrategia-pag-botao', **{'data-direcao': '1'},
+                  style={'cursor': 'pointer', **({} if pagina < total_paginas - 1 else desativado)}),
+    ], className='diario-estrategia-pag-nav',
+       **{'data-pagina-atual': str(pagina), 'data-total-paginas': str(total_paginas), 'data-total-itens': str(total)},
+       style={'display': 'flex', 'justifyContent': 'center', 'alignItems': 'center', 'gap': '8px', 'marginTop': '16px'})
+    return html.Div(blocos + [nav])
 
 
 def _tabela_gerenciamento_risco(df: pd.DataFrame) -> html.Div:
@@ -4804,32 +5171,192 @@ def _bloco_analise_confiabilidade_estrategias(tema: str = 'light', incluir_simul
     ])
 
 
+_ICONE_ANEXO_POR_EXTENSAO = {
+    '.pdf': 'tabler:file-type-pdf', '.doc': 'tabler:file-text', '.docx': 'tabler:file-text',
+    '.txt': 'tabler:file-text', '.md': 'tabler:file-text',
+    '.png': 'tabler:photo', '.jpg': 'tabler:photo', '.jpeg': 'tabler:photo',
+}
+
+
+def _nome_exibicao_anexo(nome_arquivo: str) -> str:
+    """`estrategia_{slug}_anexo_{seq}_{stem}{ext}` -> `{stem}{ext}` — a
+    rota Flask usa o nome completo, mas exibir o prefixo interno pro
+    usuário só teria significado nenhum."""
+    m = re.match(r'^estrategia_[a-z0-9_]+_anexo_\d{2}_(.+)$', nome_arquivo)
+    return m.group(1) if m else nome_arquivo
+
+
+def _galeria_ilustracoes_estrategia(imagens: list) -> html.Div:
+    if not imagens:
+        return html.Div('Nenhuma ilustração ainda.', style={'fontSize': '11px', 'color': C['text2']})
+    thumbs = [
+        html.Div([
+            html.Img(src=f'/estrategia-imagens/{nome}', style={
+                'width': '140px', 'height': '92px', 'objectFit': 'cover', 'borderRadius': '6px',
+                'border': f'1px solid {C["border"]}', 'display': 'block',
+            }),
+            html.Button('×', id={'type': 'estrategia-imagem-remover', 'nome': nome},
+                        n_clicks=0, className='diario-thumb-x', title='Remover esta ilustração'),
+        ], className='diario-thumb-wrap')
+        for nome in imagens
+    ]
+    return html.Div(thumbs, style={'display': 'flex', 'flexWrap': 'wrap', 'gap': '8px'})
+
+
+def _lista_anexos_estrategia(anexos: list) -> html.Div:
+    if not anexos:
+        return html.Div('Nenhum arquivo de estudo ainda.', style={'fontSize': '11px', 'color': C['text2']})
+    linhas = []
+    for nome in anexos:
+        ext = Path(nome).suffix.lower()
+        icone_nome = _ICONE_ANEXO_POR_EXTENSAO.get(ext, 'tabler:file')
+        linhas.append(html.Div([
+            _icone(icone_nome, 15, C['text2']),
+            html.A(_nome_exibicao_anexo(nome), href=f'/estrategia-anexos/{nome}', target='_blank',
+                   style={'fontSize': '12px', 'color': C['text'], 'flex': 1, 'marginLeft': '6px',
+                          'whiteSpace': 'nowrap', 'overflow': 'hidden', 'textOverflow': 'ellipsis'}),
+            html.Button('×', id={'type': 'estrategia-anexo-remover', 'nome': nome},
+                        n_clicks=0, className='diario-thumb-x', title='Remover este arquivo',
+                        style={'position': 'static', 'opacity': '1'}),
+        ], style={'display': 'flex', 'alignItems': 'center', 'padding': '4px 0',
+                   'borderBottom': f'1px solid {C["border"]}'}))
+    return html.Div(linhas)
+
+
+def _bloco_editar_estrategia(id_estrategia: int | None) -> html.Div:
+    """Conteúdo do `drawer-editar-estrategia` — um único form serve criar
+    (`id_estrategia=None`) e editar, mesmo princípio do form único que
+    existia antes (2026-07-20), agora dentro do Drawer em vez de inline
+    (upgrade 2026-08-28, ebook "5 Estratégias"). Ilustrações/Anexos só
+    ficam habilitados em modo editar — o nome de arquivo em disco é
+    derivado do `slug`, que só existe depois do 1º save."""
+    linha = None
+    if id_estrategia is not None:
+        df = dt.listar_estrategias(somente_ativas=False)
+        achou = df[df['id'] == id_estrategia]
+        if not achou.empty:
+            linha = achou.iloc[0]
+
+    def _v(campo, default=''):
+        return (linha.get(campo) if linha is not None else None) or default
+
+    def _linhas(campo):
+        return '\n'.join(_lista_segura(linha.get(campo))) if linha is not None else ''
+
+    categoria_atual = None
+    if linha is not None:
+        cat = linha.get('categoria')
+        categoria_atual = None if pd.isna(cat) else str(cat)
+
+    campos_texto = html.Div([
+        dmc.TextInput(id='diario-nova-estrategia-nome', label='Nome', value=_v('nome'), mb='sm'),
+        dmc.Select(
+            id='diario-nova-estrategia-categoria', label='Categoria',
+            data=[{'label': dt.ROTULO_CATEGORIA_ESTRATEGIA[c], 'value': c} for c in dt.CATEGORIA_ESTRATEGIA_OPCOES],
+            value=categoria_atual, placeholder='(opcional)', clearable=True, mb='sm'),
+        dmc.Textarea(id='diario-nova-estrategia-desc', label='Descrição', value=_v('descricao'),
+                     autosize=True, minRows=2, mb='sm'),
+        # Contexto de mercado (ativo ideal / janela ideal) — modelado no
+        # capítulo "O essencial antes de operar" do ebook.
+        dmc.Group([
+            dmc.TextInput(id='diario-nova-estrategia-ativo-ideal', label='Ativo ideal', value=_v('ativo_ideal'),
+                          placeholder='ex.: US100 (também XAUUSD na abertura)', style={'flex': 1}),
+            dmc.TextInput(id='diario-nova-estrategia-janela-ideal', label='Janela ideal', value=_v('janela_ideal'),
+                          placeholder='ex.: Abertura de NY, 10h30-12h', style={'flex': 1}),
+        ], grow=True, wrap='wrap', mb='sm'),
+        # Regras (stop/alvo/passo a passo/quando não operar/erro comum) —
+        # espelha a estrutura de cada capítulo de estratégia do ebook.
+        dmc.Group([
+            dmc.TextInput(id='diario-nova-estrategia-regra-stop', label='Regra de stop', value=_v('regra_stop'),
+                          style={'flex': 1}),
+            dmc.TextInput(id='diario-nova-estrategia-regra-alvo', label='Regra de alvo', value=_v('regra_alvo'),
+                          style={'flex': 1}),
+        ], grow=True, wrap='wrap', mb='sm'),
+        dmc.Textarea(id='diario-nova-estrategia-passo-a-passo', label='Passo a passo (1 item por linha)',
+                     value=_linhas('passo_a_passo'), autosize=True, minRows=3, mb='sm'),
+        dmc.Textarea(id='diario-nova-estrategia-quando-nao-operar', label='Quando NÃO operar (1 item por linha)',
+                     value=_linhas('quando_nao_operar'), autosize=True, minRows=2, mb='sm'),
+        dmc.Textarea(id='diario-nova-estrategia-erro-mais-comum', label='Erro mais comum', value=_v('erro_mais_comum'),
+                     autosize=True, minRows=2, mb='sm'),
+        dmc.Textarea(id='diario-nova-estrategia-checklist', autosize=True, minRows=3, mb='sm',
+                     value=_linhas('checklist'), label='Checklist operacional (1 item por linha, opcional)'),
+        # Id em PADRÃO (não fixo) de propósito — este botão só existe depois
+        # que o Drawer abre (conteúdo dinâmico, `drawer-editar-estrategia-
+        # conteudo` nasce vazio no layout estático). Um `Input` de id FIXO
+        # pra um elemento que ainda não foi montado nem uma vez derruba o
+        # callback INTEIRO em silêncio — bug real 2026-08-28, achado pelo
+        # Jesué ("clico em Estratégia e abre o histórico"): o Input fixo
+        # misturado com os Inputs `ALL` de desativar no mesmo callback
+        # quebrava o roteamento do Diário inteiro. `ALL` tolera 0
+        # elementos montados sem erro, mesma convenção usada em todo botão
+        # de ação dentro de conteúdo renderizado dinamicamente neste arquivo.
+        html.Button('Salvar Alterações' if id_estrategia else 'Adicionar Estratégia',
+                    id={'type': 'btn-diario-add-estrategia', 'index': 0}, n_clicks=0, style=_estilo_btn_primario()),
+        # "Desativar" mora AQUI (só em modo editar), não mais 1 botão por
+        # card no grid (2026-08-29, ver docstring de `_card_estrategia` pro
+        # motivo — cortar ids em padrão pela metade evita o cliente do Dash
+        # engasgar ao paginar). Id em padrão pelo mesmo motivo do Salvar
+        # acima (só existe dentro do conteúdo dinâmico do Drawer).
+        html.Button('Desativar Estratégia', id={'type': 'btn-diario-desativar-estrategia', 'index': 0},
+                    n_clicks=0, style={**_estilo_btn_pequeno(), 'marginLeft': '8px'}) if id_estrategia else None,
+        html.Span(id='diario-estrategia-status', style={'marginLeft': '10px', 'fontSize': '12px', 'color': C['text2']}),
+    ])
+
+    # Ilustrações/Anexos — SEMPRE renderizados (nunca condicionais), mesmo
+    # em modo criar. Bug real 2026-08-28 ("clico em Estratégia e abre o
+    # histórico"): esta seção antes só existia quando `id_estrategia` não
+    # era `None`, mas os ids aqui dentro (`estrategia-galeria-ilustracoes`/
+    # `estrategia-lista-anexos`) são OUTPUT de callbacks globais — enquanto
+    # o Drawer nunca tivesse aberto em modo editar nem uma vez, esses ids
+    # não existiam em NENHUM LUGAR do layout, e isso derrubava o roteamento
+    # do Diário inteiro (mesma causa raiz do `conteudo_inicial` em
+    # `_drawer_editor`). Em modo criar, o upload simplesmente não faz nada
+    # ainda (a callback já guarda `if not id_estrategia: return no_update`)
+    # — a dica abaixo comunica isso, sem esconder o componente.
+    imagens = _lista_segura(linha.get('imagens_ilustracao')) if linha is not None else []
+    anexos = _lista_segura(linha.get('anexos')) if linha is not None else []
+    dica_salvar_primeiro = (
+        html.Div('Salve a estratégia (botão acima) pra habilitar o anexo de ilustrações e arquivos.',
+                 style={'fontSize': '11px', 'color': C['text2'], 'fontStyle': 'italic', 'marginBottom': '8px'})
+        if id_estrategia is None else None
+    )
+    secao_midia = html.Div([
+        dica_salvar_primeiro,
+        ui.cabecalho_card('Ilustrações', icone_tabler='tabler:photo', tom='neutro'),
+        dcc.Upload(
+            # Id em padrão — mesmo motivo do botão Salvar acima (só existe
+            # dentro do conteúdo dinâmico do Drawer, sempre montado desde
+            # o 1º load graças a `conteudo_inicial`).
+            id={'type': 'estrategia-upload-ilustracao', 'index': 0},
+            children=html.Div('Arraste ou clique pra enviar um diagrama (PNG/JPG)', style={'fontSize': '12px'}),
+            style={'background': C['bg'], 'border': f'1px dashed {C["border"]}', 'borderRadius': '8px',
+                   'padding': '10px', 'textAlign': 'center', 'cursor': 'pointer', 'color': C['text2']},
+            accept='.png,.jpg,.jpeg',
+        ),
+        html.Div(_galeria_ilustracoes_estrategia(imagens), id='estrategia-galeria-ilustracoes',
+                 style={'marginTop': '8px'}),
+        html.Div(style={'height': '18px'}),
+        ui.cabecalho_card('Arquivos de Estudo', icone_tabler='tabler:paperclip', tom='neutro'),
+        dcc.Upload(
+            id={'type': 'estrategia-upload-anexo', 'index': 0},
+            children=html.Div('Arraste ou clique pra enviar PDF/doc/txt de consulta', style={'fontSize': '12px'}),
+            style={'background': C['bg'], 'border': f'1px dashed {C["border"]}', 'borderRadius': '8px',
+                   'padding': '10px', 'textAlign': 'center', 'cursor': 'pointer', 'color': C['text2']},
+            accept='.pdf,.doc,.docx,.txt,.md,.png,.jpg,.jpeg', multiple=True,
+        ),
+        html.Div(_lista_anexos_estrategia(anexos), id='estrategia-lista-anexos', style={'marginTop': '8px'}),
+    ])
+
+    return html.Div([campos_texto, html.Div(style={'height': '10px'}), secao_midia])
+
+
 def _construir_diario_estrategias(tema: str = 'light') -> html.Div:
     aba_estrategias = html.Div([
-        _bloco_diario('Nova Estratégia', html.Div([
-            html.Div(id='diario-estrategia-editando-aviso'),
-            dmc.TextInput(id='diario-nova-estrategia-nome', label='Nome', mb='sm'),
-            dmc.Textarea(id='diario-nova-estrategia-desc', label='Descrição',
-                          autosize=True, minRows=2, mb='sm'),
-            dmc.Textarea(id='diario-nova-estrategia-checklist', autosize=True, minRows=3, mb='sm',
-                          label='Checklist operacional (1 item por linha, opcional)'),
-            # Categoria (2026-07-30, "upgrade diario.docx"): característica
-            # do SETUP em si, não do resultado — ver dt.CATEGORIA_ESTRATEGIA_
-            # OPCOES pra definição de cada uma.
-            dmc.Select(
-                id='diario-nova-estrategia-categoria', label='Categoria',
-                data=[{'label': dt.ROTULO_CATEGORIA_ESTRATEGIA[c], 'value': c}
-                      for c in dt.CATEGORIA_ESTRATEGIA_OPCOES],
-                placeholder='(opcional)', clearable=True, mb='sm',
-                style={'width': '220px'}),
-            html.Button('Adicionar Estratégia', id='btn-diario-add-estrategia', n_clicks=0, style=_estilo_btn_primario()),
-            html.Button('Cancelar Edição', id='btn-diario-cancelar-edicao-estrategia', n_clicks=0,
-                        style={**_estilo_btn_pequeno(), 'marginLeft': '8px', 'display': 'none'}),
-            html.Span(id='diario-estrategia-status', style={'marginLeft': '10px', 'fontSize': '12px', 'color': C['text2']}),
-            dcc.Store(id='store-diario-estrategia-editando', data=None),
-        ]), icone='tabler:plus', tom='positivo'),
-        _bloco_diario('Estratégias Cadastradas', html.Div(_tabela_estrategias(dt.listar_estrategias()),
-                                                             id='diario-tabela-estrategias'), icone='tabler:puzzle', tom='destaque'),
+        _bloco_diario('Estratégias Cadastradas', html.Div([
+            html.Button('Nova Estratégia', id='btn-diario-abrir-nova-estrategia', n_clicks=0,
+                        style={**_estilo_btn_primario(), 'marginBottom': '12px'}),
+            html.Div(_grid_cards_estrategias(dt.listar_estrategias()), id='diario-tabela-estrategias'),
+        ]), icone='tabler:puzzle', tom='destaque'),
     ])
 
     # Gerenciamento de Risco (Playbook, 2026-08-02; corrigido 2026-08-03) —
@@ -5544,49 +6071,114 @@ def _conteudo_discipline_score() -> html.Div:
     ])
 
 
+# Ordem canônica dos campos do Check-in do Dia. É a MESMA ordem dos
+# `Input(...)` de `auto_salvar_checkin` e dos `Output(...)` de
+# `recarregar_checkin_da_data` — e é o que permite comparar o estado da tela
+# com o "eco" do que acabou de ser carregado do disco (ver
+# `auto_salvar_checkin`). Manter as três em sincronia é o contrato desta
+# tela; por isso a lista existe, em vez de a ordem estar implícita em três
+# lugares diferentes.
+CAMPOS_CHECKIN_DIA = [
+    ('diario-checkin-sono', 'sono_qualidade'),
+    ('diario-checkin-cafe', 'cafe_qualidade'),
+    ('diario-checkin-agua', 'agua_qualidade'),
+    ('diario-checkin-exercicio', 'exercicio_qualidade'),
+    ('diario-checkin-alimentacao', 'alimentacao_qualidade'),
+    ('diario-checkin-hora-dormir', 'sono_hora_dormir'),
+    ('diario-checkin-hora-acordar', 'sono_hora_acordar'),
+    ('diario-checkin-autocuidado', 'autocuidado_minutos'),
+    ('diario-checkin-meditacao', 'meditacao_minutos'),
+    ('diario-checkin-obs', 'observacoes'),
+]
+
+# Os 5 primeiros são rating de 1-5 (widget de ícone, default 3 quando o dia
+# ainda não tem registro); os 2 seguintes de hora e o último de texto usam
+# '' pra caixa vazia; os 2 de minutos aceitam None.
+_PADRAO_CHECKIN = {
+    'sono_hora_dormir': '', 'sono_hora_acordar': '', 'observacoes': '',
+}
+
+
+def _valores_checkin_do_registro(registro: dict) -> list:
+    """Os valores de tela do check-in de um dia, na ordem canônica.
+
+    Fonte ÚNICA: alimenta tanto os widgets (na montagem) quanto o eco do
+    store. Se cada um calculasse o seu, um default divergente faria a
+    montagem parecer uma edição — e a tela gravaria sozinha um registro que
+    o usuário nunca tocou."""
+    registro = registro or {}
+
+    def _bruto(chave, padrao=None):
+        v = registro.get(chave)
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return padrao
+        return v
+
+    valores = []
+    for _id, chave in CAMPOS_CHECKIN_DIA:
+        if chave.endswith('_qualidade'):
+            valores.append(_num_estrela_ou_padrao(_bruto(chave)))
+        else:
+            valores.append(_bruto(chave, _PADRAO_CHECKIN.get(chave)))
+    return valores
+
+
 def _construir_diario_bem_estar() -> html.Div:
     campo = _campo_diario
     hoje = date.today().isoformat()
     checkin_hoje = dt.obter_checkin_dia(hoje) or {}
+    v_checkin = dict(zip([c for _, c in CAMPOS_CHECKIN_DIA],
+                          _valores_checkin_do_registro(checkin_hoje)))
     ultimo_roda = dt.obter_ultimo_registro_roda_vida()
     # Ver diario_app_98.py::_construir_diario98_bem_estar pro mesmo
     # raciocínio (radar inicial sincronizado com o valor-padrão dos
     # sliders, não em zero).
     valores_iniciais_roda = ultimo_roda or {area: 5 for area in dt.AREAS_RODA_VIDA}
 
-    def _valor(chave, padrao=None):
-        v = checkin_hoje.get(chave)
-        if v is None or (isinstance(v, float) and pd.isna(v)):
-            return padrao
-        return v
-
     return html.Div([
         _bloco_diario('Check-in do Dia', html.Div([
             dmc.DateInput(id='diario-checkin-data', label='Data', value=hoje,
                            valueFormat='DD/MM/YYYY', mb='sm', style={'width': '180px'}),
             html.Div([
-                campo('Qualidade do Sono', _icone_rating('diario-checkin-sono', 'sono', _num_estrela_ou_padrao(_valor('sono_qualidade')))),
-                campo('Qualidade do Café', _icone_rating('diario-checkin-cafe', 'cafe', _num_estrela_ou_padrao(_valor('cafe_qualidade')))),
-                campo('Água', _icone_rating('diario-checkin-agua', 'agua', _num_estrela_ou_padrao(_valor('agua_qualidade')))),
-                campo('Exercício Físico', _icone_rating('diario-checkin-exercicio', 'exercicio', _num_estrela_ou_padrao(_valor('exercicio_qualidade')))),
-                campo('Alimentação', _icone_rating('diario-checkin-alimentacao', 'alimentacao', _num_estrela_ou_padrao(_valor('alimentacao_qualidade')))),
+                campo('Qualidade do Sono', _icone_rating('diario-checkin-sono', 'sono', v_checkin['sono_qualidade'])),
+                campo('Qualidade do Café', _icone_rating('diario-checkin-cafe', 'cafe', v_checkin['cafe_qualidade'])),
+                campo('Água', _icone_rating('diario-checkin-agua', 'agua', v_checkin['agua_qualidade'])),
+                campo('Exercício Físico', _icone_rating('diario-checkin-exercicio', 'exercicio', v_checkin['exercicio_qualidade'])),
+                campo('Alimentação', _icone_rating('diario-checkin-alimentacao', 'alimentacao', v_checkin['alimentacao_qualidade'])),
             ], style={'display': 'grid', 'gridTemplateColumns': 'repeat(auto-fit, minmax(160px, 1fr))', 'gap': '6px 16px'}),
             html.Div([
                 dmc.TextInput(id='diario-checkin-hora-dormir', label='Dormiu (HH:MM)', placeholder='23:00',
-                               value=_valor('sono_hora_dormir', ''), style={'width': '100px'}),
+                               value=v_checkin['sono_hora_dormir'], style={'width': '100px'}),
                 dmc.TextInput(id='diario-checkin-hora-acordar', label='Acordou (HH:MM)', placeholder='07:00',
-                               value=_valor('sono_hora_acordar', ''), style={'width': '100px'}),
+                               value=v_checkin['sono_hora_acordar'], style={'width': '100px'}),
                 dmc.NumberInput(id='diario-checkin-autocuidado', label='Autocuidado (min)', hideControls=True,
-                                 min=0, value=_valor('autocuidado_minutos'), style={'width': '100px'}),
+                                 min=0, value=v_checkin['autocuidado_minutos'], style={'width': '100px'}),
                 dmc.NumberInput(id='diario-checkin-meditacao', label='Meditação (min)', hideControls=True,
-                                 min=0, value=_valor('meditacao_minutos'), style={'width': '100px'}),
+                                 min=0, value=v_checkin['meditacao_minutos'], style={'width': '100px'}),
             ], style={'display': 'flex', 'gap': '10px', 'flexWrap': 'wrap'}),
             dmc.Textarea(id='diario-checkin-obs', label='5 Motivos Para Agradecer + Obs.:',
-                          value=_valor('observacoes', ''), autosize=True, minRows=6, mt='sm',
+                          value=v_checkin['observacoes'], autosize=True, minRows=6, mt='sm',
                           spellCheck=False),
-            html.Button('Salvar Check-in do Dia', id='btn-diario-salvar-checkin', n_clicks=0,
-                        style={**_estilo_btn_primario(), 'marginTop': '8px'}),
-            html.Span(id='diario-checkin-status', style={'marginLeft': '10px', 'fontSize': '12px', 'color': C['text2']}),
+            # FASE 4.6 — o botão "Salvar Check-in do Dia" saiu daqui.
+            #
+            # A regra do sistema passou a ser a natureza do registro, não o
+            # gosto de quem escreveu a tela: registro que JÁ EXISTE (ou que
+            # é identificado por si só, como "o check-in do dia X") grava
+            # campo a campo; CRIAÇÃO de entidade nova continua com botão.
+            # O check-in é o segundo caso — a data identifica o registro,
+            # ele não precisa estar completo pra ser válido, e o campo de
+            # gratidão/observações é um texto longo, exatamente a classe
+            # que já se perdeu antes (nota apagada no Alt+Tab, 2026-08-03).
+            #
+            # O eco abaixo é o que torna isso seguro — ver
+            # `auto_salvar_checkin`.
+            dcc.Store(id='store-diario-checkin-eco',
+                      data={'data': hoje, 'valores': _valores_checkin_do_registro(checkin_hoje)}),
+            html.Div([
+                _texto_com_icone('tabler:device-floppy', 'Grava sozinho a cada campo preenchido.', tamanho=12),
+            ], style={'fontSize': '11px', 'color': C['text2'], 'marginTop': '10px',
+                       'display': 'flex', 'alignItems': 'center', 'gap': '4px'}),
+            html.Span(id='diario-checkin-status', style={'fontSize': '12px', 'color': C['text2']}),
         ]), icone='tabler:sun', tom='destaque'),
 
         _bloco_diario('Escala Hawkins (proxy, não calibrado)',
@@ -5775,12 +6367,46 @@ def _servir_imagem_diario(nome_arquivo):
     return flask.send_from_directory(cfg.PASTA_DIARIO_IMAGENS, nome_arquivo)
 
 
+# Mídia do Cadastro de Estratégias (2026-08-28) — rotas PRÓPRIAS, não
+# reaproveitam `/diario-imagens/` (presa ao naming de trade/posição acima).
+# `[a-z0-9_]+` no meio cobre qualquer slug gerado por `_slugificar`
+# (minúsculas, dígitos, underscore só — nunca ponto/barra), path traversal
+# continua impossível.
+_PADRAO_IMAGEM_ESTRATEGIA = re.compile(r'^estrategia_[a-z0-9_]+_ilus_\d{2}\.png$')
+_PADRAO_ANEXO_ESTRATEGIA = re.compile(
+    r'^estrategia_[a-z0-9_]+_anexo_\d{2}_[a-z0-9_]+\.(pdf|docx?|txt|md|png|jpe?g)$')
+
+
+@app.server.route('/estrategia-imagens/<path:nome_arquivo>')
+def _servir_imagem_estrategia(nome_arquivo):
+    if not _PADRAO_IMAGEM_ESTRATEGIA.match(nome_arquivo):
+        flask.abort(404)
+    return flask.send_from_directory(cfg.PASTA_ESTRATEGIA_IMAGENS, nome_arquivo)
+
+
+@app.server.route('/estrategia-anexos/<path:nome_arquivo>')
+def _servir_anexo_estrategia(nome_arquivo):
+    if not _PADRAO_ANEXO_ESTRATEGIA.match(nome_arquivo):
+        flask.abort(404)
+    # `as_attachment=False` — deixa o navegador abrir PDF/imagem inline
+    # quando souber (nova aba), e baixar quando não souber (doc/txt); ambos
+    # os casos vêm de um clique explícito do usuário no link, nunca automático.
+    return flask.send_from_directory(cfg.PASTA_ESTRATEGIA_ANEXOS, nome_arquivo)
+
+
 # dmc.MantineProvider precisa envolver a árvore inteira do app pra CSS
 # vars/contexto do React funcionarem (item F, Fase 2.6 — componentes DMC
 # usados dentro da aba Estatísticas, ver mais abaixo). `defaultColorScheme`
 # fica em 'light' por padrão — a troca real de tema já é 100% feita via CSS
 # vars (`C`/`assets/tema.js`); o DMC só precisa não brigar com isso (ver
 # `_bridge_tema_mantine` callback client-side logo abaixo do layout).
+# Cascas dos Drawers de Editar Operação e Novo Trade (2026-09-09, achado 06).
+# Ficam em variáveis de módulo porque o `app.layout` abaixo precisa REFERENCIAR
+# os objetos agora, mas o CONTEÚDO deles só pode ser construído no fim do
+# arquivo — ver `_pre_montar_conteudo_drawers()`.
+_DRAWER_EDITAR_TRADE = _drawer_editor('editar-trade', 'Editar Operação')
+_DRAWER_NOVO_TRADE = _drawer_editor('novo-trade', '+ Novo Trade', size='xl')
+
 app.layout = dmc.MantineProvider(id='mantine-provider-diario', defaultColorScheme='light',
                                  theme=dtok.tema_mantine(), children=html.Div([
 
@@ -5923,9 +6549,36 @@ app.layout = dmc.MantineProvider(id='mantine-provider-diario', defaultColorSchem
     # atributo `data-zoom-acao`, nunca pela estrutura do overlay em si —
     # seguro trocar a moldura ao redor).
     _drawer_editor('editar-pendencia', 'Editar Pendência'),
-    _drawer_editor('editar-trade', 'Editar Operação'),
-    _drawer_editor('novo-trade', '+ Novo Trade', size='xl'),
+    # Estes dois vêm de variáveis de módulo (2026-09-09, achado 06 da varredura)
+    # porque o conteúdo deles só pode ser montado no FIM do arquivo — ver
+    # `_pre_montar_conteudo_drawers()` lá embaixo pro porquê completo.
+    _DRAWER_EDITAR_TRADE,
+    _DRAWER_NOVO_TRADE,
     dcc.Store(id='store-novo-trade-aberto', data=False),
+    # Estratégias (2026-08-28, upgrade modelado no ebook "5 Estratégias") —
+    # mesma casca de drawer, um único form serve criar E editar (ver
+    # `_bloco_editar_estrategia`). `store-diario-estrategia-editando` guarda
+    # `None` (fechado) ou `{'id': id_ou_None}` (aberto — `id=None` = modo
+    # criar, `id=<int>` = modo editar), mesmo princípio de `store-trade-editar`.
+    _drawer_editor('editar-estrategia', 'Estratégia', conteudo_inicial=_bloco_editar_estrategia(None)),
+    dcc.Store(id='store-diario-estrategia-editando', data=None),
+    # Refresh do grid de cards (2026-08-28) — `gerenciar_estrategias` NÃO
+    # escreve mais direto em `diario-tabela-estrategias` (ver comentário
+    # longo lá): esse id só existe depois que `atualizar_estrategias` monta
+    # a seção pela 1ª vez (é um id LAZY, dentro do conteúdo que `montar_
+    # sub_aba_diario` cria vazio). Um Input em PADRÃO (`ALL`) misturado num
+    # callback com Output fixo pra um id lazy faz o dash-renderer revalidar
+    # o grafo inteiro a cada troca de seção e derrubar o roteamento do
+    # Diário (bug real, "clico em Estratégia e abre o histórico"). Este
+    # Store (sempre montado, nunca lazy) quebra esse acoplamento: `gerenciar_
+    # estrategias` só incrementa aqui, e `atualizar_grid_estrategias`
+    # (Input de id FIXO, sem padrão nenhum) é quem de fato escreve no grid
+    # — só dispara depois que o usuário já está na tela de Estratégias, ponto
+    # em que o id já existe de verdade.
+    dcc.Store(id='store-diario-estrategias-refresh', data=0),
+    # `store-diario-estrategias-pagina` (Store + Input) REMOVIDA em
+    # 2026-08-29 — paginação virou 100% client-side, ver comentário longo
+    # acima de `_ESTRATEGIAS_PAGINA_TAMANHO` em `_grid_cards_estrategias`.
     # Importar Extrato (2026-08-05) — mesma casca de drawer, conteúdo
     # próprio (`_construir_diario_importar_extrato`). `store-importar-
     # extrato-linhas` guarda o preview já parseado (lista de dicts, editável
@@ -5944,7 +6597,10 @@ app.layout = dmc.MantineProvider(id='mantine-provider-diario', defaultColorSchem
     # trade` de fato lê.
     dcc.Store(id='store-diario-checklist-estrategia-marcados', data=[]),
 
-    html.Div(id='diario-sub-aba-conteudo'),
+    # Pré-preenchido com a seção padrão (`_ABA_DIARIO_INICIAL='historico'`)
+    # de propósito — ver `prevent_initial_call=True` em `montar_sub_aba_
+    # diario` pro motivo (elimina o disparo de carregamento concorrente).
+    html.Div(_construir_diario_historico(), id='diario-sub-aba-conteudo'),
 ], style={
     'padding': '8px', 'fontFamily': FONTS['body'], 'background': C['bg'], 'color': C['text'],
     'minHeight': '100vh', 'boxSizing': 'border-box',
@@ -6008,16 +6664,31 @@ app.clientside_callback(
 _DIARIO_SUBABA_CONSTRUTORES = {
     'posicao': _construir_diario_em_andamento,
     'historico': _construir_diario_historico,
-    # `dcc.Loading` com a marca própria em vez do shell vazio cru — bug
-    # real 2026-08-15 (hard test): o shell nasce sem filhos e só o
-    # callback seguinte (`atualizar_estrategias`/`atualizar_contas_
-    # carteiras`) preenche, deixando a área de conteúdo em branco por
-    # 2-3s sem nenhum indicador visual (parecia travado).
-    'estrategias': lambda: dcc.Loading(
-        **ui.PROPS_CARREGAMENTO,
-        custom_spinner=_marca_mini_carregamento('media'),
-        children=html.Div(id='diario-estrategias-conteudo'),
-    ),
+    # 'estrategias' chama `_construir_diario_estrategias` DIRETO (2026-08-28,
+    # bug real: "clico em Estratégia e abre o histórico") — deixou de usar o
+    # padrão `dcc.Loading` + shell vazio + callback separado preenchendo
+    # depois (`atualizar_estrategias`, removido) que as outras 2 seções lazy
+    # abaixo ainda usam. Causa raiz, achada em 2 camadas:
+    # (1) o shell vazio deixava `diario-tabela-estrategias` inexistente até
+    #     `atualizar_estrategias` rodar — um callback com Input em padrão
+    #     (`{'type':'diario-estrategia-desativar','index':ALL}`) e Output
+    #     fixo pra esse id fazia o dash-renderer revalidar TODO o grafo a
+    #     cada troca de seção e derrubar o roteamento (`ReferenceError` em
+    #     silêncio). Corrigido com um Store de refresh (ver `store-diario-
+    #     estrategias-refresh` no layout) — `gerenciar_estrategias` não tem
+    #     mais Output fixo pra id lazy nenhum.
+    # (2) MESMO depois de corrigir (1), o conteúdo ainda "voltava" pro
+    #     Histórico: `montar_sub_aba_diario` (reconstrói o shell) e
+    #     `atualizar_estrategias` (preenche) reagiam ao MESMO Input
+    #     (`store-diario-sub-aba`), sem garantia de ORDEM entre as duas
+    #     respostas HTTP independentes — quando a reconstrução do shell
+    #     chegava DEPOIS do preenchimento, ela sobrescrevia o conteúdo já
+    #     certo com um placeholder vazio de novo. Único jeito confiável de
+    #     eliminar a corrida: uma callback SÓ, síncrona, mesmo padrão que
+    #     `historico`/`posicao`/`padroes` já usavam (nunca tiveram esse
+    #     problema por isso). Medido: `_construir_diario_estrategias()`
+    #     ~0,27s — rápido o bastante pra não precisar mais do spinner.
+    'estrategias': _construir_diario_estrategias,
     'padroes': _construir_diario_padroes,
     # Bem-Estar era o unico shell "lazy" que ficou sem indicador nenhum
     # (Fase 4.3, 2026-08-26): mesmo padrao de Estrategias/Contas acima —
@@ -6042,23 +6713,57 @@ _DIARIO_SUBABA_CONSTRUTORES = {
 @app.callback(
     Output('diario-sub-aba-conteudo', 'children'),
     Input('store-diario-sub-aba', 'data'),
+    # `store-diario-estrategias-refresh` (2026-09-09, achado 06 da varredura de
+    # performance) — herdado de `atualizar_grid_estrategias`, REMOVIDA. Aquela
+    # callback escrevia em `diario-tabela-estrategias.children`, que é um
+    # DESCENDENTE deste Output aqui. Aplicar resposta de callback num Output
+    # aninhado dentro de outro é exatamente a causa raiz já achada e escrita em
+    # `assets/estrategia_cards.js` (2026-08-29): corrompe a árvore do cliente
+    # com "React error #31: object with keys {props, type, namespace}" e joga a
+    # página de volta pro layout estático — o "vira Histórico sozinho". A
+    # paginação foi corrigida na época virando 100% client-side, mas ESTE
+    # caminho (salvar/desativar uma estratégia) continuou escrevendo no Output
+    # aninhado. Reconstruir a sub-aba inteira, que é Output de topo, mata as
+    # duas coisas de uma vez: o React #31 e o acoplamento entre abas que a
+    # `testes/auditoria_ids_callbacks.py` acusava.
+    Input('store-diario-estrategias-refresh', 'data'),
+    prevent_initial_call=True,
 )
-def montar_sub_aba_diario(sub_aba_ativa):
+def montar_sub_aba_diario(sub_aba_ativa, _refresh_estrategias):
     """Monta só a sub-aba ativa por vez — mesma razão de
-    `diario_app_98.py::montar_aba_diario98`."""
+    `diario_app_98.py::montar_aba_diario98`.
+
+    `prevent_initial_call=True` (2026-08-28, bug real: "clico em Estratégia
+    e abre o histórico") — sem isso, este callback dispara UMA VEZ sozinho
+    no carregamento da página (semântica padrão do Dash pra callback sem
+    `prevent_initial_call`), usando o valor ESTÁTICO de `store-diario-sub-
+    aba` na definição do layout (`_ABA_DIARIO_INICIAL='historico'`). Esse
+    disparo de carregamento fica pendente na fila do cliente e, se resolver
+    DEPOIS de uma troca de seção real (não há garantia de ordem entre duas
+    respostas HTTP independentes do mesmo callback), sobrescreve o
+    conteúdo certo com Histórico de novo — silencioso, sem erro nenhum,
+    só "a seção não muda". Confirmado ao vivo: monkey-patchando `fetch`,
+    uma troca pra 'estrategias' sempre gerava um 2º POST ~1,5s depois com
+    `value: 'historico'`, exatamente essa disparada de carregamento
+    atrasada. Eliminar o disparo inicial (`diario-sub-aba-conteudo` já
+    nasce preenchido com Histórico no `app.layout` estático, ver abaixo)
+    remove a corrida por completo — nunca há dois disparos concorrentes
+    pra decidir qual vence.
+
+    CAUSA RAIZ REAL do "abre o histórico" achada depois (2026-08-28, lendo
+    `dash_renderer.dev.js` — a build NÃO minificada que já vem instalada em
+    `site-packages/dash/dash-renderer/build/`, sem precisar de navegador
+    pra isso): o cliente do Dash limita a 12 callbacks/observers em
+    execução simultânea (`src/index.js`, função `observer`) — acima disso,
+    o excedente vira fila. Um grid com muitos ids em PADRÃO montados de
+    uma vez (cada card de estratégia usa 2: capa=editar, botão=desativar)
+    sobrecarrega essa fila o bastante pra fazer o cliente reverter `store-
+    diario-sub-aba` sozinho pro valor default pouco depois. Medido ao vivo:
+    20 cards (40 ids) quebra; 12 cards (24 ids) funciona — ver `_ESTRATEGIAS_
+    PAGINA_TAMANHO`, a correção real (paginar o grid, não um reforço de
+    valor via JS)."""
     construtor = _DIARIO_SUBABA_CONSTRUTORES.get(sub_aba_ativa, _construir_diario_historico)
     return construtor()
-
-
-@app.callback(
-    Output('diario-estrategias-conteudo', 'children'),
-    Input('store-diario-sub-aba', 'data'),
-    State('store-tema', 'data'),
-)
-def atualizar_estrategias(sub_aba_ativa, tema_atual):
-    if sub_aba_ativa != 'estrategias':
-        return no_update
-    return _construir_diario_estrategias(tema_atual or 'light')
 
 
 @app.callback(
@@ -6113,90 +6818,281 @@ def atualizar_detalhe_estrategia_grid(cell_clicked, row_data):
 
 
 @app.callback(
-    Output('diario-tabela-estrategias', 'children'),
-    Output('diario-estrategia-status', 'children'),
-    Output('diario-nova-estrategia-nome', 'value'),
-    Output('diario-nova-estrategia-desc', 'value'),
-    Output('diario-nova-estrategia-checklist', 'value'),
-    Output('diario-nova-estrategia-categoria', 'value'),
     Output('store-diario-estrategia-editando', 'data'),
-    Output('btn-diario-add-estrategia', 'children'),
-    Output('btn-diario-cancelar-edicao-estrategia', 'style'),
-    Output('diario-estrategia-editando-aviso', 'children'),
-    Input('btn-diario-add-estrategia', 'n_clicks'),
-    Input({'type': 'diario-estrategia-desativar', 'index': ALL}, 'n_clicks'),
-    Input({'type': 'diario-estrategia-editar', 'index': ALL}, 'n_clicks'),
-    Input('btn-diario-cancelar-edicao-estrategia', 'n_clicks'),
+    Input('btn-diario-abrir-nova-estrategia', 'n_clicks'),
+    prevent_initial_call=True,
+)
+def abrir_estrategia_nova(n_clicks):
+    if not n_clicks:
+        return no_update
+    return {'id': None}
+
+
+# `abrir_estrategia_editar` (callback Python, clique no card via id em
+# padrão) REMOVIDA em 2026-08-29 — ver `assets/estrategia_cards.js`: o
+# clique no card agora é resolvido 100% client-side (delegação de evento +
+# `data-estrategia-id`), nunca passa pelo grafo de callbacks do Dash. Era a
+# causa raiz do bug real "a página fica alternando entre Estratégias e o
+# Diário" ao paginar (trocar de página trocava o CONJUNTO de ids em padrão
+# montados, e essa troca — não a quantidade em si — derrubava `store-
+# diario-sub-aba` sozinho).
+
+
+@app.callback(
+    Output('store-diario-estrategia-editando', 'data', allow_duplicate=True),
+    Input('drawer-editar-estrategia', 'opened'),
+    prevent_initial_call=True,
+)
+def sincronizar_fechamento_estrategia(opened):
+    """Ver `sincronizar_fechamento_trade` pro mesmo raciocínio — fecha via
+    X/backdrop do próprio `dmc.Drawer`, sem precisar de um botão "Cancelar"
+    dedicado (o form antigo tinha um; o Drawer o torna redundante)."""
+    if opened:
+        return no_update
+    return None
+
+
+@app.callback(
+    Output('drawer-editar-estrategia', 'opened'),
+    Output('drawer-editar-estrategia-conteudo', 'children'),
+    Input('store-diario-estrategia-editando', 'data'),
+)
+def renderizar_drawer_estrategia(editando):
+    if not editando:
+        return False, no_update
+    return True, _bloco_editar_estrategia(editando.get('id'))
+
+
+@app.callback(
+    Output('store-diario-estrategias-refresh', 'data'),
+    Output('diario-estrategia-status', 'children'),
+    Output('store-diario-estrategia-editando', 'data', allow_duplicate=True),
+    Input({'type': 'btn-diario-add-estrategia', 'index': ALL}, 'n_clicks'),
+    Input({'type': 'btn-diario-desativar-estrategia', 'index': ALL}, 'n_clicks'),
     State('diario-nova-estrategia-nome', 'value'),
     State('diario-nova-estrategia-desc', 'value'),
     State('diario-nova-estrategia-checklist', 'value'),
     State('diario-nova-estrategia-categoria', 'value'),
+    State('diario-nova-estrategia-ativo-ideal', 'value'),
+    State('diario-nova-estrategia-janela-ideal', 'value'),
+    State('diario-nova-estrategia-regra-stop', 'value'),
+    State('diario-nova-estrategia-regra-alvo', 'value'),
+    State('diario-nova-estrategia-passo-a-passo', 'value'),
+    State('diario-nova-estrategia-quando-nao-operar', 'value'),
+    State('diario-nova-estrategia-erro-mais-comum', 'value'),
+    State('store-diario-estrategia-editando', 'data'),
+    State('store-diario-estrategias-refresh', 'data'),
+    prevent_initial_call=True,
+)
+def gerenciar_estrategias(n_add, n_desativar, nome, descricao, checklist_texto, categoria,
+                          ativo_ideal, janela_ideal, regra_stop, regra_alvo,
+                          passo_a_passo_texto, quando_nao_operar_texto, erro_mais_comum, editando, refresh_atual):
+    """Criar/editar/desativar — upgrade 2026-08-28 (drawer + campos
+    modelados no ebook "5 Estratégias"). `editando` vem de `store-diario-
+    estrategia-editando` (`{'id': None}` = criando, `{'id': <int>}` =
+    editando). Ao CRIAR, o drawer é mantido ABERTO trocando pro id recém-
+    criado (em vez de fechar) — assim o usuário já pode anexar ilustração/
+    arquivo na sequência, sem reabrir. Ao EDITAR, fecha (mesmo
+    comportamento do form antigo). Gerenciamento de Risco NÃO é referenciado
+    aqui (é definido por ATIVO, não por estratégia — ver
+    `gerenciar_gerenciamento_risco`).
+
+    NÃO escreve mais direto em `diario-tabela-estrategias` (bug real
+    2026-08-28, "clico em Estratégia e abre o histórico" — ver comentário
+    de `store-diario-estrategias-refresh` no layout) — só incrementa o
+    Store de refresh; `atualizar_grid_estrategias` é quem de fato
+    reconstrói o grid."""
+    ctx = callback_context
+    if not ctx.triggered:
+        return no_update, no_update, no_update
+    prop_curto = ctx.triggered[0]['prop_id'].rsplit('.', 1)[0]
+    proximo_refresh = (refresh_atual or 0) + 1
+
+    def _para_lista_texto(texto):
+        return [linha.strip() for linha in (texto or '').split('\n') if linha.strip()]
+
+    if not prop_curto.startswith('{'):
+        return no_update, no_update, no_update
+    id_componente = json.loads(prop_curto)
+
+    if id_componente['type'] == 'btn-diario-add-estrategia':
+        if not any(n_add or []):
+            return no_update, no_update, no_update
+        if not nome or not nome.strip():
+            return no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.'), no_update
+        checklist = _para_lista_texto(checklist_texto)
+        campos = dict(
+            nome=nome.strip(), descricao=descricao or '', checklist=checklist, categoria=categoria,
+            ativo_ideal=ativo_ideal or None, janela_ideal=janela_ideal or None,
+            regra_stop=regra_stop or None, regra_alvo=regra_alvo or None,
+            passo_a_passo=_para_lista_texto(passo_a_passo_texto),
+            quando_nao_operar=_para_lista_texto(quando_nao_operar_texto),
+            erro_mais_comum=erro_mais_comum or None,
+        )
+        editando_id = (editando or {}).get('id')
+        if editando_id:
+            dt.editar_estrategia(editando_id, **campos)
+            return (proximo_refresh, _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'), None)
+        novo_id = dt.criar_estrategia(**campos)
+        return (proximo_refresh, _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'), {'id': novo_id})
+
+    if id_componente['type'] == 'btn-diario-desativar-estrategia':
+        if not any(n_desativar or []):
+            return no_update, no_update, no_update
+        editando_id = (editando or {}).get('id')
+        if not editando_id:
+            return no_update, no_update, no_update
+        dt.desativar_estrategia(editando_id)
+        return proximo_refresh, _texto_com_icone('tabler:check', 'Estratégia desativada.'), None
+    return no_update, no_update, no_update
+
+
+# `atualizar_grid_estrategias` REMOVIDA em 2026-09-09 (achado 06 da varredura
+# de performance). Ela tinha `Output('diario-tabela-estrategias','children')` —
+# um DESCENDENTE do Output de `montar_sub_aba_diario`
+# (`diario-sub-aba-conteudo.children`). O comentário de
+# `_ESTRATEGIAS_PAGINA_TAMANHO` e o cabeçalho de `assets/estrategia_cards.js`
+# já tinham identificado, em 2026-08-29, que escrever num Output aninhado
+# dentro de outro corrompe a árvore do cliente ("React error #31") e joga a
+# página de volta pro layout estático — mas na época só a PAGINAÇÃO foi tirada
+# desse caminho (virou 100% client-side). Salvar/desativar uma estratégia
+# continuava passando por aqui.
+# Agora `store-diario-estrategias-refresh` é Input direto de
+# `montar_sub_aba_diario`, que tem Output de TOPO: a sub-aba inteira é
+# reconstruída (o grid nasce de `dt.listar_estrategias()` na montagem, então o
+# efeito visível é o mesmo) sem Output aninhado nenhum. Isso também zera o
+# acoplamento entre abas que `testes/auditoria_ids_callbacks.py` acusava.
+
+
+# `navegar_pagina_estrategias` (callback Python) REMOVIDA em 2026-08-29 —
+# a paginação agora é 100% client-side (`assets/estrategia_cards.js`),
+# mesmo motivo do clique no card (ver comentário longo perto de
+# `_ESTRATEGIAS_PAGINA_TAMANHO`): nem um botão com id em padrão ESTÁVEL
+# (index fixo) OU sem id nenhum escapava do bug — a causa real era o
+# PRÓPRIO OUTPUT do grid ser aninhado dentro do Output da sub-aba, não o
+# botão. Só remover o Output por completo resolveu.
+
+
+@app.callback(
+    Output('estrategia-galeria-ilustracoes', 'children'),
+    Output('diario-estrategia-status', 'children', allow_duplicate=True),
+    # Id em padrão (mesmo motivo do botão Salvar — ver comentário em
+    # `_bloco_editar_estrategia`): `estrategia-upload-ilustracao` só existe
+    # dentro do conteúdo dinâmico do Drawer.
+    Input({'type': 'estrategia-upload-ilustracao', 'index': ALL}, 'contents'),
     State('store-diario-estrategia-editando', 'data'),
     prevent_initial_call=True,
 )
-def gerenciar_estrategias(n_add, n_desativar, n_editar, n_cancelar, nome, descricao, checklist_texto,
-                          categoria, editando_id):
-    """Um único form ("Nova Estratégia") serve os 2 modos — criar e editar
-    (feedback 2026-07-20: "preciso de um botão pra editar a estratégia").
-    `store-diario-estrategia-editando` guarda o id em edição (None = modo
-    criar); clicar "Editar" popula o form + muda o botão pra "Salvar
-    Alterações"; "Cancelar Edição" e o próprio submit (quando `editando_id`
-    está setado) voltam ao modo criar. Gerenciamento de Risco NÃO é mais
-    referenciado aqui (correção do Jesué 2026-08-03: é definido por ATIVO,
-    não por estratégia — ver `gerenciar_gerenciamento_risco`)."""
+def enviar_ilustracao_estrategia(conteudo_lista, editando):
+    id_estrategia = (editando or {}).get('id')
+    conteudo = (conteudo_lista or [None])[0]
+    if not conteudo or not id_estrategia:
+        return no_update, no_update
+    try:
+        imagem_bytes = base64.b64decode(conteudo.split(',', 1)[1])
+    except Exception:
+        return no_update, _texto_com_icone('tabler:alert-triangle', 'Imagem inválida.')
+    df = dt.listar_estrategias(somente_ativas=False)
+    linha = df[df['id'] == id_estrategia]
+    if linha.empty:
+        return no_update, no_update
+    linha0 = linha.iloc[0]
+    imagens = _lista_segura(linha0['imagens_ilustracao'])
+    nome_arquivo = dt.salvar_imagem_ilustracao_estrategia(imagem_bytes, linha0['slug'], len(imagens) + 1)
+    imagens = imagens + [nome_arquivo]
+    dt.editar_estrategia(id_estrategia, imagens_ilustracao=imagens, imagem_capa=nome_arquivo)
+    return _galeria_ilustracoes_estrategia(imagens), _texto_com_icone('tabler:check', 'Ilustração anexada.')
+
+
+@app.callback(
+    Output('estrategia-galeria-ilustracoes', 'children', allow_duplicate=True),
+    Output('diario-estrategia-status', 'children', allow_duplicate=True),
+    Input({'type': 'estrategia-imagem-remover', 'nome': ALL}, 'n_clicks'),
+    State({'type': 'estrategia-imagem-remover', 'nome': ALL}, 'id'),
+    State('store-diario-estrategia-editando', 'data'),
+    prevent_initial_call=True,
+)
+def remover_ilustracao_estrategia(n_clicks_lista, ids, editando):
     ctx = callback_context
-    n_saidas = 10
-    if not ctx.triggered:
-        return (no_update,) * n_saidas
-    origem = ctx.triggered[0]['prop_id']
-    prop_curto = origem.rsplit('.', 1)[0]
-    estilo_cancelar_oculto = {**_estilo_btn_pequeno(), 'marginLeft': '8px', 'display': 'none'}
-    estilo_cancelar_visivel = {**_estilo_btn_pequeno(), 'marginLeft': '8px', 'display': 'inline-block',
-                                'color': C['gold'], 'borderColor': C['gold']}
+    id_estrategia = (editando or {}).get('id')
+    if not ctx.triggered or not any(n_clicks_lista or []) or not id_estrategia:
+        return no_update, no_update
+    prop_id = ctx.triggered[0]['prop_id'].rsplit('.', 1)[0]
+    nome = json.loads(prop_id)['nome']
+    if not dt.remover_imagem_ilustracao_estrategia(id_estrategia, nome):
+        return no_update, _texto_com_icone('tabler:alert-triangle', 'Não foi possível remover — tente de novo.')
+    df = dt.listar_estrategias(somente_ativas=False)
+    linha = df[df['id'] == id_estrategia]
+    imagens = _lista_segura(linha.iloc[0]['imagens_ilustracao']) if not linha.empty else []
+    return _galeria_ilustracoes_estrategia(imagens), _texto_com_icone('tabler:check', 'Ilustração removida.')
 
-    if prop_curto == 'btn-diario-cancelar-edicao-estrategia':
-        if not n_cancelar:
-            return (no_update,) * n_saidas
-        return (no_update, 'Edição cancelada.', '', '', '', None, None,
-                'Adicionar Estratégia', estilo_cancelar_oculto, None)
 
-    if prop_curto == 'btn-diario-add-estrategia':
-        if not nome or not nome.strip():
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.')) + (no_update,) * (n_saidas - 2)
-        checklist = [linha.strip() for linha in (checklist_texto or '').split('\n') if linha.strip()]
-        if editando_id:
-            dt.editar_estrategia(editando_id, nome=nome.strip(), descricao=descricao or '',
-                                  checklist=checklist, categoria=categoria)
-            return (_tabela_estrategias(dt.listar_estrategias()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
-                    '', '', '', None, None, 'Adicionar Estratégia', estilo_cancelar_oculto, None)
-        dt.criar_estrategia(nome, descricao or '', checklist, categoria=categoria)
-        return (_tabela_estrategias(dt.listar_estrategias()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
-                '', '', '', None, no_update, no_update, no_update, no_update)
+@app.callback(
+    Output('estrategia-lista-anexos', 'children'),
+    Output('diario-estrategia-status', 'children', allow_duplicate=True),
+    # Id em padrão (mesmo motivo do upload de ilustração acima).
+    Input({'type': 'estrategia-upload-anexo', 'index': ALL}, 'contents'),
+    State({'type': 'estrategia-upload-anexo', 'index': ALL}, 'filename'),
+    State('store-diario-estrategia-editando', 'data'),
+    prevent_initial_call=True,
+)
+def enviar_anexo_estrategia(conteudos_por_componente, nomes_por_componente, editando):
+    id_estrategia = (editando or {}).get('id')
+    conteudos = (conteudos_por_componente or [None])[0]
+    nomes_originais = (nomes_por_componente or [None])[0]
+    if not conteudos or not id_estrategia:
+        return no_update, no_update
+    # `multiple=True` — Dash entrega `contents`/`filename` como LISTAS
+    # quando mais de 1 arquivo é solto de uma vez; normaliza pro caso de 1
+    # arquivo só (que chega como valor único, não lista de 1).
+    lista_conteudos = conteudos if isinstance(conteudos, list) else [conteudos]
+    lista_nomes = nomes_originais if isinstance(nomes_originais, list) else [nomes_originais]
+    df = dt.listar_estrategias(somente_ativas=False)
+    linha = df[df['id'] == id_estrategia]
+    if linha.empty:
+        return no_update, no_update
+    linha0 = linha.iloc[0]
+    anexos = _lista_segura(linha0['anexos'])
+    slug = linha0['slug']
+    rejeitados = 0
+    for conteudo, nome_original in zip(lista_conteudos, lista_nomes):
+        try:
+            dados = base64.b64decode(conteudo.split(',', 1)[1])
+        except Exception:
+            rejeitados += 1
+            continue
+        nome_arquivo = dt.salvar_anexo_estrategia(dados, nome_original or 'arquivo', slug, len(anexos) + 1)
+        if nome_arquivo is None:
+            rejeitados += 1
+            continue
+        anexos = anexos + [nome_arquivo]
+    dt.editar_estrategia(id_estrategia, anexos=anexos)
+    status = (_texto_com_icone('tabler:alert-triangle', f'{rejeitados} arquivo(s) recusado(s) — extensão ou tamanho não permitido.')
+              if rejeitados else _texto_com_icone('tabler:check', 'Arquivo(s) anexado(s).'))
+    return _lista_anexos_estrategia(anexos), status
 
-    if prop_curto.startswith('{'):
-        id_componente = json.loads(prop_curto)
-        if id_componente['type'] == 'diario-estrategia-editar':
-            if not any(n_editar or []):
-                return (no_update,) * n_saidas
-            df = dt.listar_estrategias(somente_ativas=False)
-            linha = df[df['id'] == id_componente['index']]
-            if linha.empty:
-                return (no_update,) * n_saidas
-            linha0 = linha.iloc[0]
-            checklist_texto_novo = '\n'.join(_lista_segura(linha0['checklist']))
-            categoria_atual = linha0.get('categoria')
-            categoria_atual = None if pd.isna(categoria_atual) else str(categoria_atual)
-            aviso = html.Div(_texto_com_icone('tabler:pencil', f'Editando "{linha0["nome"]}" (ID {linha0["id"]}).', tamanho=12),
-                              style={'fontSize': '11px', 'color': C['gold'], 'marginBottom': '8px',
-                                     'display': 'flex', 'alignItems': 'center', 'gap': '4px'})
-            return (no_update, '', linha0['nome'], linha0['descricao'] or '', checklist_texto_novo,
-                    categoria_atual, int(linha0['id']), 'Salvar Alterações', estilo_cancelar_visivel, aviso)
-        if id_componente['type'] == 'diario-estrategia-desativar':
-            if not any(n_desativar or []):
-                return (no_update,) * n_saidas
-            dt.desativar_estrategia(id_componente['index'])
-            return (_tabela_estrategias(dt.listar_estrategias()), _texto_com_icone('tabler:check', 'Estratégia desativada.')) + (no_update,) * (n_saidas - 2)
-    return (no_update,) * n_saidas
+
+@app.callback(
+    Output('estrategia-lista-anexos', 'children', allow_duplicate=True),
+    Output('diario-estrategia-status', 'children', allow_duplicate=True),
+    Input({'type': 'estrategia-anexo-remover', 'nome': ALL}, 'n_clicks'),
+    State({'type': 'estrategia-anexo-remover', 'nome': ALL}, 'id'),
+    State('store-diario-estrategia-editando', 'data'),
+    prevent_initial_call=True,
+)
+def remover_anexo_estrategia_cb(n_clicks_lista, ids, editando):
+    ctx = callback_context
+    id_estrategia = (editando or {}).get('id')
+    if not ctx.triggered or not any(n_clicks_lista or []) or not id_estrategia:
+        return no_update, no_update
+    prop_id = ctx.triggered[0]['prop_id'].rsplit('.', 1)[0]
+    nome = json.loads(prop_id)['nome']
+    if not dt.remover_anexo_estrategia(id_estrategia, nome):
+        return no_update, _texto_com_icone('tabler:alert-triangle', 'Não foi possível remover — tente de novo.')
+    df = dt.listar_estrategias(somente_ativas=False)
+    linha = df[df['id'] == id_estrategia]
+    anexos = _lista_segura(linha.iloc[0]['anexos']) if not linha.empty else []
+    return _lista_anexos_estrategia(anexos), _texto_com_icone('tabler:check', 'Arquivo removido.')
 
 
 @app.callback(
@@ -6342,7 +7238,7 @@ def gerenciar_checklist_pretrade(n_add, n_editar, n_padrao, n_cancelar, nome, it
     if origem.startswith('btn-diario-add-checklist-pretrade'):
         itens = [linha.strip() for linha in (itens_texto or '').split('\n') if linha.strip()]
         if not nome or not nome.strip() or not itens:
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe nome e ao menos 1 item.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe nome e ao menos 1 item.')) + (no_update,) * (n_saidas - 2)
         _para_int = lambda v: int(v) if _num(v) is not None else None
         limite_por_ativo = {
             id_comp['index']: _para_int(valor)
@@ -6357,7 +7253,7 @@ def gerenciar_checklist_pretrade(n_add, n_editar, n_padrao, n_cancelar, nome, it
                 limite_trades_por_ativo=(limite_por_ativo or None),
                 meta_prejuizo_dia=_num(meta_prejuizo), meta_ganho_dia=_num(meta_ganho),
                 meta_prejuizo_semanal=_num(meta_prejuizo_sem), meta_ganho_semanal=_num(meta_ganho_sem))
-            return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizado.'),
+            return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _status_ok(f'"{nome.strip()}" atualizado.'),
                     '', '', [], cfg.DIARIO_LIMITE_TRADES_DIA, cfg.DIARIO_TRADES_DIA_CRITICO, cfg.DIARIO_LIMITE_STOPS_DIA,
                     [None] * n_ativos, None, None, None, None, None, 'Adicionar Checklist', estilo_cancelar_oculto, None)
         dt.criar_checklist_pretrade(nome, itens, padrao='padrao' in (padrao_marcado or []),
@@ -6365,7 +7261,7 @@ def gerenciar_checklist_pretrade(n_add, n_editar, n_padrao, n_cancelar, nome, it
                                      limite_stops_dia=_para_int(limite_stops), limite_trades_por_ativo=limite_por_ativo,
                                      meta_prejuizo_dia=_num(meta_prejuizo), meta_ganho_dia=_num(meta_ganho),
                                      meta_prejuizo_semanal=_num(meta_prejuizo_sem), meta_ganho_semanal=_num(meta_ganho_sem))
-        return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrado.'),
+        return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _status_ok(f'"{nome.strip()}" cadastrado.'),
                 '', '', []) + (no_update,) * (n_saidas - 5)
     prop_curto = origem.rsplit('.', 1)[0]
     if not prop_curto.startswith('{'):
@@ -6375,7 +7271,7 @@ def gerenciar_checklist_pretrade(n_add, n_editar, n_padrao, n_cancelar, nome, it
         if not any(n_padrao or []):
             return (no_update,) * n_saidas
         dt.definir_checklist_pretrade_padrao(id_componente['index'])
-        return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _texto_com_icone('tabler:check', 'Padrão atualizado.')) + \
+        return (_tabela_checklists_pretrade(dt.listar_checklists_pretrade()), _status_ok('Padrão atualizado.')) + \
                (no_update,) * (n_saidas - 2)
     if id_componente['type'] == 'diario-checklist-pretrade-editar':
         if not any(n_editar or []):
@@ -6465,17 +7361,17 @@ def gerenciar_gerenciamento_risco(n_add, n_editar, n_padrao, n_cancelar, nome, a
     if origem.startswith('btn-diario-add-gerenciamento-risco'):
         alvo_n, stop_n, be_n = _num(alvo), _num(stop), _num(be)
         if not nome or not nome.strip() or not ativo_mercado or alvo_n is None or stop_n is None:
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe nome, ativo, alvo e stop.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe nome, ativo, alvo e stop.')) + (no_update,) * (n_saidas - 2)
         if editando_id:
             dt.editar_gerenciamento_risco(editando_id, nome=nome.strip(), ativo_mercado=ativo_mercado,
                                            alvo_pontos=alvo_n, stop_pontos=stop_n, breakeven_pontos=be_n,
                                            regra_saida=saida or '', regra_conduta=conduta or '',
                                            justificativa=justificativa or '', padrao='padrao' in (padrao_marcado or []))
-            return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizado.'),
+            return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _status_ok(f'"{nome.strip()}" atualizado.'),
                     '', None, None, None, None, '', '', '', [], None, 'Adicionar Gerenciamento', estilo_cancelar_oculto, None)
         dt.criar_gerenciamento_risco(nome, ativo_mercado, alvo_n, stop_n, be_n, saida or '', conduta or '',
                                       justificativa or '', padrao='padrao' in (padrao_marcado or []))
-        return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrado.'),
+        return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _status_ok(f'"{nome.strip()}" cadastrado.'),
                 '', None, None, None, None, '', '', '', [], no_update, no_update, no_update, no_update)
     prop_curto = origem.rsplit('.', 1)[0]
     if not prop_curto.startswith('{'):
@@ -6485,7 +7381,7 @@ def gerenciar_gerenciamento_risco(n_add, n_editar, n_padrao, n_cancelar, nome, a
         if not any(n_padrao or []):
             return (no_update,) * n_saidas
         dt.definir_gerenciamento_risco_padrao(id_componente['index'])
-        return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _texto_com_icone('tabler:check', 'Padrão atualizado.')) + \
+        return (_tabela_gerenciamento_risco(dt.listar_gerenciamentos_risco()), _status_ok('Padrão atualizado.')) + \
                (no_update,) * (n_saidas - 2)
     if id_componente['type'] == 'diario-gerenciamento-risco-editar':
         if not any(n_editar or []):
@@ -6544,13 +7440,13 @@ def gerenciar_tags(n_add, n_editar, n_cancelar, nome, tipo, editando_id):
 
     if origem.startswith('btn-diario-add-tag.'):
         if not nome or not nome.strip():
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe um nome.')) + (no_update,) * (n_saidas - 2)
         if editando_id:
             dt.editar_tag_setup_erro(editando_id, nome=nome.strip(), tipo=tipo or 'ambos')
-            return (_tabela_tags(dt.listar_tags_setup_erro()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
+            return (_tabela_tags(dt.listar_tags_setup_erro()), _status_ok(f'"{nome.strip()}" atualizada.'),
                     '', 'ambos', None, 'Adicionar Tag', estilo_cancelar_oculto, None)
         dt.criar_tag_setup_erro(nome, tipo or 'ambos')
-        return (_tabela_tags(dt.listar_tags_setup_erro()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
+        return (_tabela_tags(dt.listar_tags_setup_erro()), _status_ok(f'"{nome.strip()}" cadastrada.'),
                 '', 'ambos') + (no_update,) * (n_saidas - 4)
     if not any(n_editar or []):
         return (no_update,) * n_saidas
@@ -6598,13 +7494,13 @@ def gerenciar_tags_emocionais(n_add, n_editar, n_cancelar, nome, editando_id):
 
     if origem.startswith('btn-diario-add-tag-emocional'):
         if not nome or not nome.strip():
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe um nome.')) + (no_update,) * (n_saidas - 2)
         if editando_id:
             dt.editar_tag_emocional(editando_id, nome=nome.strip())
-            return (_tabela_tags_emocionais(dt.listar_tags_emocionais()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
+            return (_tabela_tags_emocionais(dt.listar_tags_emocionais()), _status_ok(f'"{nome.strip()}" atualizada.'),
                     '', None, 'Adicionar Tag', estilo_cancelar_oculto, None)
         dt.criar_tag_emocional(nome)
-        return (_tabela_tags_emocionais(dt.listar_tags_emocionais()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
+        return (_tabela_tags_emocionais(dt.listar_tags_emocionais()), _status_ok(f'"{nome.strip()}" cadastrada.'),
                 '') + (no_update,) * (n_saidas - 3)
     if not any(n_editar or []):
         return (no_update,) * n_saidas
@@ -6676,16 +7572,16 @@ def gerenciar_sessoes(n_add, n_editar, n_cancelar, nome, inicio, fim, ativos, ed
 
     if origem.startswith('btn-diario-add-sessao.'):
         if not nome or not nome.strip():
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe um nome.')) + (no_update,) * (n_saidas - 2)
         erro = _validar_horario(inicio) or _validar_horario(fim)
         if erro:
-            return (no_update, _texto_com_icone('tabler:alert-triangle', erro)) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta(erro)) + (no_update,) * (n_saidas - 2)
         if editando_id:
             dt.editar_sessao(editando_id, nome=nome.strip(), hora_inicio=inicio.strip(), hora_fim=fim.strip(), ativos=ativos or [])
-            return (_tabela_sessoes(dt.listar_sessoes()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
+            return (_tabela_sessoes(dt.listar_sessoes()), _status_ok(f'"{nome.strip()}" atualizada.'),
                     '', '', '', [], None, 'Adicionar Sessão', estilo_cancelar_oculto, None)
         dt.criar_sessao(nome, inicio.strip(), fim.strip(), ativos=ativos or [])
-        return (_tabela_sessoes(dt.listar_sessoes()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
+        return (_tabela_sessoes(dt.listar_sessoes()), _status_ok(f'"{nome.strip()}" cadastrada.'),
                 '', '', '', []) + (no_update,) * (n_saidas - 6)
     if not any(n_editar or []):
         return (no_update,) * n_saidas
@@ -6742,16 +7638,16 @@ def gerenciar_janelas(n_add, n_editar, n_cancelar, nome, inicio, fim, ativos, ed
 
     if origem.startswith('btn-diario-add-janela.'):
         if not nome or not nome.strip():
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe um nome.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe um nome.')) + (no_update,) * (n_saidas - 2)
         erro = _validar_horario(inicio) or _validar_horario(fim)
         if erro:
-            return (no_update, _texto_com_icone('tabler:alert-triangle', erro)) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta(erro)) + (no_update,) * (n_saidas - 2)
         if editando_id:
             dt.editar_janela(editando_id, nome=nome.strip(), hora_inicio=inicio.strip(), hora_fim=fim.strip(), ativos=ativos or [])
-            return (_tabela_janelas(dt.listar_janelas()), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
+            return (_tabela_janelas(dt.listar_janelas()), _status_ok(f'"{nome.strip()}" atualizada.'),
                     '', '', '', [], None, 'Adicionar Janela', estilo_cancelar_oculto, None)
         dt.criar_janela(nome, inicio.strip(), fim.strip(), ativos=ativos or [])
-        return (_tabela_janelas(dt.listar_janelas()), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
+        return (_tabela_janelas(dt.listar_janelas()), _status_ok(f'"{nome.strip()}" cadastrada.'),
                 '', '', '', []) + (no_update,) * (n_saidas - 6)
     if not any(n_editar or []):
         return (no_update,) * n_saidas
@@ -6864,10 +7760,10 @@ def gerenciar_ativos(n_add, n_editar, n_desativar, n_cancelar, nome_broker, nome
                     msg = f'"{campos["nome_exibicao"]}" aprovado — {n_recalculados} trade(s) recalculado(s).'
                 else:
                     msg = f'"{campos["nome_exibicao"]}" aprovado.'
-            return (_tabela_atual(), _texto_com_icone('tabler:check', msg),
+            return (_tabela_atual(), _status_ok(msg),
                     '', '', None, None, None, '', '', [], None, 'Adicionar Ativo', estilo_cancelar_oculto, None)
         contas_ativos.criar_ativo(**campos)
-        return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{campos["nome_exibicao"]}" cadastrado.'),
+        return (_tabela_atual(), _status_ok(f'"{campos["nome_exibicao"]}" cadastrado.'),
                 '', '', None, None, None, '', '', []) + (no_update,) * (n_saidas - 10)
 
     prop_curto = origem.rsplit('.', 1)[0]
@@ -6878,7 +7774,7 @@ def gerenciar_ativos(n_add, n_editar, n_desativar, n_cancelar, nome_broker, nome
         if not any(n_desativar or []):
             return (no_update,) * n_saidas
         contas_ativos.desativar_ativo(id_componente['index'])
-        return (_tabela_atual(), _texto_com_icone('tabler:check', 'Ativo desativado.')) + (no_update,) * (n_saidas - 2)
+        return (_tabela_atual(), _status_ok('Ativo desativado.')) + (no_update,) * (n_saidas - 2)
     if id_componente['type'] == 'diario-ativo-editar':
         if not any(n_editar or []):
             return (no_update,) * n_saidas
@@ -7012,13 +7908,13 @@ def gerenciar_contas(n_add, n_editar, n_cancelar, nome, corretora, tipo, execuca
             existente.update(regras_novas)
             campos['regras_prop_firm'] = existente or None
             contas_ativos.editar_conta(editando_id, **campos)
-            return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{campos["nome_exibicao"]}" atualizada.'),
+            return (_tabela_atual(), _status_ok(f'"{campos["nome_exibicao"]}" atualizada.'),
                     '', '', None, None, '', '', None, None, None, None, None, None,
                     'Adicionar Conta', estilo_cancelar_oculto, None)
         novo_id = contas_ativos.criar_conta(**campos)
         if novo_id and regras_novas:
             contas_ativos.editar_conta(novo_id, regras_prop_firm=regras_novas)
-        return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{campos["nome_exibicao"]}" cadastrada.'),
+        return (_tabela_atual(), _status_ok(f'"{campos["nome_exibicao"]}" cadastrada.'),
                 '', '', None, None, '', '', None, None, None, None, None) + (no_update,) * (n_saidas - 13)
 
     if not any(n_editar or []):
@@ -7163,17 +8059,17 @@ def gerenciar_carteiras(n_add, n_editar, n_cancelar, nome, conta_id, ativos, rr_
 
     if origem.startswith('btn-diario-add-carteira.'):
         if not nome or not nome.strip() or not conta_id:
-            return (no_update, _texto_com_icone('tabler:alert-triangle', 'Informe nome e conta.')) + (no_update,) * (n_saidas - 2)
+            return (no_update, _status_alerta('Informe nome e conta.')) + (no_update,) * (n_saidas - 2)
         campos_extra = dict(risco_retorno_minimo=_num(rr_minimo), moeda=(moeda or None),
                              saldo_inicial=_num(saldo_inicial), meta_lucro=_num(meta_lucro))
         if editando_id:
             contas_ativos.editar_carteira(editando_id, nome_exibicao=nome.strip(),
                                            conta_id=_id_int(conta_id),
                                            ativos=ativos or [], **campos_extra)
-            return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{nome.strip()}" atualizada.'),
+            return (_tabela_atual(), _status_ok(f'"{nome.strip()}" atualizada.'),
                     '', None, [], None, None, None, None, None, 'Adicionar Carteira', estilo_cancelar_oculto, None)
         contas_ativos.criar_carteira(nome.strip(), _id_int(conta_id), ativos=ativos or [], **campos_extra)
-        return (_tabela_atual(), _texto_com_icone('tabler:check', f'"{nome.strip()}" cadastrada.'),
+        return (_tabela_atual(), _status_ok(f'"{nome.strip()}" cadastrada.'),
                 '', None, [], None, None, None, None) + (no_update,) * (n_saidas - 9)
 
     if not any(n_editar or []):
@@ -7563,7 +8459,7 @@ def salvar_novo_trade(n_clicks, data_op, hora_op, ativo, janela, estrategia_tags
                        tags_emocionais, sentimento_mercado, upload_contents, imagem_colada,
                        checklist_estrategia_marcados, id_gerenciamento_risco):
     if not data_op or not ativo:
-        return _texto_com_icone('tabler:alert-triangle', 'Preencha ao menos Data e Ativo.'), no_update
+        return _status_alerta('Preencha ao menos Data e Ativo.'), no_update
 
     alvo, stop, preco_entrada, preco_saida, resultado, saldo, nivel_sr = (
         _num(alvo), _num(stop), _num(preco_entrada), _num(preco_saida),
@@ -7639,7 +8535,7 @@ def salvar_novo_trade(n_clicks, data_op, hora_op, ativo, janela, estrategia_tags
     # de colar depois de consumido, senão um print colado uma vez fica
     # preso ali e reanexa sozinho no PRÓXIMO trade salvo (Novo Trade ou
     # Editar), mesmo sem colar nada de novo.
-    return _texto_com_icone('tabler:check', f'Operação #{id_trade} salva.'), None
+    return _status_ok(f'Operação #{id_trade} salva.'), None
 
 
 @app.callback(
@@ -7687,40 +8583,6 @@ def limpar_form_diario(n_clicks):
             3, 3, 3, 3, 3, 3,
             _campo_tag_widget('diario-tags-emocionais', _opcoes_tags_emocionais(), []),
             50, None, None)
-
-
-def _indicador_resumo_historico(df: pd.DataFrame) -> html.Div:
-    """Indicador do recorte filtrado, ao lado do título "Diário de Trade"
-    (2026-08-01, referência TradeZella: a contagem de trades fica junto
-    do título do Trade View, não escondida). 3 pílulas — nº de operações,
-    saldo líquido (colorido), taxa de acerto — recalculadas a cada troca
-    de filtro, nunca a base inteira."""
-    n = len(df)
-    if n == 0:
-        return ui.estado_vazio(
-            'tabler:filter-off', 'Nenhuma operação neste filtro',
-            'Amplie o período ou limpe o filtro de carteira/ativo pra ver seus trades.',
-            compacto=True)
-    saldo = pd.to_numeric(df['saldo_operacao_reais'], errors='coerce')
-    saldo_total = float(saldo.sum(skipna=True))
-    wins = int((saldo > 0).sum())
-    taxa_acerto = (wins / n * 100) if n else 0.0
-    tom_saldo = 'positivo' if saldo_total > 0 else ('negativo' if saldo_total < 0 else 'neutro')
-
-    # 2026-08-27: eram 3 `dmc.Badge` de 12px em cinza — a mesma densidade
-    # visual de uma legenda. Sao os 3 numeros que respondem "como foi o
-    # periodo que estou olhando", e estavam com menos peso na tela que o
-    # rotulo de um campo de filtro. Viraram KPIs de verdade, com a MESMA
-    # hierarquia do topo do Dashboard (sobrancelha + numero heroi), pros
-    # dois processos finalmente lerem como o mesmo produto.
-    return ui.subtiles([
-        {'rotulo': 'Operações', 'valor': str(n), 'tom': 'neutro'},
-        {'rotulo': 'Saldo do filtro',
-         'valor': f'R$ {saldo_total:+,.2f}', 'tom': tom_saldo},
-        {'rotulo': 'Taxa de acerto', 'valor': f'{taxa_acerto:.0f}%',
-         'tom': 'positivo' if taxa_acerto >= 50 else 'negativo',
-         'legenda': f'{wins} de {n}'},
-    ])
 
 
 @app.callback(
@@ -7772,34 +8634,6 @@ def atualizar_opcoes_ativo_historico_por_carteira(carteira_id):
     return _opcoes_diario(ativos), []
 
 
-def _filtrar_trades_historico(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
-                               filtro_cal, mostrar_simulados) -> tuple[pd.DataFrame, list | None, str | None, str | None]:
-    """Resolve os filtros compartilhados do Histórico (Carteira -> lista de
-    ativos, calendário sobrepõe o intervalo manual) e devolve o DataFrame já
-    filtrado. Extraído de dentro de `atualizar_historico` (2026-08-15, ver
-    hard test de performance) — `atualizar_evolucao_periodo` também precisa
-    disso, e antes só conseguia rodar DEPOIS de `atualizar_historico` já ter
-    ido e voltado do servidor (via `store-diario-linhas-filtradas`), um
-    segundo hop de rede sequencial só pra reaproveitar um cálculo que hoje é
-    barato (cache de `listar_ativos`/`listar_estrategias` aplicado no mesmo
-    hard test). Com os dois callbacks chamando este helper com os MESMOS
-    Inputs como gatilho direto, eles disparam em PARALELO — o preço é
-    computar o filtro 2x por troca em vez de 1x, aceitável porque cada
-    cálculo já ficou rápido; o ganho é cortar o hop sequencial inteiro."""
-    data_ini_efetivo = filtro_cal or data_ini
-    data_fim_efetivo = filtro_cal or data_fim
-    ativos = ativos or None
-    if ativos is None and carteira_id is not None:
-        df_carteira = contas_ativos.listar_carteiras()
-        linha_carteira = df_carteira[df_carteira['id'] == int(carteira_id)]
-        if not linha_carteira.empty:
-            ativos = list(linha_carteira.iloc[0]['ativos']) or None
-    df = dt.listar_trades(ativos=ativos, janela=janela, estrategia_tag=estrategia,
-                           data_ini=data_ini_efetivo, data_fim=data_fim_efetivo,
-                           is_simulated=bool(mostrar_simulados))
-    return df, ativos, data_ini_efetivo, data_fim_efetivo
-
-
 @app.callback(
     Output('grid-historico', 'rowData'),
     Output('diario-hist-pendencias', 'children'),
@@ -7815,6 +8649,7 @@ def _filtrar_trades_historico(carteira_id, ativos, janela, estrategia, data_ini,
     Input('diario-hist-filtro-data-calendario', 'data'),
     Input('diario-hist-simulados', 'checked'),
     Input('store-diario-refresh', 'data'),
+    prevent_initial_call=True,
 )
 def atualizar_historico(carteira_id, ativos, janela, estrategia, data_ini, data_fim, filtro_cal,
                          mostrar_simulados, _refresh):
@@ -7837,36 +8672,36 @@ def atualizar_historico(carteira_id, ativos, janela, estrategia, data_ini, data_
     jogo quando `diario-hist-ativo` está vazio — mesma regra de
     `dashboard.atualizar_periodo_estatisticas`: usa os ativos da Carteira
     selecionada em vez do catálogo inteiro; se o usuário já escolheu
-    ativos específicos, a Carteira só restringiu as OPÇÕES dele antes."""
-    df, ativos, data_ini_efetivo, data_fim_efetivo = _filtrar_trades_historico(
-        carteira_id, ativos, janela, estrategia, data_ini, data_fim, filtro_cal, mostrar_simulados)
+    ativos específicos, a Carteira só restringiu as OPÇÕES dele antes.
 
-    # Pendências (fechamentos ao vivo + descobertas históricas, ver
-    # dt.listar_pendencias_historico) — mesmos filtros de ativo/data do
-    # Histórico, JANELA/ESTRATÉGIA não se aplicam (não existem pra uma
-    # execução ainda não preenchida).
-    pendencias = dt.listar_pendencias_historico()
-    if not pendencias.empty:
-        if ativos:
-            pendencias = pendencias[pendencias['ativo'].isin(ativos)]
-        if data_ini_efetivo:
-            pendencias = pendencias[pendencias['data'].astype(str) >= str(data_ini_efetivo)]
-        if data_fim_efetivo:
-            pendencias = pendencias[pendencias['data'].astype(str) <= str(data_fim_efetivo)]
-
-    partes_banner = []
-    if filtro_cal:
-        partes_banner.append(html.Span(f'Filtrando pelo dia {filtro_cal} (clique no calendário). ',
-                                        style={'fontSize': '12px', 'color': C['text2']}))
-        partes_banner.append(html.Button('Limpar', id='btn-diario-hist-limpar-filtro-cal', n_clicks=0, style={
-            'background': 'transparent', 'color': C['text2'], 'border': f'1px solid {C["border"]}',
-            'borderRadius': '4px', 'padding': '2px 10px', 'cursor': 'pointer', 'fontSize': '11px',
-        }))
-    banner = html.Div(partes_banner, style={'display': 'flex', 'alignItems': 'center', 'gap': '8px',
-                                            'flexWrap': 'wrap'}) if partes_banner else ''
-
-    linhas = _linhas_grid_historico(df)
-    return linhas, _bloco_pendencias_historico(pendencias), banner, linhas, _indicador_resumo_historico(df)
+    `prevent_initial_call=True` (2026-08-29, bug real: "clico em
+    Estratégia/pagino e abre o histórico", raiz nº3 — as duas primeiras
+    tentativas de causa raiz, ids em padrão da paginação e "Output
+    aninhado", foram REFUTADAS por teste direto; até rodando o `git HEAD`,
+    sem NENHUMA mudança de sessão, isolado numa porta separada, o bug
+    reproduziu). Causa real: Histórico é a ÚNICA sub-aba pré-renderizada
+    estática no `app.layout` — esta callback e `atualizar_evolucao_
+    periodo`, sem `prevent_initial_call`, disparavam SOZINHAS em todo
+    carregamento de página (semântica padrão do Dash). Se o usuário troca
+    de sub-aba antes desse disparo automático resolver, a resposta
+    atrasada mira em ids que já não existem na árvore (a sub-aba trocou) —
+    e o cliente do Dash, ao tentar aplicá-la, lança "React error #31:
+    object with keys {props, type, namespace}" e reverte a página INTEIRA
+    pro layout estático (por isso "vira Histórico" de novo, mesmo clicando
+    em Estratégias/Posição/qualquer outra). Confirmado lendo a resposta de
+    rede real (`fetch` monkey-patchado) e validando estruturalmente o JSON
+    de cada resposta — o servidor sempre manda dado correto, o bug é 100%
+    do lado do cliente. Eliminar o disparo automático (substituído por
+    `_construir_diario_historico` chamando esta função direto, com os
+    MESMOS filtros padrão, ao montar o shell estático — ver lá) fecha a
+    corrida por completo: nunca mais há um 2º disparo pendente que possa
+    chegar atrasado. Corpo de verdade mora em `_computar_bloco_historico`
+    (perto de `_filtrar_trades_historico`) — extraído pra lá porque
+    `_construir_diario_historico` (definida ANTES desta callback no
+    arquivo) precisa chamá-lo síncrono pro preenchimento inicial, e um nome
+    só pode ser usado depois de definido em Python."""
+    return _computar_bloco_historico(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
+                                      filtro_cal, mostrar_simulados)
 
 
 @app.callback(
@@ -7884,6 +8719,7 @@ def atualizar_historico(carteira_id, ativos, janela, estrategia, data_ini, data_
     Input('diario-hist-simulados', 'checked'),
     Input('store-diario-refresh', 'data'),
     State('store-tema', 'data'),
+    prevent_initial_call=True,
 )
 def atualizar_evolucao_periodo(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
                                 filtro_cal, mostrar_simulados, _refresh, tema_atual):
@@ -7900,23 +8736,18 @@ def atualizar_evolucao_periodo(carteira_id, ativos, janela, estrategia, data_ini
     cada um paga seu próprio cálculo (barato, já cacheado) em vez de um
     esperar o outro pela rede. `store-diario-linhas-filtradas` continua
     sendo escrito por `atualizar_historico` normalmente — Galeria/Day View
-    continuam lendo de lá, só este callback parou de depender dele."""
-    df, *_ = _filtrar_trades_historico(
-        carteira_id, ativos, janela, estrategia, data_ini, data_fim, filtro_cal, mostrar_simulados)
-    linhas = _linhas_grid_historico(df)
-    tema_atual = tema_atual or 'light'
-    if not linhas:
-        vazio = html.Div('Nenhuma operação no período filtrado.', style={
-            'padding': '12px', 'color': C['text2'], 'fontSize': '12px'})
-        return (vazio, vazio, _bloco_melhor_pior_trade(None, None),
-                _bloco_expectativa_risco_retorno(None, None, tema_atual))
-    melhor, pior = _melhor_pior_trade_de_linhas(linhas)
-    top5_ganhos, top5_perdas = _top_n_trades_de_linhas(linhas, n=5)
-    taxa_acerto, payoff = _taxa_acerto_payoff_de_linhas(linhas)
-    return (_bloco_evolucao_periodo(linhas, tema_atual),
-            _bloco_pontuacao_por_ativo(_pontuacao_por_ativo_de_linhas(linhas)),
-            _bloco_melhor_pior_trade(melhor, pior, top5_ganhos, top5_perdas),
-            _bloco_expectativa_risco_retorno(taxa_acerto, payoff, tema_atual))
+    continuam lendo de lá, só este callback parou de depender dele.
+
+    `prevent_initial_call=True` (2026-08-29) — mesma corrida documentada em
+    `atualizar_historico` (ver lá pro relato completo): sem isso, esta
+    callback também disparava sozinha em todo carregamento e sua resposta
+    atrasada podia colidir com uma troca de sub-aba rápida, corrompendo a
+    árvore do cliente do Dash. Corpo de verdade mora em
+    `_computar_bloco_evolucao_periodo` (mesmo motivo de `atualizar_
+    historico` — precisa existir ANTES de `_construir_diario_historico`
+    no arquivo)."""
+    return _computar_bloco_evolucao_periodo(carteira_id, ativos, janela, estrategia, data_ini, data_fim,
+                                             filtro_cal, mostrar_simulados, tema_atual)
 
 
 @app.callback(
@@ -8042,17 +8873,23 @@ def atualizar_detalhe_historico_grid(cell_clicked, row_data):
 def abrir_detalhe_destaque_trade(n_clicks_lista):
     """Clique no card "Melhor Trade"/"Pior Trade" (2026-08-06) — abre o
     MESMO Drawer que Grade/Galeria/Dia usam, mesmo padrão de
-    `atualizar_detalhe_historico_grid`. `id_trade` vem direto do `index`
-    do id composto (montado com o valor real em `_card_destaque_trade`,
-    não precisa de lookup em nenhum State)."""
+    `atualizar_detalhe_historico_grid`. `id_trade` vem do `index` do id
+    composto (montado em `_card_destaque_trade`), não precisa de lookup em
+    nenhum State.
+
+    `index` no formato "papel:id_trade" desde 2026-08-29 (ver comentário em
+    `_card_destaque_trade`) — o papel garante um id em padrão único mesmo
+    quando Melhor e Pior são o MESMO trade (só 1 trade no período); só a
+    parte depois do ':' importa aqui."""
     ctx = callback_context
     if not ctx.triggered or not any(n_clicks_lista or []):
         return no_update, no_update
     prop_id = ctx.triggered[0]['prop_id'].rsplit('.', 1)[0]
     componente_id = json.loads(prop_id)
-    id_trade = componente_id['index']
-    if id_trade is None:
+    indice = componente_id['index']
+    if indice is None:
         return no_update, no_update
+    id_trade = int(str(indice).rsplit(':', 1)[-1])
     return True, _conteudo_detalhe_trade(id_trade)
 
 
@@ -8779,39 +9616,87 @@ def atualizar_bem_estar(sub_aba_ativa):
 
 
 @app.callback(
+    [Output(id_campo, 'value', allow_duplicate=True) for id_campo, _ in CAMPOS_CHECKIN_DIA],
+    Output('store-diario-checkin-eco', 'data'),
+    Output('diario-checkin-status', 'children', allow_duplicate=True),
+    Output('diario-gauge-hawkins', 'children', allow_duplicate=True),
+    Input('diario-checkin-data', 'value'),
+    prevent_initial_call=True,
+)
+def recarregar_checkin_da_data(data_str):
+    """Trocar a data recarrega os campos daquele dia.
+
+    BUG REAL LATENTE, corrigido aqui (2026-08-29): o formulário sempre foi
+    montado com os valores de HOJE, e nada reagia à troca de data. Escolher
+    um dia passado e salvar gravava os valores de hoje POR CIMA daquele dia
+    — e `salvar_checkin_dia` sobrescreve toda chave presente em `campos`,
+    que são as 10. Com botão isso exigia um clique distraído; com o
+    auto-save da Fase 4.6 passaria a acontecer sozinho. Ou seja: o
+    auto-save só é seguro DEPOIS desta callback existir, não antes.
+
+    O eco gravado aqui é o retrato do que acabou de sair do disco — é o que
+    `auto_salvar_checkin` usa pra saber que não houve edição nenhuma."""
+    if not data_str:
+        return (no_update,) * (len(CAMPOS_CHECKIN_DIA) + 3)
+    registro = dt.obter_checkin_dia(data_str) or {}
+    valores = _valores_checkin_do_registro(registro)
+    return (*valores, {'data': data_str, 'valores': valores},
+            _texto_com_icone('tabler:calendar',
+                              f'Mostrando {date.fromisoformat(data_str).strftime("%d/%m/%Y")}.'),
+            _bloco_gauge_hawkins(date.fromisoformat(data_str)))
+
+
+@app.callback(
     Output('diario-checkin-status', 'children'),
     Output('diario-gauge-hawkins', 'children'),
     Output('diario-tabela-checkins', 'children'),
-    Input('btn-diario-salvar-checkin', 'n_clicks'),
-    State('diario-checkin-data', 'value'),
-    State('diario-checkin-sono', 'value'),
-    State('diario-checkin-cafe', 'value'),
-    State('diario-checkin-agua', 'value'),
-    State('diario-checkin-exercicio', 'value'),
-    State('diario-checkin-alimentacao', 'value'),
-    State('diario-checkin-hora-dormir', 'value'),
-    State('diario-checkin-hora-acordar', 'value'),
-    State('diario-checkin-autocuidado', 'value'),
-    State('diario-checkin-meditacao', 'value'),
-    State('diario-checkin-obs', 'value'),
+    Output('store-diario-checkin-eco', 'data', allow_duplicate=True),
+    [Input(id_campo, 'value') for id_campo, _ in CAMPOS_CHECKIN_DIA],
+    State('store-diario-checkin-eco', 'data'),
     prevent_initial_call=True,
 )
-def salvar_checkin(n_clicks, data_str, sono, cafe, agua, exercicio, alimentacao, hora_dormir, hora_acordar,
-                    autocuidado, meditacao, obs):
-    if not n_clicks or not data_str:
-        return no_update, no_update, no_update
-    campos = {
-        'sono_qualidade': sono, 'cafe_qualidade': cafe,
-        'agua_qualidade': agua, 'exercicio_qualidade': exercicio, 'alimentacao_qualidade': alimentacao,
-        'sono_hora_dormir': hora_dormir, 'sono_hora_acordar': hora_acordar,
-        'autocuidado_minutos': autocuidado, 'meditacao_minutos': meditacao,
-        'observacoes': obs,
-    }
-    ok = dt.salvar_checkin_dia(data_str, campos)
+def auto_salvar_checkin(*args):
+    """Check-in do Dia grava campo a campo — não tem mais botão (Fase 4.6).
+
+    O registro é identificado pela DATA, não precisa estar completo pra ser
+    válido, e o campo de gratidão/observações é texto longo — a mesma
+    classe de dado que já se perdeu neste projeto (2026-08-03). É o caso
+    canônico de auto-save da regra.
+
+    O `eco` é o guarda-corpo. Sem ele, dois momentos gravariam sozinhos sem
+    o usuário ter editado nada: a MONTAGEM do painel (Dash dispara callback
+    pra componente recém-inserido na árvore, mesmo com
+    `prevent_initial_call`) e o RECARREGAR ao trocar de data (que escreve
+    nos mesmos campos que são Input daqui). Nos dois casos os valores da
+    tela são idênticos aos que acabaram de vir do disco, então comparar
+    contra o eco distingue "carregou" de "editou" — o mesmo
+    signature-diffing já usado no trio de 6 s do Histórico."""
+    *valores, eco = args
+    valores = list(valores)
+    eco = eco or {}
+    data_str = eco.get('data')
+    if not data_str:
+        # Sem eco não dá pra saber a que dia estes valores pertencem, e
+        # chutar "hoje" é justamente como se grava no dia errado.
+        return (no_update,) * 4
+    if eco.get('valores') == valores:
+        return (no_update,) * 4  # carregamento, não edição
+
+    campos = {chave: valor for (_, chave), valor in zip(CAMPOS_CHECKIN_DIA, valores)}
+    try:
+        ok = dt.salvar_checkin_dia(data_str, campos)
+    except Exception:
+        _log_diario.exception('Falha ao auto-salvar check-in do dia %s', data_str)
+        ok = False
     if not ok:
-        return _texto_com_icone('tabler:alert-triangle', 'Não foi possível salvar (tente novamente).'), no_update, no_update
-    return (_texto_com_icone('tabler:check', 'Check-in salvo.'), _bloco_gauge_hawkins(date.fromisoformat(data_str)),
-            _tabela_checkins(dt.listar_checkins()))
+        # Falha de verdade (trava de arquivo/exceção), não recusa por
+        # validação — tom `negativo`, e o eco NÃO avança: o próximo campo
+        # editado tenta gravar tudo de novo.
+        return (_status_alerta('Não consegui salvar o check-in. Tente de novo.',
+                                tom='negativo', titulo='Falha ao salvar'),
+                no_update, no_update, no_update)
+    return (_status_ok('Check-in salvo.'), _bloco_gauge_hawkins(date.fromisoformat(data_str)),
+            _tabela_checkins(dt.listar_checkins()), {'data': data_str, 'valores': valores})
 
 
 @app.callback(
@@ -8830,7 +9715,7 @@ def salvar_roda_vida(n_clicks, valores, ids, tema_atual):
     campos = {id_['index']: valor for id_, valor in zip(ids, valores)}
     dt.criar_registro_roda_vida(date.today(), campos)
     ultimo = dt.obter_ultimo_registro_roda_vida()
-    return (_radar_roda_vida(ultimo, tema_atual or 'light'), _texto_com_icone('tabler:check', 'Registro salvo.'),
+    return (_radar_roda_vida(ultimo, tema_atual or 'light'), _status_ok('Registro salvo.'),
             _tabela_roda_vida(dt.listar_registros_roda_vida()))
 
 
@@ -9164,7 +10049,12 @@ def _bloco_editar_trade(trade: pd.Series) -> html.Div:
 
     return html.Div([
         html.Div([
-            html.Span(f"#{int(trade['id_trade'])}", style={
+            # `trade.get(...)` e não `trade[...]` (2026-09-09): este bloco passou
+            # a ser montado TAMBÉM com uma Series vazia, no `app.layout`, pra que
+            # os ids de dentro do Drawer existam desde o 1º carregamento (ver
+            # `conteudo_inicial` em `_drawer_editor`). Sem trade selecionado não
+            # há id — mostra "#—" em vez de estourar KeyError.
+            html.Span(f"#{int(trade['id_trade'])}" if pd.notna(trade.get('id_trade')) else "#—", style={
                 'fontFamily': FONTS['mono'], 'fontSize': '16px', 'fontWeight': '700', 'marginRight': '10px'}),
             html.Span(cabecalho, style={'fontSize': '12px', 'color': C['text2']}),
         ], style={'marginBottom': '4px'}),
@@ -9274,6 +10164,48 @@ def _bloco_editar_trade(trade: pd.Series) -> html.Div:
     ])
 
 
+def _conteudo_drawer_editar_trade(trade) -> html.Div:
+    """Árvore completa do conteúdo do Drawer de Editar Operação.
+
+    Extraída de dentro de `renderizar_drawer_editar_trade` em 2026-09-09
+    (achado 06) porque agora ela tem DOIS chamadores: a callback, quando o
+    usuário abre um trade, e `_pre_montar_conteudo_drawers()` no fim do
+    arquivo, que monta a mesma árvore com uma Series VAZIA só pra que os ids
+    de dentro existam no layout desde o 1º carregamento. Manter duas cópias
+    dessa árvore era o caminho garantido pras duas divergirem e algum id
+    voltar a sumir — que é exatamente o bug que isto corrige.
+    """
+    return html.Div([
+        # BUG REAL 2026-08-06 (Jesué: "preenchi tudo, cliquei em salvar e
+        # não aconteceu nada... perdi tudo o que fiz") — botão "Salvar
+        # alterações" removido. Mesma filosofia que já rege Posição desde
+        # 2026-07-20 ("qualquer sistema consegue salvar tudo imediatamente
+        # ao inserir as informações"): cada campo grava sozinho assim que
+        # muda, sem UM clique só decidindo o destino de tudo que foi
+        # preenchido — ver `auto_salvar_trade_editado`.
+        html.Div([
+            _texto_com_icone('tabler:device-floppy', 'Salva automaticamente ao editar cada campo.', tamanho=12,
+                              cor=C['text2']),
+        ], style={'display': 'flex', 'alignItems': 'center', 'marginBottom': '8px'}),
+        # Banner de status BEM visível (2026-08-06, pedido do Jesué:
+        # "coloque uma informação no topo indicando que foi salvo" — o
+        # span discreto de antes passava despercebido, e sem essa
+        # confirmação visual clara não dava pra saber se o auto-save
+        # realmente aconteceu). Container sempre presente (mesmo vazio,
+        # `display:none` via `children=None` não muda layout) — a
+        # callback só troca o conteúdo/cor, nunca recria este elemento.
+        html.Div(id='diario-editar-trade-status', style={
+            'fontSize': '14px', 'fontWeight': '600', 'padding': '8px 12px', 'borderRadius': '8px',
+            'marginBottom': '14px', 'display': 'flex', 'alignItems': 'center', 'gap': '6px',
+            'minHeight': '18px',
+        }),
+        html.Div(_bloco_editar_trade(trade),
+                 style={'overflowY': 'auto', 'padding': '14px',
+                        'background': C['bg'], 'borderRadius': '8px',
+                        'border': f'1px solid {C["border"]}'}),
+    ])
+
+
 @app.callback(
     Output('drawer-editar-trade', 'opened'),
     Output('drawer-editar-trade-conteudo', 'children'),
@@ -9299,36 +10231,7 @@ def renderizar_drawer_editar_trade(id_trade):
     linha = df[df['id_trade'] == int(id_trade)]
     if linha.empty:
         return False, no_update, no_update, no_update
-    conteudo = html.Div([
-        # BUG REAL 2026-08-06 (Jesué: "preenchi tudo, cliquei em salvar e
-        # não aconteceu nada... perdi tudo o que fiz") — botão "Salvar
-        # alterações" removido. Mesma filosofia que já rege Posição desde
-        # 2026-07-20 ("qualquer sistema consegue salvar tudo imediatamente
-        # ao inserir as informações"): cada campo grava sozinho assim que
-        # muda, sem UM clique só decidindo o destino de tudo que foi
-        # preenchido — ver `auto_salvar_trade_editado`.
-        html.Div([
-            _texto_com_icone('tabler:device-floppy', 'Salva automaticamente ao editar cada campo.', tamanho=12,
-                              cor=C['text2']),
-        ], style={'display': 'flex', 'alignItems': 'center', 'marginBottom': '8px'}),
-        # Banner de status BEM visível (2026-08-06, pedido do Jesué:
-        # "coloque uma informação no topo indicando que foi salvo" — o
-        # span discreto de antes passava despercebido, e sem essa
-        # confirmação visual clara não dava pra saber se o auto-save
-        # realmente aconteceu). Container sempre presente (mesmo vazio,
-        # `display:none` via `children=None` não muda layout) — a
-        # callback só troca o conteúdo/cor, nunca recria este elemento.
-        html.Div(id='diario-editar-trade-status', style={
-            'fontSize': '14px', 'fontWeight': '600', 'padding': '8px 12px', 'borderRadius': '8px',
-            'marginBottom': '14px', 'display': 'flex', 'alignItems': 'center', 'gap': '6px',
-            'minHeight': '18px',
-        }),
-        html.Div(_bloco_editar_trade(linha.iloc[0]),
-                 style={'overflowY': 'auto', 'padding': '14px',
-                        'background': C['bg'], 'borderRadius': '8px',
-                        'border': f'1px solid {C["border"]}'}),
-    ])
-    return True, conteudo, None, False
+    return True, _conteudo_drawer_editar_trade(linha.iloc[0]), None, False
 
 
 @app.callback(
@@ -10549,6 +11452,47 @@ def finalizar_em_andamento(n_clicks, nota, estrategia, sala, alvo, stop, nivel_s
     fechar_popup = None if pendencia_aberta is not None else no_update
     return responder(_texto_com_icone('tabler:check', f'Finalizado como operação #{id_trade} no Diário.'),
                      fechar_popup, (refresh_atual or 0) + 1)
+
+
+def _pre_montar_conteudo_drawers() -> None:
+    """Pré-preenche o conteúdo dos Drawers de Editar Operação e Novo Trade.
+
+    POR QUE ISSO EXISTE (2026-09-09, achado 06 da varredura de performance):
+    `_drawer_editor` nasce com o placeholder VAZIO, e a docstring dele já
+    documenta a consequência — enquanto o placeholder está vazio, os ids de
+    dentro não existem em NENHUM lugar do layout, e o Dash **rejeita por
+    inteiro** qualquer callback que os referencie. Sintoma capturado no console
+    real do Diário:
+
+        ReferenceError: A nonexistent object was used in an Input of a Dash
+        callback. The id of this object is `diario-edit-upload-imagem`
+
+    Isso derrubava `preview_imagem_editar_trade` E
+    `auto_salvar_print_editar_trade` — ou seja, o print colado/enviado no
+    Editar Operação simplesmente não salvava. Mesma classe do bug de
+    `ea-campo-imagem-principal` (2026-08-06) e o mesmo remédio já aplicado ao
+    Drawer de Estratégias: os ids passam a existir desde o 1º carregamento, o
+    Drawer só fica visualmente fechado até o usuário abrir.
+
+    POR QUE NO FIM DO ARQUIVO, e não via `conteudo_inicial=` como no de
+    Estratégias: `_bloco_editar_trade` (~L9970) e duas funções de que ele
+    depende (`_conteudo_checklist_estrategia` ~L8090, `_preview_imagem_com_
+    remover` ~L8305) são definidas DEPOIS do `app.layout` (~L6403). Mover as
+    três pra cima é a solução que o arquivo já usou antes (ver
+    `_filtrar_trades_historico`), mas aqui seriam ~250 linhas movidas num
+    arquivo de 11 mil — preferi mutar o `children` das cascas depois que tudo
+    já existe. Funciona porque `app.layout` é uma ÁRVORE DE OBJETOS montada em
+    memória e só serializada a cada `/_dash-layout`: mexer nela em tempo de
+    import, antes de qualquer request, é o mesmo que tê-la montado assim.
+    """
+    _DRAWER_EDITAR_TRADE.children = html.Div(
+        _conteudo_drawer_editar_trade(pd.Series(dtype=object)),
+        id='drawer-editar-trade-conteudo')
+    _DRAWER_NOVO_TRADE.children = html.Div(
+        _construir_diario_novo_trade(), id='drawer-novo-trade-conteudo')
+
+
+_pre_montar_conteudo_drawers()
 
 
 if __name__ == '__main__':

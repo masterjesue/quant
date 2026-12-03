@@ -39,13 +39,25 @@ from datetime import date, datetime, timedelta
 # Flask a cada request — achado ao testar de verdade depois de subir os
 # processos. `diario_trade.py` pega o MESMO logger pelo nome (compartilha
 # o handler já anexado aqui, mesmo processo).
+#
+# 2026-09-06 (achado 05 da varredura): este arquivo tinha chegado a
+# **244,4 MB** sem nenhuma rotação, e era escrito por DOIS processos ao
+# mesmo tempo — `ctrader_sync_worker.py` abria exatamente o mesmo caminho.
+# Além do risco de linha entrelaçada, arquivo compartilhado é intratável
+# pra rotacionar no Windows (o rename falha enquanto o outro processo
+# mantém o handle aberto). Cada processo passou a ter o seu, com teto.
+import log_execucao
+
 log_sync_posicoes = logging.getLogger('sync_posicoes')
 log_sync_posicoes.setLevel(logging.ERROR)
 log_sync_posicoes.propagate = False
 if not log_sync_posicoes.handlers:
-    _handler_sync = logging.FileHandler(str(Path(__file__).parent / 'log_sync_posicoes.log'), encoding='utf-8')
-    _handler_sync.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    log_sync_posicoes.addHandler(_handler_sync)
+    log_sync_posicoes.addHandler(
+        log_execucao.handler_rotativo(Path(__file__).parent / 'log_sync_posicoes.log'))
+
+# Log de acesso do Werkzeug (só requisição bem-sucedida) e avisos repetidos
+# — as duas famílias que respondiam por 94% do `dashboard_stderr.log`.
+log_execucao.configurar_processo()
 
 import config_backtest as cfg
 import contas_ativos
@@ -227,6 +239,16 @@ def carregar_bases():
         # Quant Lab pra esses ativos vem da cotação bid/ask ao vivo via
         # `estado['ultimo_preco_ctrader']`, não de candle novo fechando).
         for ativo in contas_ativos.ativos_por_corretora("cTrader"):
+            df = persistencia.carregar_candles(ativo)
+            if df is not None:
+                with lock:
+                    estado['bases'][ativo] = df
+
+        # Ativos forex Dukascopy (2026-09-01) — mesma carga estática do bloco
+        # cTrader acima: o que `run_backtest.py --setup-dukascopy` já baixou e
+        # salvou. Sem loop incremental aqui (Dukascopy publica com lag de
+        # dias; a atualização é o `--atualizar-dukascopy` manual/agendado).
+        for ativo in contas_ativos.ativos_por_corretora("Dukascopy"):
             df = persistencia.carregar_candles(ativo)
             if df is not None:
                 with lock:
@@ -8449,7 +8471,12 @@ def destacar_cor_selecionada_tracado(cor_atual):
     prevent_initial_call=True,
 )
 def salvar_edicao_tracado(n_clicks, id_tracado, preco, cor, espessura, estilo, ativo):
+    # FASE 4.6 — as duas recusas abaixo eram `no_update` MUDO. O comentário
+    # seguinte já registrava que o Jesué relatou "não salva" em 2026-07-14;
+    # aquela correção impediu o crash, mas deixou o botão sem resposta, que
+    # é a mesma experiência. Agora recusa é visível.
     if not id_tracado or preco is None or preco == '':
+        ui.notificar('Informe o preço da linha antes de salvar.', 'atencao')
         return no_update, no_update
     # str(preco).replace(',', '.') — campo numérico nativo, em máquina com
     # configuração regional pt-BR, pode devolver o valor com vírgula
@@ -8461,9 +8488,11 @@ def salvar_edicao_tracado(n_clicks, id_tracado, preco, cor, espessura, estilo, a
         preco_float = float(str(preco).replace(',', '.'))
         espessura_int = int(espessura)
     except (TypeError, ValueError):
+        ui.notificar(f'Não entendi o preço "{preco}". Use apenas números.', 'atencao')
         return no_update, no_update
     tracados.atualizar_tracado(id_tracado, preco_float, cor, espessura_int, estilo)
     ativo_real = ativo or 'WIN'
+    ui.notificar('Traçado atualizado.', 'positivo')
     return None, tracados.listar_tracados(ativo_real).to_dict('records')
 
 
@@ -8480,6 +8509,9 @@ def excluir_tracado_do_modal(n_clicks, id_tracado, ativo):
         return no_update, no_update
     tracados.remover_tracado(id_tracado)
     ativo_real = ativo or 'WIN'
+    # Exclusão é hard delete sem desfazer — mesmo raciocínio do toast em
+    # `confirmar_exclusao` no Diário (Fase 4.1).
+    ui.notificar('Traçado excluído.', 'atencao')
     return None, tracados.listar_tracados(ativo_real).to_dict('records')
 
 

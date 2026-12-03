@@ -1,0 +1,245 @@
+//@version=6
+// ===================================================================
+//  PRICE LEVELS ANTICOVARDIA (R)  v2  -  por Jesué Solara
+//  Método Anticovardia(R).  TradingView / Pine Script v6      2026-09-02
+// -------------------------------------------------------------------
+//  O QUE MUDOU DA v1, E POR QUÊ
+//
+//  A v1 marcava % FIXO da baseline (0,60 / 1,00 / 1,20 ...). O estudo
+//  `estudos/perfil_regioes.py` (6 ativos, 2 mercados, até 925 pregões)
+//  mostrou três coisas que mudam o desenho:
+//
+//   1. Nenhum % redondo é especial. Testado contra os mesmos níveis
+//      deslocados em 0,05% — empatam nos 6 ativos. O "1%" não tem nada
+//      que "1,05%" não tenha.
+//   2. A régua certa é a AMPLITUDE TÍPICA (ADR de 14 pregões), não %.
+//      Normalizado por ADR, o perfil de WIN, WDO, XAUUSD, EURUSD,
+//      USDJPY e US100 é o MESMO: correlação média +0,953 entre pares,
+//      e +0,96 a +0,98 entre anos dentro de cada ativo.
+//   3. O número que serve na tela é a FREQUÊNCIA DE TOQUE — em quantos
+//      % dos pregões o preço alcança aquela faixa. É conferível, é
+//      estável (±1 ponto entre ativos na maior parte da curva) e
+//      responde à pergunta real: "vale deixar ordem aqui?".
+//
+//  CONTINUA NEUTRO. Não marca entrada, stop nem alvo, e não diz direção
+//  — o estudo testou isso e não sobreviveu (ver README_v2.md).
+//
+//  Aparência:
+//    VALOR JUSTO ....... caixa cinza translúcida (50% do tempo aqui)
+//    BASELINE .......... cinza, pontilhada
+//    Faixas ACIMA ...... rosa,          tracejada, "+0,65 ADR · 29%"
+//    Faixas ABAIXO ..... verde-azulado, tracejada, "-0,65 ADR · 29%"
+// ===================================================================
+indicator("Price Levels v2 by @anticovardia", "Price Levels v2 by @anticovardia", overlay = true, max_lines_count = 100, max_labels_count = 100, max_boxes_count = 20)
+
+// ─────────────────────────── Base ───────────────────────────
+gBASE = "Base"
+periodo  = input.string("Diario", "Periodo", options = ["Diario", "Semanal", "Mensal"], group = gBASE)
+baseline = input.string("Fechamento", "Baseline", options = ["Fechamento", "Ajuste (settlement)"], group = gBASE, tooltip = "Fechamento = ultimo negocio do periodo anterior. Ajuste = preco de ajuste diario (B3) / settlement da bolsa. So tem efeito onde o TradingView possui esse dado (B3 WDO/WIN, futuros CME); onde nao houver, volta ao fechamento.")
+regua    = input.string("ADR (recomendado)", "Regua das faixas", options = ["ADR (recomendado)", "% fixo (legado v1)"], group = gBASE, tooltip = "ADR = amplitude media dos ultimos N pregoes. E a regua que faz o mesmo mapa servir para qualquer ativo (validado em 6 ativos, correlacao +0,953). O modo % fixo existe so para comparar com a v1.")
+adrPer   = input.int(14, "Pregoes p/ a amplitude tipica (ADR)", minval = 3, maxval = 60, group = gBASE)
+
+gTXT = "Textos"
+mostrarLinhas = input.bool(true,  "Mostrar linhas", group = gTXT)
+mostrarTextos = input.bool(true,  "Mostrar textos", group = gTXT)
+mostrarFreq   = input.bool(true,  "Mostrar frequencia de toque no texto", group = gTXT, tooltip = "Ex.: '-0,65 ADR · 29%' = o preco alcanca essa faixa em 29% dos pregoes. Medido em 6 ativos; desvio entre eles de ~1 ponto.")
+mostrarPreco  = input.bool(false, "Mostrar preco no texto", group = gTXT)
+
+// ──────────────── Caixa de valor justo ────────────────
+gVJ = "Valor justo (miolo)"
+vjOn  = input.bool(true, "Mostrar caixa de valor justo", group = gVJ, tooltip = "Faixa onde o preco passa ~50% do pregao. Medido: B3 (WIN/WDO) meia-largura ~0,36 ADR; XAU/EUR/JPY ~0,22; US100 ~0,17.")
+vjLar = input.float(0.35, "Meia-largura (x ADR)", minval = 0.05, maxval = 1.0, step = 0.01, group = gVJ, tooltip = "0,35 p/ B3 (WIN, WDO). Use ~0,22 p/ XAUUSD, EURUSD, USDJPY. ~0,17 p/ US100/Nasdaq.")
+
+// ─────────────────── Faixas ───────────────────
+// Em ADR (padrao) ou em % (modo legado). Simetrico: vale para os dois lados.
+gNIV = "Faixas (x ADR, ou % no modo legado)"
+n1on = input.bool(true,  "Faixa 1", inline = "n1", group = gNIV)
+n1k  = input.float(0.45, "",        inline = "n1", step = 0.05, group = gNIV)
+n2on = input.bool(true,  "Faixa 2", inline = "n2", group = gNIV)
+n2k  = input.float(0.65, "",        inline = "n2", step = 0.05, group = gNIV)
+n3on = input.bool(true,  "Faixa 3", inline = "n3", group = gNIV)
+n3k  = input.float(0.95, "",        inline = "n3", step = 0.05, group = gNIV)
+n4on = input.bool(true,  "Faixa 4", inline = "n4", group = gNIV)
+n4k  = input.float(1.25, "",        inline = "n4", step = 0.05, group = gNIV)
+n5on = input.bool(false, "Faixa 5", inline = "n5", group = gNIV)
+n5k  = input.float(1.55, "",        inline = "n5", step = 0.05, group = gNIV)
+n6on = input.bool(false, "Faixa 6", inline = "n6", group = gNIV)
+n6k  = input.float(1.95, "",        inline = "n6", step = 0.05, group = gNIV)
+
+gEST = "Estilo"
+corAncora = input.color(color.gray, "Cor BASELINE",      group = gEST)
+corAcima  = input.color(#e61e78,    "Cor faixas acima",  group = gEST)
+corAbaixo = input.color(#14a087,    "Cor faixas abaixo", group = gEST)
+corVJ     = input.color(color.new(color.gray, 88), "Cor da caixa de valor justo", group = gEST)
+estOutras = input.string("Tracejada",  "Estilo linhas (faixas)", options = ["Solida", "Tracejada", "Pontilhada"], group = gEST)
+estAncora = input.string("Pontilhada", "Estilo linha BASELINE",  options = ["Solida", "Tracejada", "Pontilhada"], group = gEST)
+larguraLn = input.int(1, "Espessura", minval = 1, maxval = 5, group = gEST)
+tamFonte  = input.string("Normal", "Tamanho do texto", options = ["Minima", "Pequena", "Normal", "Grande"], group = gEST)
+
+// ────────────── Painel fixo na tela ──────────────
+gPNL = "Painel fixo na tela"
+painelOn  = input.bool(false, "Mostrar painel fixo", group = gPNL)
+painelPos = input.string("Superior direito", "Posicao", options = ["Superior direito", "Superior esquerdo", "Inferior direito", "Inferior esquerdo", "Centro direito", "Centro esquerdo"], group = gPNL)
+painelTam = input.string("Normal", "Tamanho do texto do painel", options = ["Minima", "Pequena", "Normal", "Grande"], group = gPNL)
+
+// ===================================================================
+//  CURVA DE FREQUÊNCIA MEDIDA
+//  |distancia em ADR| -> % dos pregoes em que o preco ALCANCA a faixa.
+//  Media de 6 ativos (WIN, WDO, XAUUSD, EURUSD, USDJPY, US100),
+//  299 a 925 pregoes cada, M5. Desvio entre ativos: +-1 ponto na maior
+//  parte da curva (+-5 so no ponto mais interno, 0,15).
+//  Fonte: estudos/perfil_regioes.py
+// ===================================================================
+var array<float> fqX = array.from(0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15, 1.25, 1.35, 1.45, 1.55, 1.75, 1.95, 2.25)
+var array<float> fqY = array.from(71.0, 61.0, 51.0, 43.0, 35.0, 29.0, 24.0, 20.0, 16.0, 12.0, 10.0,  8.0,  6.0,  5.0,  4.0,  2.4,  1.7,  0.9)
+
+// interpolacao linear na curva medida
+f_freq(k) =>
+    float r = na
+    kk = math.abs(k)
+    n = array.size(fqX)
+    if kk <= array.get(fqX, 0)
+        r := array.get(fqY, 0)
+    else if kk >= array.get(fqX, n - 1)
+        r := array.get(fqY, n - 1)
+    else
+        for i = 0 to n - 2
+            x0 = array.get(fqX, i)
+            x1 = array.get(fqX, i + 1)
+            if kk >= x0 and kk <= x1 and na(r)
+                y0 = array.get(fqY, i)
+                y1 = array.get(fqY, i + 1)
+                r := y0 + (y1 - y0) * (kk - x0) / (x1 - x0)
+    r
+
+// ─────────────────────────── Dados da base ───────────────────────────
+tfBase    = periodo == "Semanal" ? "W" : periodo == "Mensal" ? "M" : "D"
+usaAjuste = baseline == "Ajuste (settlement)"
+usaADR    = regua == "ADR (recomendado)"
+baseId    = ticker.modify(syminfo.tickerid, settlement_as_close = usaAjuste ? settlement_as_close.on : settlement_as_close.off)
+baseVal   = request.security(baseId, tfBase, close[1], lookahead = barmerge.lookahead_on)
+// ADR anti-lookahead: media das amplitudes dos `adrPer` periodos ANTERIORES
+adrVal    = request.security(syminfo.tickerid, tfBase, ta.sma(high - low, adrPer)[1], lookahead = barmerge.lookahead_on)
+baseTxt   = usaAjuste ? "BASELINE (ajuste)" : "BASELINE"
+isNewP    = timeframe.change(tfBase)
+
+var int curStart = na
+if isNewP or na(curStart)
+    curStart := time
+
+lnStyle = estOutras == "Solida" ? line.style_solid : estOutras == "Pontilhada" ? line.style_dotted : line.style_dashed
+jtStyle = estAncora == "Solida" ? line.style_solid : estAncora == "Tracejada"  ? line.style_dashed : line.style_dotted
+txSize  = tamFonte == "Minima" ? size.tiny : tamFonte == "Normal" ? size.normal : tamFonte == "Grande" ? size.large : size.small
+pnlSize = painelTam == "Minima" ? size.tiny : painelTam == "Pequena" ? size.small : painelTam == "Grande" ? size.large : size.normal
+pnlPos  = painelPos == "Superior esquerdo" ? position.top_left : painelPos == "Inferior direito" ? position.bottom_right : painelPos == "Inferior esquerdo" ? position.bottom_left : painelPos == "Centro direito" ? position.middle_right : painelPos == "Centro esquerdo" ? position.middle_left : position.top_right
+
+// ─────────────────────────── Desenho ───────────────────────────
+var array<line>  linhas = array.new<line>()
+var array<label> textos = array.new<label>()
+var table painel = na
+var box   caixaVJ = na
+
+f_num(p) =>
+    str.tostring(p, "#.00")
+
+// distancia da faixa, em PRECO, a partir do parametro (ADR ou %)
+f_dist(k) =>
+    usaADR ? adrVal * k : baseVal * k / 100.0
+
+// distancia equivalente em ADR (para o rotulo de frequencia funcionar
+// tambem no modo legado de %)
+f_kADR(k) =>
+    d = f_dist(k)
+    na(adrVal) or adrVal <= 0 ? na : d / adrVal
+
+f_rotulo(k, sinal) =>
+    sig = sinal > 0 ? "+" : "-"
+    base = usaADR ? sig + f_num(k) + " ADR" : sig + f_num(k) + "%"
+    kadr = f_kADR(k)
+    fr = na(kadr) ? na : f_freq(kadr)
+    txt = base
+    if mostrarFreq and not na(fr)
+        txt := txt + "  ·  " + str.tostring(fr, "#") + "%"
+    txt
+
+f_add(t1, t2, price, col, txt, styl) =>
+    if mostrarLinhas and not na(price)
+        array.push(linhas, line.new(t1, price, t2, price, xloc = xloc.bar_time, color = col, width = larguraLn, style = styl))
+        if mostrarTextos and txt != ""
+            t = txt
+            if mostrarPreco
+                t := t + "  " + str.tostring(price, format.mintick)
+            array.push(textos, label.new(t2, price, t, xloc = xloc.bar_time, style = label.style_none, textcolor = col, size = txSize))
+
+f_faixa(t1, t2, on, k) =>
+    if on and k > 0
+        d = f_dist(k)
+        if not na(d) and d > 0
+            f_add(t1, t2, baseVal + d, corAcima,  f_rotulo(k,  1), lnStyle)
+            f_add(t1, t2, baseVal - d, corAbaixo, f_rotulo(k, -1), lnStyle)
+
+f_row(r, on, k, side) =>
+    ret = r
+    if on and k > 0
+        d = f_dist(k)
+        if not na(d)
+            price = baseVal + side * d
+            col   = side == 1 ? corAcima : corAbaixo
+            table.cell(painel, 0, r, f_rotulo(k, side), text_color = col, text_size = pnlSize, text_halign = text.align_left)
+            table.cell(painel, 1, r, str.tostring(price, format.mintick), text_color = col, text_size = pnlSize, text_halign = text.align_right)
+            ret := r + 1
+    ret
+
+if barstate.islast and not na(baseVal) and baseVal > 0 and not na(curStart) and (not usaADR or (not na(adrVal) and adrVal > 0))
+    for ln in linhas
+        line.delete(ln)
+    for lb in textos
+        label.delete(lb)
+    array.clear(linhas)
+    array.clear(textos)
+    if not na(caixaVJ)
+        box.delete(caixaVJ)
+        caixaVJ := na
+
+    t1 = curStart
+    t2 = time + (time - time[1]) * 60
+
+    // caixa de valor justo (so faz sentido na regua de ADR)
+    if vjOn and usaADR and not na(adrVal) and adrVal > 0
+        caixaVJ := box.new(t1, baseVal + adrVal * vjLar, t2, baseVal - adrVal * vjLar, xloc = xloc.bar_time, border_color = color.new(color.gray, 70), border_width = 1, bgcolor = corVJ)
+        if mostrarTextos
+            array.push(textos, label.new(t1, baseVal + adrVal * vjLar, "VALOR JUSTO  ·  ~50% do tempo", xloc = xloc.bar_time, style = label.style_none, textcolor = color.new(color.gray, 20), size = txSize))
+
+    f_add(t1, t2, baseVal, corAncora, baseTxt, jtStyle)
+    f_faixa(t1, t2, n1on, n1k)
+    f_faixa(t1, t2, n2on, n2k)
+    f_faixa(t1, t2, n3on, n3k)
+    f_faixa(t1, t2, n4on, n4k)
+    f_faixa(t1, t2, n5on, n5k)
+    f_faixa(t1, t2, n6on, n6k)
+
+    // ── painel fixo ──
+    if not na(painel)
+        table.delete(painel)
+        painel := na
+    if painelOn
+        painel := table.new(pnlPos, 2, 20, border_width = 1)
+        r = 0
+        r := f_row(r, n6on, n6k, 1)
+        r := f_row(r, n5on, n5k, 1)
+        r := f_row(r, n4on, n4k, 1)
+        r := f_row(r, n3on, n3k, 1)
+        r := f_row(r, n2on, n2k, 1)
+        r := f_row(r, n1on, n1k, 1)
+        table.cell(painel, 0, r, baseTxt, text_color = corAncora, text_size = pnlSize, text_halign = text.align_left)
+        table.cell(painel, 1, r, str.tostring(baseVal, format.mintick), text_color = corAncora, text_size = pnlSize, text_halign = text.align_right)
+        r := r + 1
+        r := f_row(r, n1on, n1k, -1)
+        r := f_row(r, n2on, n2k, -1)
+        r := f_row(r, n3on, n3k, -1)
+        r := f_row(r, n4on, n4k, -1)
+        r := f_row(r, n5on, n5k, -1)
+        r := f_row(r, n6on, n6k, -1)
+        if usaADR and not na(adrVal)
+            table.cell(painel, 0, r, "ADR (" + str.tostring(adrPer, "#") + ")", text_color = color.gray, text_size = pnlSize, text_halign = text.align_left)
+            table.cell(painel, 1, r, str.tostring(adrVal, format.mintick), text_color = color.gray, text_size = pnlSize, text_halign = text.align_right)

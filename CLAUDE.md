@@ -207,6 +207,39 @@ everywhere: keep the clickable element static in the layout, and have
 callbacks only update its `style`/`className` or a sibling element's
 `children`.
 
+### Save model: the nature of the record decides (settled 2026-08-29)
+
+Auto-save and explicit Save buttons coexisted here for months, chosen ad
+hoc per screen. The rule now is **not a preference — it follows from what
+is being written**:
+
+- **The record already exists, or is identified by something other than
+  the form being complete** (an edited trade, an open position, a note,
+  the check-in for a given date, the day's checklist) → **auto-save per
+  field**, plus a status line and a toast. A half-filled state is
+  meaningful here, and the field is the unit of intent.
+- **The form CREATES an entity that does not exist until it is complete**
+  (Novo Trade, a new Roda da Vida entry, "Adicionar X" in the cadastros) →
+  **explicit button**. Auto-saving would mint junk records from
+  half-typed input, and there is no valid intermediate state to persist.
+
+Consequences that are not optional:
+- Auto-save must never be wired to a raw `blur`. Losing window focus
+  (Alt+Tab) is not "the user finished" — that cost a real note in
+  2026-08-03.
+- Any auto-save that also **loads** into its own inputs needs an echo
+  guard: keep the values just read from disk in a `dcc.Store` and skip the
+  save when the incoming values equal them. Dash fires callbacks for
+  components newly inserted into the tree, so without this, merely opening
+  the screen writes a record the user never touched. See
+  `auto_salvar_checkin` in `diario_app_classico.py`.
+- **Every save outcome — success, validation refusal, and failure — emits
+  a toast**, not just a small status span. "I filled everything, clicked
+  save and nothing happened" (2026-08-06, cost the strategy of trade #250)
+  was a refusal that *was* on screen, in a 11px span nobody looks at. Use
+  `_status_ok`/`_status_alerta`; they return exactly what
+  `_texto_com_icone` returned, so no callback gains an Output.
+
 ### Diário de Trade — separate processes via iframe, not tabs
 
 The trade journal module (`diario_trade.py` for pure data logic,

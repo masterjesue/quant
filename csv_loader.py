@@ -20,6 +20,10 @@ import config_backtest as cfg
 import contas_ativos
 
 
+COLUNAS_PROFIT = ['Ativo', 'Data', 'Hora', 'Abertura', 'Máximo', 'Mínimo',
+                  'Fechamento', 'Volume', 'Quantidade']
+
+
 def _parse_numero_br(serie: pd.Series) -> pd.Series:
     """
     Converte uma coluna numérica do formato BR (ponto = milhar, vírgula =
@@ -35,6 +39,30 @@ def _parse_numero_br(serie: pd.Series) -> pd.Series:
                 .str.replace(',', '.', regex=False)
                 .astype(float))
     return serie.astype(float)
+
+
+def _serie_veio_com_virgula(serie: pd.Series) -> bool:
+    """True se a coluna crua tem vírgula decimal (export de 1 min do Profit:
+    `182355,00` = pontos cheios, NÃO precisa de `FATOR_ESCALA_CSV`).
+    False quando o pandas já leu o número como float por causa do ponto
+    decimal (export de 5 min: `174.620` -> 174.62, aí SIM entra o fator)."""
+    if not (serie.dtype == object or pd.api.types.is_string_dtype(serie)):
+        return False
+    return serie.astype(str).str.contains(',', regex=False).any()
+
+
+def _ler_profit_bruto(caminho: Path) -> pd.DataFrame:
+    """Lê o CSV do Profit lidando com as duas variantes de export:
+      - 5 min: TEM linha de cabeçalho (`Ativo;Data;Hora;Abertura;...`)
+      - 1 min: NÃO tem cabeçalho, começa direto no dado
+    Detecta pela 1ª célula da 1ª linha ('Ativo' = cabeçalho)."""
+    with open(caminho, encoding='latin1') as fh:
+        primeira = fh.readline()
+    tem_cabecalho = primeira.split(';', 1)[0].strip().lower() == 'ativo'
+    if tem_cabecalho:
+        return pd.read_csv(caminho, sep=';', encoding='latin1')
+    return pd.read_csv(caminho, sep=';', encoding='latin1',
+                       header=None, names=COLUNAS_PROFIT)
 
 
 def _identificar_ativo(nome_arquivo: str) -> str | None:
@@ -54,11 +82,18 @@ def carregar_csv_individual(caminho: Path, ativo: str) -> pd.DataFrame:
 
     Colunas de saída: datetime, open, high, low, close, volume, qtd_negocios
     """
-    df = pd.read_csv(caminho, sep=';', encoding='latin1')
+    df = _ler_profit_bruto(caminho)
 
     df['datetime'] = pd.to_datetime(
-        df['Data'] + ' ' + df['Hora'], format='%d/%m/%Y %H:%M:%S'
+        df['Data'].astype(str).str.strip() + ' ' + df['Hora'].astype(str).str.strip(),
+        format='%d/%m/%Y %H:%M:%S'
     )
+
+    # A escala do WIN só se aplica quando o pandas leu o preço como float por
+    # causa do ponto decimal (export de 5 min: `174.620` -> 174.62). No export
+    # de 1 min os preços vêm com vírgula decimal e pontos CHEIOS (`182355,00`)
+    # — aí `_parse_numero_br` já devolve o valor certo e `* fator` estragaria.
+    preco_veio_com_virgula = _serie_veio_com_virgula(df['Abertura'])
 
     for col in ['Abertura', 'Máximo', 'Mínimo', 'Fechamento']:
         df[col] = _parse_numero_br(df[col])
@@ -72,7 +107,7 @@ def carregar_csv_individual(caminho: Path, ativo: str) -> pd.DataFrame:
     # Correção de escala — validado empiricamente: WIN vem em milhares de
     # pontos (174.620 = 174620), WDO já vem na escala correta nativamente.
     fator = cfg.FATOR_ESCALA_CSV.get(ativo, 1)
-    if fator != 1:
+    if fator != 1 and not preco_veio_com_virgula:
         for col in ['Abertura', 'Máximo', 'Mínimo', 'Fechamento']:
             df[col] = df[col] * fator
 

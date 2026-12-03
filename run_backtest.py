@@ -47,6 +47,7 @@ import persistencia
 import mt5_loader
 import diario_trade
 import ctrader_openapi_loader
+import dukascopy_loader
 
 
 def rodar_setup(buscar_tick: bool = True):
@@ -361,6 +362,99 @@ def rodar_atualizacao_ctrader():
     print("=" * 80)
 
 
+# =============================================================================
+# DUKASCOPY — motor forex (candle M5 histórico fundo pro Quant Lab)
+# =============================================================================
+# Espelha o par setup/atualizar do cTrader acima. XAUUSD/EURUSD são
+# RE-SOURCE (o parquet passa a vir da Dukascopy, muito mais fundo); o sync
+# incremental do cTrader continua e só apensa candles novos no fim (dedup
+# por `datetime` resolve). US100/GBPUSD/USDJPY são ativos novos no Quant Lab.
+# v1: só M5. Ver .claude/plans/ e FONTES_DADOS_BACKTEST_PriceLevels.md.
+
+def _pares_dukascopy():
+    return [(ativo, cfg.DUKASCOPY_SIMBOLO[ativo]) for ativo in cfg.ATIVOS_DUKASCOPY]
+
+
+def rodar_setup_dukascopy(anos: int | None = None):
+    print("=" * 80)
+    print("  SETUP Dukascopy — candle M5 histórico via arquivo bi5")
+    print(f"  Ativos: {cfg.ATIVOS_DUKASCOPY}")
+    print("=" * 80)
+
+    criados = contas_ativos.garantir_ativos_dukascopy()
+    if criados:
+        print(f"[run] catálogo: ativos criados agora -> {criados}")
+
+    anos = cfg.DUKASCOPY_LOOKBACK_PADRAO_ANOS if anos is None else anos
+    ate = dt.datetime.utcnow()
+    # anos == 0 => tudo desde a origem do instrumento (2003 pra FX/metais);
+    # o loader lida com os 404 dos anos anteriores à origem de cada símbolo.
+    desde = dt.datetime(1999, 1, 1) if anos == 0 else ate - dt.timedelta(days=anos * 366)
+    print(f"[run] janela: {desde.date()} -> {ate.date()}"
+          + ("  (TUDO — download longo)" if anos == 0 else f"  (~{anos} anos)"))
+
+    t0 = time.time()
+    resultado = dukascopy_loader.buscar_historico(_pares_dukascopy(), desde, ate)
+    print(f"[run] Dukascopy: histórico baixado em {time.time()-t0:.1f}s")
+
+    for ativo, df in resultado.items():
+        if df.empty:
+            print(f"[run] {ativo}: nenhum candle retornado — pulando.")
+            continue
+        print(f"[run] {ativo}: {len(df)} candles M5, calculando features...")
+        t1 = time.time()
+        df_feat = feat.calcular_todos_features(df, ativo=ativo)
+        print(f"[run] {ativo}: features em {time.time()-t1:.1f}s")
+        persistencia.salvar_candles(ativo, df_feat)
+        print(f"[run] {ativo}: base com features salva.")
+
+    print("\n" + "=" * 80)
+    print("  SETUP Dukascopy CONCLUÍDO.")
+    print("=" * 80)
+
+
+def rodar_atualizacao_dukascopy():
+    print("=" * 80)
+    print("  ATUALIZAÇÃO Dukascopy — rebaixa a cauda e mescla")
+    print("=" * 80)
+
+    contas_ativos.garantir_ativos_dukascopy()
+    colunas_base = ['datetime', 'open', 'high', 'low', 'close', 'fonte']
+    janela_dias = cfg.DUKASCOPY_JANELA_ATUALIZACAO_DIAS
+    ate = dt.datetime.utcnow()
+    desde = ate - dt.timedelta(days=janela_dias)
+
+    pares = []
+    ultimo = {}
+    for ativo, simbolo in _pares_dukascopy():
+        if not persistencia.base_existe(ativo):
+            print(f"[run] {ativo}: base não encontrada. Rode --setup-dukascopy primeiro.")
+            continue
+        ultimo[ativo] = persistencia.carregar_candles(ativo)['datetime'].max()
+        pares.append((ativo, simbolo))
+
+    if not pares:
+        return
+
+    resultado = dukascopy_loader.buscar_historico(pares, desde, ate)
+    for ativo, df_novo in resultado.items():
+        df_novo = df_novo[df_novo['datetime'] > ultimo[ativo]]
+        if df_novo.empty:
+            print(f"[run] {ativo}: sem candle novo.")
+            continue
+        df_existente = persistencia.carregar_candles(ativo)
+        df_bruto = pd.concat([df_existente[colunas_base], df_novo[colunas_base]], ignore_index=True)
+        df_bruto = df_bruto.drop_duplicates(subset='datetime').sort_values('datetime').reset_index(drop=True)
+        print(f"[run] {ativo}: {len(df_novo)} candle(s) novo(s), recalculando features...")
+        df_feat = feat.calcular_todos_features(df_bruto, ativo=ativo, verbose=False)
+        persistencia.salvar_candles(ativo, df_feat)
+        print(f"[run] {ativo}: base atualizada e salva.")
+
+    print("\n" + "=" * 80)
+    print("  ATUALIZAÇÃO Dukascopy CONCLUÍDA.")
+    print("=" * 80)
+
+
 def carregar_base_para_dashboard() -> dict:
     """
     Chamada pelo dashboard ao iniciar — carrega os DataFrames de ambos os
@@ -391,7 +485,13 @@ if __name__ == '__main__':
                         help='Setup inicial dos ativos cTrader (XAUUSD/EURUSD) via Open API')
     grupo.add_argument('--atualizar-ctrader', action='store_true',
                         help='Atualização incremental dos ativos cTrader via Open API')
+    grupo.add_argument('--setup-dukascopy', action='store_true',
+                        help='Setup dos ativos forex Dukascopy (XAU/EUR/US100/GBP/JPY) — candle M5 histórico')
+    grupo.add_argument('--atualizar-dukascopy', action='store_true',
+                        help='Atualização incremental dos ativos forex Dukascopy')
     parser.add_argument('--sem-tick',  action='store_true', help='Com --setup: pula busca de tick histórico')
+    parser.add_argument('--anos', type=int, default=None,
+                         help='Com --setup-dukascopy: anos de histórico (padrão 8; 0 = tudo desde a origem)')
     parser.add_argument('--dias', type=int, default=None,
                          help='Com --backfill-ticks[-ctrader]: limita aos últimos N dias com trade. '
                               'Com --setup-ctrader: dias de histórico a buscar (padrão 365)')
@@ -420,6 +520,10 @@ if __name__ == '__main__':
         rodar_setup_ctrader(dias=args.dias)
     elif args.atualizar_ctrader:
         rodar_atualizacao_ctrader()
+    elif args.setup_dukascopy:
+        rodar_setup_dukascopy(anos=args.anos)
+    elif args.atualizar_dukascopy:
+        rodar_atualizacao_dukascopy()
 
 
 def atualizar_incremental_silencioso(ativo: str):

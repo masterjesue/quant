@@ -70,6 +70,7 @@ ação manual.
 | `config_backtest.py` | Configuração central — caminhos, ativos, timeframe, e **todo** parâmetro calibrável do sistema (ATR, clustering de S/R, pesos do score, janelas de rompimento/reteste). Se é um número mágico usado em mais de um lugar, deveria estar aqui. |
 | `csv_loader.py` | Lê e faz parsing dos CSVs exportados do ProfitChart (formato BR, correção de escala do WIN). |
 | `mt5_loader.py` | Carga complementar via MetaTrader5 — candles recentes (contrato vigente) + ticks com flag de agressor (`copy_ticks_from` com retry). |
+| `dukascopy_loader.py` | Motor forex — candle M5 histórico FUNDO (XAUUSD/EURUSD desde 2003, US100/GBPUSD/USDJPY) do arquivo público bi5 da Dukascopy. `buscar_historico()` no mesmo contrato do `ctrader_openapi_loader`. Orquestrado por `run_backtest.py --setup-dukascopy`. v1 só M5; tick/multi-timeframe = Fase 2 (`PENDENCIAS.md` P1). |
 | `merge_fontes.py` | Funde CSV+MT5 numa série única rastreável. `setup_inicial` (pesado) e `atualizar_incremental` (leve) — ver acima. |
 | `persistencia.py` | **Única** porta de entrada/saída em disco (Parquet). Nunca ler/escrever Parquet fora daqui. |
 | `features.py` | O motor de cálculo — transforma candles crus num vetor grande de features de price action. Ver seção dedicada abaixo. |

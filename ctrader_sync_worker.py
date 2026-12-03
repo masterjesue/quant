@@ -38,18 +38,25 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-# Mesmo logger nomeado que `dashboard.py` já usa (`log_sync_posicoes.log`)
-# — os dois processos escrevem no MESMO arquivo (cada um com seu próprio
-# FileHandler em modo append), pra quem for diagnosticar um problema real
-# (ver `[[project_incidente_onedrive_sync_travado]]`) continuar olhando um
-# único lugar, sem precisar saber que a conexão mudou de processo.
+# Mesmo logger NOMEADO que `dashboard.py` usa, mas ARQUIVO PRÓPRIO desde
+# 2026-09-06 (achado 05 da varredura). Até então os dois processos abriam o
+# mesmo `log_sync_posicoes.log` em append, de propósito — a ideia era ter um
+# lugar só pra diagnosticar (ver `[[project_incidente_onedrive_sync_travado]]`).
+# O que a varredura mostrou é que o preço disso é alto demais: o arquivo
+# chegou a **244,4 MB** e não dá pra rotacionar arquivo aberto por dois
+# processos no Windows (o rename falha enquanto o outro segura o handle).
+# Agora o worker escreve em `log_sync_ctrader_worker.log`, com teto e
+# backups. Quem for diagnosticar olha os dois arquivos irmãos — o nome diz
+# qual processo é, o que antes não dava pra saber pela linha.
+import log_execucao
+
 log_sync_posicoes = logging.getLogger('sync_posicoes')
 log_sync_posicoes.setLevel(logging.ERROR)
 log_sync_posicoes.propagate = False
 if not log_sync_posicoes.handlers:
-    _handler = logging.FileHandler(str(Path(__file__).parent / 'log_sync_posicoes.log'), encoding='utf-8')
-    _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    log_sync_posicoes.addHandler(_handler)
+    log_sync_posicoes.addHandler(
+        log_execucao.handler_rotativo(Path(__file__).parent / 'log_sync_ctrader_worker.log'))
+log_execucao.deduplicar_avisos()
 
 import config_backtest as cfg
 import config_operacional

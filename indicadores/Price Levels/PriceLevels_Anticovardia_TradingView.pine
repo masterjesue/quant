@@ -1,0 +1,174 @@
+//@version=6
+// ===================================================================
+//  PRICE LEVELS ANTICOVARDIA (R)  -  por Jesué Solara
+//  Método Anticovardia(R).  TradingView / Pine Script v6      2026-09-01
+// -------------------------------------------------------------------
+//  Baseline = FECHAMENTO do período anterior (validado: WDO, XAUUSD, MNQ).
+//  Opção "Baseline = Ajuste": usa o preço de ajuste diário da B3 / settlement
+//  da bolsa (via settlement_as_close). Só tem efeito onde o TradingView tem
+//  esse dado (B3 WDO/WIN, futuros CME...); senão volta a ser o fechamento.
+//  Diário por padrão; Semanal/Mensal para testes.  Desenha o período atual.
+//
+//  Indicador NEUTRO: marca apenas os níveis (% da baseline) onde o preço
+//  costuma reagir.  Entrada, stop e alvo ficam a critério do operador.
+//
+//  Aparência:
+//    BASELINE .......... cinza,          pontilhada, texto "BASELINE"
+//    Níveis ACIMA ...... rosa,           tracejada,  texto "+X%"
+//    Níveis ABAIXO ..... verde-azulado,  tracejada,  texto "-X%"
+//  O % do texto é sempre medido a partir da baseline.
+//  Padrão: 0,60 / 1,00 / 1,20 / 1,60 / 1,80 / 2,00% (cada lado).
+//  Extras desmarcados: 0,80 / 2,20 / 2,60%.
+//
+//  Opção "Painel fixo na tela": mostra os níveis num quadro ancorado
+//  na tela, que NÃO some ao dar zoom / rolar o gráfico.
+// ===================================================================
+indicator("Price Levels by @anticovardia", "Price Levels by @anticovardia", overlay = true, max_lines_count = 100, max_labels_count = 100)
+
+// ─────────────────────────── Base ───────────────────────────
+gBASE = "Base"
+periodo       = input.string("Diario", "Periodo", options = ["Diario", "Semanal", "Mensal"], group = gBASE)
+baseline      = input.string("Fechamento", "Baseline", options = ["Fechamento", "Ajuste (settlement)"], group = gBASE, tooltip = "Fechamento = ultimo negocio do periodo anterior. Ajuste = preco de ajuste diario (B3) / settlement da bolsa. O modo Ajuste so tem efeito onde o TradingView possui esse dado (B3 WDO/WIN, futuros CME etc.); onde nao houver, o valor volta a ser o fechamento.")
+mostrarTextos = input.bool(true, "Mostrar textos nas linhas", group = gBASE)
+mostrarLinhas = input.bool(true, "Mostrar linhas", group = gBASE)
+
+gEST = "Estilo"
+corAncora = input.color(color.gray, "Cor BASELINE",     group = gEST)
+corAcima  = input.color(#e61e78,    "Cor niveis acima", group = gEST)
+corAbaixo = input.color(#14a087,    "Cor niveis abaixo", group = gEST)
+estOutras = input.string("Tracejada",  "Estilo linhas (niveis)", options = ["Solida", "Tracejada", "Pontilhada"], group = gEST)
+estAncora = input.string("Pontilhada", "Estilo linha BASELINE",  options = ["Solida", "Tracejada", "Pontilhada"], group = gEST)
+larguraLn = input.int(1, "Espessura", minval = 1, maxval = 5, group = gEST)
+tamFonte  = input.string("Grande", "Tamanho do texto", options = ["Minima", "Pequena", "Normal", "Grande"], group = gEST)
+
+// ────────────── Painel fixo na tela (não some no zoom) ──────────────
+gPNL = "Painel fixo na tela"
+painelOn  = input.bool(false, "Mostrar painel fixo (niveis nao somem no zoom)", group = gPNL)
+painelPos = input.string("Superior direito", "Posicao", options = ["Superior direito", "Superior esquerdo", "Inferior direito", "Inferior esquerdo", "Centro direito", "Centro esquerdo"], group = gPNL)
+painelTam = input.string("Normal", "Tamanho do texto do painel", options = ["Minima", "Pequena", "Normal", "Grande"], group = gPNL)
+painelPreco = input.bool(true, "Mostrar preco no painel", group = gPNL)
+
+// ─────────────────── Níveis (% da baseline) ───────────────────
+// Marque / desmarque cada nível. Simétrico: o mesmo % vale p/ os dois lados.
+gNIV = "Niveis (% da baseline)"
+n1on = input.bool(true,  "Nivel 1", inline = "n1", group = gNIV)
+n1pc = input.float(0.60, "%",       inline = "n1", step = 0.05, group = gNIV)
+n2on = input.bool(false, "Nivel 2", inline = "n2", group = gNIV)
+n2pc = input.float(0.80, "%",       inline = "n2", step = 0.05, group = gNIV)
+n3on = input.bool(true,  "Nivel 3", inline = "n3", group = gNIV)
+n3pc = input.float(1.00, "%",       inline = "n3", step = 0.05, group = gNIV)
+n4on = input.bool(true,  "Nivel 4", inline = "n4", group = gNIV)
+n4pc = input.float(1.20, "%",       inline = "n4", step = 0.05, group = gNIV)
+n5on = input.bool(true,  "Nivel 5", inline = "n5", group = gNIV)
+n5pc = input.float(1.60, "%",       inline = "n5", step = 0.05, group = gNIV)
+n6on = input.bool(true,  "Nivel 6", inline = "n6", group = gNIV)
+n6pc = input.float(1.80, "%",       inline = "n6", step = 0.05, group = gNIV)
+n7on = input.bool(true,  "Nivel 7", inline = "n7", group = gNIV)
+n7pc = input.float(2.00, "%",       inline = "n7", step = 0.05, group = gNIV)
+n8on = input.bool(false, "Nivel 8", inline = "n8", group = gNIV)
+n8pc = input.float(2.20, "%",       inline = "n8", step = 0.05, group = gNIV)
+n9on = input.bool(false, "Nivel 9", inline = "n9", group = gNIV)
+n9pc = input.float(2.60, "%",       inline = "n9", step = 0.05, group = gNIV)
+
+// ─────────────────────────── Base ───────────────────────────
+tfBase   = periodo == "Semanal" ? "W" : periodo == "Mensal" ? "M" : "D"
+usaAjuste = baseline == "Ajuste (settlement)"
+// settlement_as_close so afeta o close em 1D+ (que e o que pedimos aqui).
+baseId   = ticker.modify(syminfo.tickerid, settlement_as_close = usaAjuste ? settlement_as_close.on : settlement_as_close.off)
+baseVal  = request.security(baseId, tfBase, close[1], lookahead = barmerge.lookahead_on)
+baseTxt  = usaAjuste ? "BASELINE (ajuste)" : "BASELINE"
+isNewP   = timeframe.change(tfBase)
+
+var int curStart = na
+if isNewP or na(curStart)
+    curStart := time
+
+lnStyle = estOutras == "Solida" ? line.style_solid : estOutras == "Pontilhada" ? line.style_dotted : line.style_dashed
+jtStyle = estAncora == "Solida" ? line.style_solid : estAncora == "Tracejada"  ? line.style_dashed : line.style_dotted
+txSize  = tamFonte == "Minima" ? size.tiny : tamFonte == "Normal" ? size.normal : tamFonte == "Grande" ? size.large : size.small
+pnlSize = painelTam == "Minima" ? size.tiny : painelTam == "Pequena" ? size.small : painelTam == "Grande" ? size.large : size.normal
+pnlPos  = painelPos == "Superior esquerdo" ? position.top_left : painelPos == "Inferior direito" ? position.bottom_right : painelPos == "Inferior esquerdo" ? position.bottom_left : painelPos == "Centro direito" ? position.middle_right : painelPos == "Centro esquerdo" ? position.middle_left : position.top_right
+
+// ─────────────────────────── Desenho ───────────────────────────
+var array<line>  linhas = array.new<line>()
+var array<label> textos = array.new<label>()
+var table painel = na
+
+f_num(p) =>
+    math.abs(p - math.round(p)) < 0.005 ? str.tostring(p, "#") : str.tostring(p, "#.00")
+
+f_add(t1, t2, price, col, txt, styl) =>
+    if mostrarLinhas
+        array.push(linhas, line.new(t1, price, t2, price, xloc = xloc.bar_time, color = col, width = larguraLn, style = styl))
+        if mostrarTextos and txt != ""
+            array.push(textos, label.new(t2, price, txt, xloc = xloc.bar_time, style = label.style_none, textcolor = col, size = txSize))
+
+f_nivel(t1, t2, base, on, pc) =>
+    if on and pc > 0
+        f_add(t1, t2, base * (1 + pc / 100), corAcima,  "+" + f_num(pc) + "%", lnStyle)
+        f_add(t1, t2, base * (1 - pc / 100), corAbaixo, "-" + f_num(pc) + "%", lnStyle)
+
+// linha do painel; devolve o proximo indice de linha
+f_row(r, on, pc, base, side) =>
+    ret = r
+    if on and pc > 0
+        price = base * (1 + side * pc / 100)
+        col   = side == 1 ? corAcima : corAbaixo
+        sig   = side == 1 ? "+" : "-"
+        table.cell(painel, 0, r, sig + f_num(pc) + "%", text_color = col, text_size = pnlSize, text_halign = text.align_left)
+        if painelPreco
+            table.cell(painel, 1, r, str.tostring(price, format.mintick), text_color = col, text_size = pnlSize, text_halign = text.align_right)
+        ret := r + 1
+    ret
+
+if barstate.islast and not na(baseVal) and baseVal > 0 and not na(curStart)
+    for ln in linhas
+        line.delete(ln)
+    for lb in textos
+        label.delete(lb)
+    array.clear(linhas)
+    array.clear(textos)
+
+    t1 = curStart
+    t2 = time + (time - time[1]) * 60
+
+    f_add(t1, t2, baseVal, corAncora, baseTxt, jtStyle)
+    f_nivel(t1, t2, baseVal, n1on, n1pc)
+    f_nivel(t1, t2, baseVal, n2on, n2pc)
+    f_nivel(t1, t2, baseVal, n3on, n3pc)
+    f_nivel(t1, t2, baseVal, n4on, n4pc)
+    f_nivel(t1, t2, baseVal, n5on, n5pc)
+    f_nivel(t1, t2, baseVal, n6on, n6pc)
+    f_nivel(t1, t2, baseVal, n7on, n7pc)
+    f_nivel(t1, t2, baseVal, n8on, n8pc)
+    f_nivel(t1, t2, baseVal, n9on, n9pc)
+
+    // ── painel fixo na tela ──
+    if not na(painel)
+        table.delete(painel)
+        painel := na
+    if painelOn
+        painel := table.new(pnlPos, painelPreco ? 2 : 1, 20, border_width = 1)
+        r = 0
+        r := f_row(r, n9on, n9pc, baseVal, 1)
+        r := f_row(r, n8on, n8pc, baseVal, 1)
+        r := f_row(r, n7on, n7pc, baseVal, 1)
+        r := f_row(r, n6on, n6pc, baseVal, 1)
+        r := f_row(r, n5on, n5pc, baseVal, 1)
+        r := f_row(r, n4on, n4pc, baseVal, 1)
+        r := f_row(r, n3on, n3pc, baseVal, 1)
+        r := f_row(r, n2on, n2pc, baseVal, 1)
+        r := f_row(r, n1on, n1pc, baseVal, 1)
+        table.cell(painel, 0, r, baseTxt, text_color = corAncora, text_size = pnlSize, text_halign = text.align_left)
+        if painelPreco
+            table.cell(painel, 1, r, str.tostring(baseVal, format.mintick), text_color = corAncora, text_size = pnlSize, text_halign = text.align_right)
+        r := r + 1
+        r := f_row(r, n1on, n1pc, baseVal, -1)
+        r := f_row(r, n2on, n2pc, baseVal, -1)
+        r := f_row(r, n3on, n3pc, baseVal, -1)
+        r := f_row(r, n4on, n4pc, baseVal, -1)
+        r := f_row(r, n5on, n5pc, baseVal, -1)
+        r := f_row(r, n6on, n6pc, baseVal, -1)
+        r := f_row(r, n7on, n7pc, baseVal, -1)
+        r := f_row(r, n8on, n8pc, baseVal, -1)
+        r := f_row(r, n9on, n9pc, baseVal, -1)

@@ -17,6 +17,7 @@ from datetime import datetime
 from contextlib import contextmanager
 
 import config_backtest as cfg
+import log_execucao
 
 
 def _caminho_candles(ativo: str) -> Path:
@@ -239,44 +240,66 @@ def _processo_vivo(pid: int) -> bool:
     return True
 
 
-# Colunas de texto do candle que sao, na pratica, um punhado de rotulos
-# repetidos milhoes de vezes (2026-09-06, achado 04 da varredura de
+def salvar_candles(ativo: str, df: pd.DataFrame):
+    """Salva a série de candles consolidada (CSV+MT5+features) em Parquet."""
+    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
+    caminho = _caminho_candles(ativo)
+    if df.attrs:
+        # df.attrs guarda plumbing interno do pipeline de features (catálogo de
+        # clusters/zonas de S/R, arrays numpy) — nunca deve ser persistido, e
+        # to_parquet tenta serializar attrs como JSON, o que quebra com ndarray.
+        df = df.copy()
+        df.attrs = {}
+    # Compacta ANTES de gravar (2026-09-06, achado 04) por dois motivos:
+    # (1) o Parquet sai menor, guardando as 8 colunas de rótulo como dicionário
+    #     — o mesmo que `tamanho_candle`/`dp_qualidade` já faziam;
+    # (2) **de propósito, o DataFrame de quem chamou também fica compacto.**
+    #     Sem isso o ganho evaporava em 30 s: `run_backtest.
+    #     atualizar_incremental_silencioso` recalcula as features (e
+    #     `features.py` reescreve essas colunas como `object`) e devolve esse
+    #     mesmo df pro `estado['bases']` do `dashboard.py`, que segura a base
+    #     em memória pra sempre. Converter só na leitura cobria o boot e mais
+    #     nada. Efeito colateral benigno e verificado: o conteúdo é idêntico
+    #     (0 de 51 colunas divergentes rodando o pipeline inteiro nos dois).
+    df = _compactar_categoricas(df)
+    _salvar_parquet_atomico(caminho, df)
+    print(f"[persistencia] {ativo}: {len(df)} candles salvos em {caminho}")
+
+
+# Colunas de texto do candle que são, na prática, um punhado de rótulos
+# repetidos milhões de vezes (2026-09-06, achado 04 da varredura de
 # performance). Medido nas 6 bases reais: `estado['bases']` do `dashboard.py`
-# ocupava **558 MB**, e estas 8 colunas respondiam por ~65% disso — todas com
-# no MAXIMO 7 valores distintos, e tres delas (`fonte`, `janela_pregao`,
-# `sessao`) com UM valor so em algumas bases. Como `category`: 558 -> 198 MB,
-# ou seja **361 MB a menos** presos em memoria enquanto o dashboard vive.
+# ocupava **541 MB**, e estas 8 colunas respondiam por ~69% disso — todas com
+# no MÁXIMO 7 valores distintos, e três delas (`fonte`, `janela_pregao`,
+# `sessao`) com UM valor só em algumas bases. Como `category`: 541 -> 181 MB.
 #
 # SINCERIDADE SOBRE O QUE ISSO RESOLVE: medi o antes/depois ao vivo e a
-# LATENCIA nao mudou — a lentidao era o achado 01 (MT5 congelando o processo).
-# Isto vale por footprint, num PC com 15,4 GB e ~2 GB livres, nao como
-# aceleracao. Nao espere ganho de tempo daqui.
+# LATÊNCIA não mudou — a lentidão era o achado 01 (MT5 congelando o processo).
+# Isto vale por footprint, num PC com 15,4 GB e ~2 GB livres, não como
+# aceleração. Não espere ganho de tempo daqui.
 #
-# Por que e seguro (auditado antes de aplicar): as 8 colunas so recebem
-# atribuicao de COLUNA INTEIRA (`df['col'] = ...` em `features.py`,
+# Por que é seguro (auditado antes de aplicar): as 8 colunas só recebem
+# atribuição de COLUNA INTEIRA (`df['col'] = ...` em `features.py`,
 # `csv_loader`, `mt5_loader`, `dukascopy_loader`, `merge_fontes`), que
-# substitui a coluna e o dtype junto. Nao ha nenhum `df.loc[mask,'col'] = x`
-# parcial, que e o que estouraria com um valor fora do conjunto de categorias;
-# nem `groupby` nessas colunas (que mudaria semantica com `observed=False`);
-# nem uso de `.str`. Verificado tambem em execucao: rodando
-# `features.calcular_todos_features` sobre a base em object e em category, as
-# 51 colunas do resultado saem IDENTICAS (0 divergentes), e `extrair_metricas`
-# devolve as mesmas 33 chaves.
+# substitui a coluna e o dtype junto. Não há nenhum `df.loc[mask,'col'] = x`
+# parcial, que é o que estouraria com um valor fora do conjunto de
+# categorias; nem `groupby` nessas colunas (que mudaria semântica com
+# `observed=False`); nem uso de `.str`.
 _COLUNAS_CATEGORICAS_CANDLE = (
     'sessao', 'janela_pregao', 'tipo_candle', 'fonte',
     'fase_tendencia', 'dia_semana', 'saude_tendencia', 'estado_tendencia',
 )
 
-# Teto de seguranca: se uma coluna vier com MUITO valor distinto, `category`
-# deixa de compensar (guarda os rotulos + os codigos) e provavelmente nao e
-# mais um rotulo, e sim texto livre — nesse caso deixa como esta.
+# Teto de segurança: se uma coluna vier com MUITO valor distinto, `category`
+# deixa de compensar (guarda os rótulos + os códigos) e provavelmente não é
+# mais um rótulo, e sim texto livre — nesse caso deixa como está.
 _MAX_CATEGORIAS = 64
 
 
 def _compactar_categoricas(df: pd.DataFrame) -> pd.DataFrame:
-    """Converte as colunas de rotulo do candle pra `category`. Best-effort:
-    qualquer coluna que nao exista, nao seja `object` ou estoure o teto fica
-    exatamente como estava — isto NUNCA pode ser motivo de uma base nao
+    """Converte as colunas de rótulo do candle pra `category`. Best-effort:
+    qualquer coluna que não exista, não seja `object` ou estoure o teto fica
+    exatamente como estava — isto NUNCA pode ser motivo de uma base não
     carregar."""
     for col in _COLUNAS_CATEGORICAS_CANDLE:
         try:
@@ -289,42 +312,24 @@ def _compactar_categoricas(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def salvar_candles(ativo: str, df: pd.DataFrame):
-    """Salva a série de candles consolidada (CSV+MT5+features) em Parquet."""
-    cfg.PASTA_BASE_PROCESSADA.mkdir(parents=True, exist_ok=True)
-    caminho = _caminho_candles(ativo)
-    if df.attrs:
-        # df.attrs guarda plumbing interno do pipeline de features (catálogo de
-        # clusters/zonas de S/R, arrays numpy) — nunca deve ser persistido, e
-        # to_parquet tenta serializar attrs como JSON, o que quebra com ndarray.
-        df = df.copy()
-        df.attrs = {}
-    # Compacta ANTES de gravar (2026-09-06, achado 04) por dois motivos:
-    # (1) o Parquet sai guardando as 8 colunas de rotulo como dicionario — o
-    #     mesmo que `tamanho_candle`/`dp_qualidade` ja faziam;
-    # (2) **de proposito, o DataFrame de quem chamou tambem fica compacto.**
-    #     Sem isso o ganho evaporava em 30 s: `run_backtest.
-    #     atualizar_incremental_silencioso` recalcula as features (e
-    #     `features.py` reescreve essas colunas como `object`) e devolve esse
-    #     mesmo df pro `estado['bases']` do `dashboard.py`, que segura a base
-    #     em memoria pra sempre. Converter so na leitura cobria o boot e mais
-    #     nada.
-    df = _compactar_categoricas(df)
-    _salvar_parquet_atomico(caminho, df)
-    print(f"[persistencia] {ativo}: {len(df)} candles salvos em {caminho}")
-
-
 def carregar_candles(ativo: str) -> pd.DataFrame | None:
-    """Carrega a série de candles salva. Retorna None se ainda não existir."""
+    """Carrega a série de candles salva. Retorna None se ainda não existir.
+
+    O aviso é PERIÓDICO desde 2026-09-06 (achado 05 da varredura): esta
+    função é chamada por ativo a cada ciclo de 30 s de
+    `dashboard.carregar_bases`, e as 4 linhas somavam **101.276** no
+    `dashboard_stdout.log` (WDO 30.434, WIN 30.280, EURUSD e XAUUSD 20.281
+    cada). Note que salvar continua imprimindo sempre: escrita é evento,
+    leitura de rotina não é.
+    """
     caminho = _caminho_candles(ativo)
     if not caminho.exists():
         return None
     df = pd.read_parquet(caminho)
-    # Cobre os arquivos gravados ANTES desta mudanca, que ainda estao em
-    # `object` no disco — o `salvar_candles` so os converte quando houver uma
-    # regravacao.
     df = _compactar_categoricas(df)
-    print(f"[persistencia] {ativo}: {len(df)} candles carregados de {caminho}")
+    log_execucao.imprimir_periodico(
+        f'persistencia.carregar_candles.{ativo}',
+        f"[persistencia] {ativo}: {len(df)} candles carregados de {caminho}")
     return df
 
 
@@ -1886,5 +1891,12 @@ def apensar_ticks_periodo(ativo: str, df_ticks: pd.DataFrame):
             caminho = _caminho_ticks_dia(ativo, dia)
             caminho.parent.mkdir(parents=True, exist_ok=True)
             _salvar_parquet_atomico(caminho, combinado)
-            print(f"[persistencia] {ativo} {caminho.stem}: +{len(grupo)} ticks "
-                  f"(total agora: {len(combinado)})")
+            # Periódico (2026-09-06, achado 05): é o caminho do tick AO VIVO,
+            # chamado a cada flush do `ctrader_sync_worker` (30 s desde o
+            # achado 03) por ativo — o backfill histórico passa por aqui
+            # também. Eram 7.711 linhas só de US100 no `dashboard_stdout.log`,
+            # com o mesmo formato repetido pra cada símbolo da corretora.
+            log_execucao.imprimir_periodico(
+                f'persistencia.apensar_ticks.{ativo}',
+                f"[persistencia] {ativo} {caminho.stem}: +{len(grupo)} ticks "
+                f"(total agora: {len(combinado)})")

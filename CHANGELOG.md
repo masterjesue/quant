@@ -218,6 +218,165 @@ numa branch compartilhada.
 
 ---
 
+## 2026-09-09 — Fecha o achado 05: o launcher passou a rotacionar (a peça que faltava)
+
+A entrada de 2026-09-08 logo abaixo deixou **uma peça de fora**, e não por
+decisão técnica: as ferramentas de escrita da sessão foram negadas para a
+extensão `.pyw`, então `iniciar_headless.pyw` ficou sem a mudança. Ele vale
+**188 dos 432 MB** do achado — é quem abre `dashboard_stdout.log` e
+`dashboard_stderr.log`. Causa da negação, diagnosticada agora: a lista `allow`
+do `.claude/settings.json` cobre `Edit(*.py)`, `*.md`, `*.json`, `*.yaml`,
+`*.yml` — **`.pyw` nunca entrou**; combinado com `defaultMode: "dontAsk"` no
+`settings.local.json`, toda edição naquele arquivo é recusada em silêncio, sem
+nem chegar a perguntar. Não é regra de proteção (a lista `deny` trata de
+`rm -rf`, `git push` e credenciais), é lacuna.
+
+**A mudança.** Os dois `open(..., "a")` crus deram lugar a
+`log_execucao.instalar_rotacao_stdio(PASTA_LOGS, prefixo="dashboard")`, e o
+`sys.path.insert(0, str(BASE))` **subiu para antes do import** — `log_execucao`
+mora na raiz do projeto e, sob `pythonw.exe`, o diretório do script não entra
+no path sozinho. Essa ordem não é cosmética: invertida, o launcher morre no
+boot **sem deixar rastro nenhum**, porque ainda não existe `stderr` para
+registrar o `ImportError`. É o modo de falha mais caro possível neste arquivo,
+então virou asserção de teste em vez de comentário.
+
+**Verificação.** `testes/teste_log_execucao.py` ganhou a seção 8 (10 casos
+novos, 54 no total): as duas asserções de ordem, a ausência dos `open()` crus,
+e uma execução de verdade do prefixo do launcher — o arquivo real é lido,
+cortado antes do bloco que lança NinjaTrader/MT5/cTrader e executado com
+`PASTA_LOGS` desviada pra scratch, conferindo que `sys.stdout`/`sys.stderr`
+saem como `EscritorRotativo` e que o banner de início e as duas linhas de
+teste chegam nos arquivos certos. As asserções de ordem foram **testadas por
+mutação** (inverter `sys.path`/`import` no arquivo derruba a suíte, exit 1) —
+sem isso seriam duas comparações que passam por acidente. Regressão das 41
+suítes: as mesmas 4 falhas já registradas em `PENDENCIAS.md`, nenhuma nova.
+
+**Ainda aberto (é decisão do Jesué, não código):** o passivo de log já gravado
+não foi apagado — rotação só põe teto daqui pra frente, não trunca o que já
+está lá. Ver `PENDENCIAS.md`.
+
+---
+
+## 2026-09-08 — Log de execução: 432 MB sem rotação, e o que estava soterrado neles (achado 05)
+
+Quinto achado da varredura de performance de 2026-09-06. Novo módulo
+`log_execucao.py`.
+
+**O estado encontrado.** Três arquivos de log, nenhum com rotação, todos
+dentro da pasta sincronizada pelo OneDrive:
+
+| arquivo | tamanho | linhas |
+|---|---|---|
+| `log_sync_posicoes.log` | 244,4 MB | — |
+| `logs_execucao/dashboard_stderr.log` | 129,9 MB | 1.040.098 |
+| `logs_execucao/dashboard_stdout.log` | 58,2 MB | 702.354 |
+| **total** | **432,5 MB** | |
+
+**O erro que quase cometi: tratar isso como problema de tamanho.** Rotacionar
+sozinho teria feito o log GIRAR MAIS RÁPIDO e jogar fora justamente o que
+interessa — porque o arquivo era 95% repetição. Classificando as 1.040.098
+linhas do stderr por família, **637.245 eram log de acesso do Werkzeug**
+(`"POST /_dash-update-component" 200`, uma por callback do Dash) e **348.838
+eram o mesmo `FutureWarning` de `pd.concat`**. Sobravam 54.015 linhas de
+conteúdo real, numa proporção de 1 : 18. As duas ocorrências que a varredura
+tinha listado como achados reais — o contrato vencido WINQ26 e 1.559
+`IndexError` de callback — estavam nessa minoria. **Por isso a régua aqui foi
+"repetição não informa", e não "arquivo grande é ruim".** Nenhuma das medidas
+abaixo apaga um evento novo.
+
+**(1) Poda do log de acesso — `_FiltroAcessoWerkzeug`.** Derruba só requisição
+**bem-sucedida** (2xx e 304). O caminho óbvio seria
+`getLogger('werkzeug').setLevel(WARNING)` e seria **errado**: o Werkzeug loga
+TUDO em INFO, inclusive o 500 (ver `werkzeug/serving.py:log_request`, que
+termina em `self.log("info", ...)` para qualquer código). Subir o nível
+calaria exatamente o diagnóstico. Medido passando o arquivo real pelo filtro
+real: **637.245 → 1.689 linhas, e as 1.689 sobreviventes são todas 500** — ou
+seja, o filtro isolou sozinho o conjunto exato dos erros de callback.
+
+**(2) Deduplicação de aviso — `deduplicar_avisos`.** Um `FutureWarning` não
+deveria repetir: o filtro padrão do Python já mostra cada aviso uma vez por
+(mensagem, categoria, módulo, linha). Só que esse controle vive no
+`__warningregistry__` de cada módulo e é **invalidado inteiro toda vez que
+alguém mexe em `warnings.filters`** — e pandas/pyarrow usam `catch_warnings()`
+internamente, inclusive em cada ida ao Parquet. Na prática o registro nascia
+zerado quase toda vez. A deduplicação passou a ser feita num `showwarning`
+nosso, com estado que biblioteca nenhuma alcança. Como `showwarning` só é
+chamado DEPOIS de os filtros decidirem mostrar, isso reduz repetição e nunca
+esconde um local novo. Medido: **348.838 → 94 linhas (47 locais distintos)**.
+**Correção de inventário**: a varredura falava em "18 call-sites" de
+`pd.concat`; os locais que de fato avisam são **47**.
+
+**(3) Espaçamento das linhas de estado — `imprimir_periodico`.** As linhas que
+loop de fundo repete a cada ciclo passaram a sair no máximo 1x por 5 min por
+chave (`LOG_INTERVALO_REPETICAO_SEGUNDOS`). O que isso corta no stdout:
+
+| linha | ciclo | ocorrências | depois |
+|---|---|---|---|
+| `[gerenciador_processos] porta 8090 já ocupada` | 15 s | 41.115 | 20x menos |
+| `[persistencia] {ativo}: N candles carregados` | 30 s | 101.276 | 10x menos |
+| `[mt5_loader] {ticker}: negociação ativa confirmada` | 30 s | 79.876 | 10x menos |
+| `[mt5_loader] Contrato vigente para {prefixo}` | 30 s | 19.972 | 10x menos |
+| **total das 4 famílias** | | **242.239** | **~22.200** |
+
+O detalhe que faz isso ser seguro é a **chave**: ela inclui o que distingue
+uma ocorrência da outra (ativo, ticker, porta). O "contrato vigente" tem o
+ticker na chave, então no dia da **rolagem de contrato** — o único dia em que
+essa linha é notícia — ela sai na hora, sem herdar o silêncio do contrato
+anterior. E `esquecer_periodico` reabre a janela em mudança de estado: quando
+o supervisor de fato RELANÇA o worker, o próximo "porta ocupada" é impresso
+imediatamente, registrando a transição. Escrita continua imprimindo sempre —
+só a LEITURA de rotina foi espaçada.
+
+**(4) Rotação, aí sim.** `EscritorRotativo` (para os `sys.stdout`/`sys.stderr`
+crus do `iniciar_headless.pyw`, que são objetos file-like e não handlers do
+`logging`) e `handler_rotativo` (para os 4 loggers nomeados). Teto de 20 MB x
+3 backups por arquivo. Com o ruído removido, 20 MB deixaram de ser ~2 h de
+execução e passaram a cobrir semanas.
+
+Duas garantias do `EscritorRotativo` que valem mais que a rotação: ele
+**nunca levanta exceção pro chamador** (é o `sys.stdout` de um processo com
+dezenas de threads de fundo, e o `CLAUDE.md` já registra um `UnicodeEncodeError`
+num `print()` matando thread de fundo em silêncio) e, se o rename falhar —
+OneDrive/antivírus segurando o arquivo, caso clássico no Windows —, ele
+**espera 60 s antes de tentar de novo**, senão cada linha escrita pagaria uma
+tentativa de rotação num arquivo que já passou do teto.
+
+**Bug estrutural achado no caminho: dois processos escrevendo no mesmo
+arquivo.** `dashboard.py` e `ctrader_sync_worker.py` — processos separados —
+abriam os dois o MESMO `log_sync_posicoes.log` em append. Era de propósito
+(ter um lugar só pra diagnosticar), mas além do risco de linha entrelaçada,
+**arquivo compartilhado é impossível de rotacionar no Windows**: o rename
+falha enquanto o outro processo mantém o handle aberto. O worker passou a
+escrever em `log_sync_ctrader_worker.log`. Efeito colateral bom: agora dá pra
+saber de QUAL processo veio a linha, o que antes não dava.
+
+**O `IndexError` de callback NÃO é bug vivo — investigado e arquivado.** As
+1.559 ocorrências dentro do `_prepare_grouping` do Dash se concentram assim:
+**1.625 dos 1.689 erros (96%) caem todos em 19/08**, em blocos de exatamente
+17 erros a cada 2-3 minutos por horas seguidas. Isso é uma **aba de navegador
+esquecida aberta** disparando seus `dcc.Interval` contra um servidor que
+reiniciou com assinatura de callback diferente — o cliente manda menos
+entradas do que o servidor espera e o `flat_data[ind]` estoura. Os
+`KeyError: "Callback function not found for output ..."` (109 no total) são a
+mesma classe. Última ocorrência isolada em 26/08; **zero na execução de
+06/09**. Não há correção de código a fazer.
+
+**Verificação.** Novo `testes/teste_log_execucao.py` (47 casos) — a maioria
+NEGATIVA de propósito, provando o que continua saindo: 404/500 passam, linha
+que não é de acesso passa, chave diferente não herda silêncio, local novo de
+aviso sempre sai, falha de escrita e rename bloqueado não derrubam nada.
+Prova adicional de ponta a ponta contra um servidor Werkzeug real (3x 200 +
+1x 404 + 1x 500): os três 200 sumiram, o 404 e o 500 ficaram, e o traceback
+completo do 500 continuou indo pro stderr pelo logger do Flask.
+
+**Não mexido de propósito**: o `FutureWarning` do `pd.concat` em si. São 47
+locais, todos em código que grava dado real (`persistencia.py`,
+`diario_trade.py`, `contas_ativos.py`), e a mudança de comportamento do
+pandas 3 é de determinação de **dtype** — migração com teste próprio, não
+efeito colateral de arrumar log. Registrado em `PENDENCIAS.md`.
+
+---
+
 ## 2026-09-06 — Tick: para de gravar 1.071 símbolos que o sistema não usa (achado 03)
 
 Terceiro achado da varredura. `ctrader_openapi_loader._assinar_cotacoes` assina
@@ -449,6 +608,605 @@ dashboard sem erros, Quant Lab conferido na tela.
 `config_backtest.py` (valores iguais hoje, mas vale o bloco de baixo — editar o
 de cima não tem efeito). Deixei um aviso no arquivo em vez de remover a
 duplicata junto com esta correção.
+
+---
+
+## 2026-09-02 — Indicador Price Levels **v2** (as 3 plataformas), fundamentado nos estudos
+
+Implementado em `indicadores/Price Levels/`, ao lado da v1 (que continua
+funcionando — a v2 não substitui, roda em paralelo pra comparação no gráfico):
+`PriceLevels_Anticovardia_v2_TradingView.pine`, `_v2_cTrader.cs`,
+`_v2_ProfitPro.src`, `README_v2.md`.
+
+**Três mudanças, cada uma vindo de um achado:**
+1. **Régua = ADR (14 pregões), não % fixo.** Normalizado por ADR o perfil é o
+   mesmo nos 6 ativos (corr. média +0,953). O modo `% fixo (legado v1)` ficou
+   disponível pra comparar lado a lado.
+2. **Faixas padrão 0,45 / 0,65 / 0,95 / 1,25 ×ADR** (6 slots em vez de 9 — não
+   vale gastar precisão, a curva é lisa e nenhum % redondo é especial).
+3. **Rótulo = frequência de toque** (`−0,65 ADR · 29%`), interpolada de uma curva
+   medida embutida nos três arquivos. Erro da interpolação contra a medição real:
+   **0,0 a 0,4 ponto**. Mais **caixa de valor justo** (~50% do tempo), com
+   meia-largura por ativo (B3 ~0,36; FX ~0,22; US100 ~0,17).
+
+**Confirmação que vale registrar:** no WIN de hoje (ADR 3.205 pts = 1,78% do
+preço), `0,65×ADR = 1,16%` e `1,25×ADR = 2,22%` — praticamente os níveis de
+1,20% e 2,00% que o Jesué já usava na v1. Na volatilidade *média* do WIN
+(1,51%), `0,65×ADR ≈ 0,98%` — o `±1,00%` dele. **Os níveis que ele achou
+empiricamente estavam certos; o que faltava era deixá-los escalar com a
+volatilidade em vez de travar em % fixo.**
+
+O `README_v2.md` documenta também o que foi testado e **rejeitado** (vantagem
+operacional da região, direção por posição, projeção de extensão do dia), pra
+não ser pedido de volta como se fosse omissão.
+
+---
+
+## 2026-09-01 — `estudos/perfil_regioes.py` — o estudo certo: barato/caro é DESCRIÇÃO, não previsão
+
+**Correção de rumo, pedida pelo Jesué.** Os três estudos anteriores erraram o alvo:
+`price_regions` e `confluencia` perguntavam "se eu entrar aqui, dá lucro?";
+`mapa_extremo` perguntava "isto vai ser o fundo?". As duas são perguntas de
+PREVISÃO — e por isso tudo colapsava em "não tem borda". Mas a tarefa nunca foi
+indicador de sinal: é **marcar no gráfico onde o preço está barato e caro**, que é
+uma afirmação sobre onde o preço está na DISTRIBUIÇÃO. Mesma natureza de Value Area,
+VWAP ± desvio, banda de Bollinger — descrevem contexto, não preveem retorno.
+
+**O que se mede (tudo descritivo, por faixa de 0,1×ADR de distância do fechamento
+de D-1):** % do tempo do pregão gasto na faixa (ACEITAÇÃO — preço que o mercado
+aceita é preço onde ele fica; caro/barato é atravessado depressa), % dos pregões que
+visitam, % dos pregões em que o MÍNIMO do dia cai ali, idem MÁXIMO, percentil
+empírico, e % que fecha do outro lado da referência.
+
+**Validação certa pra mapa descritivo — ESTABILIDADE, não walk-forward de lucro:**
+- entre anos: correlação média **+0,96 a +0,98** em todos os 6 ativos
+- **entre ativos, normalizado por ADR: +0,953** (WIN×WDO +0,989; XAU×JPY +0,997)
+
+Ou seja: **o mesmo perfil em 6 ativos de 2 mercados.** É regularidade de estrutura
+de mercado, não peculiaridade do WIN. É o achado mais forte da sessão.
+
+**O mapa (média dos 6 ativos, em múltiplos de ADR a partir do fechamento anterior):**
+
+| faixa | % do tempo | % dos dias que visita | % dos fundos do dia | % dos topos |
+|---|---|---|---|---|
+| −1,05 | 0,8 | 12 | 2,8 | 0,0 |
+| −0,45 | 3,7 | 42 | 8,5 | 0,2 |
+| −0,05 | 12,1 | 81 | 12,6 | 2,8 |
+| +0,05 | 12,7 | 82 | 3,1 | 11,1 |
+| +0,45 | 3,8 | 44 | 0,4 | 8,1 |
+| +1,05 | 0,9 | 13 | 0,1 | 3,0 |
+
+Percentis de tempo: 10% em −0,64 · 25% em −0,29 · 75% em +0,22 · 90% em +0,58 ADR.
+Extremos do dia: 50% dos fundos acima de −0,43; 75% acima de −0,78; 90% acima de
+−1,19 (espelhado nos topos).
+
+**As 4 zonas que saem disso, e que é o que vai pro gráfico:**
+1. **Valor justo** (−0,3 a +0,25 ADR) — ~50% do tempo. Nem caro nem barato.
+2. **Desconto/prêmio moderado** (até ∓0,8) — visitado em 25–45% dos dias, ~30% dos
+   extremos se formam aqui.
+3. **Desconto/prêmio forte** (até ∓1,2) — visitado em 12–25% dos dias.
+4. **Extremo** (além de ∓1,2) — menos de 10% dos pregões chegam.
+
+O lastro que o indicador passa a poder mostrar é o **percentil de tempo**:
+"este preço está no percentil 10 — historicamente o mercado passou só 10% do pregão
+abaixo daqui". É verificável, estável, e não é promessa de retorno.
+
+---
+
+## 2026-09-01 — Estudo 4 (`estudos/confluencia.py`) + **CORREÇÃO do `price_regions`: a vantagem era da referência de entrada**
+
+**O achado que corrige o relatório anterior.** `confluencia.py` mede a mesma
+grandeza de `price_regions.py` (`excursão de volta − excursão de continuação`, em
+ATR) mas a partir do **fechamento da barra que chega na região**, e não do **centro
+da região**. Diagnóstico isolando só essa variável, tudo o mais igual:
+
+| ativo | do centro da região | do fechamento da barra |
+|---|---|---|
+| WIN | +0,112 | −0,048 |
+| WDO | +0,146 | −0,020 |
+| XAUUSD | +0,097 | −0,093 |
+| US100 | +0,151 | −0,020 |
+| USDJPY | +0,111 | −0,057 |
+
+**A referência de entrada inverte o sinal.** (Contar toda chegada em vez de só o 1º
+toque do dia reduz a magnitude pela metade, mas não inverte — o que inverte é de que
+preço se mede.)
+
+**Por quê.** O centro da região é um preço que, na barra do toque, o mercado acabou
+de alcançar — está no extremo daquela barra na direção da chegada. Medir o caminho de
+volta a partir de um extremo local é mecanicamente favorável. E não é um preço que se
+consegue: quando você sabe que a barra tocou, ela já fechou.
+
+**Por que o nulo de permutação não pegou** (a lição de método, e é a mais cara desta
+sessão): o nulo embaralhava a *baseline* — onde as regiões ficam — mas a mecânica de
+entrada no centro estava presente igual no real e no sorteado. **O nulo controlava
+"onde", não "como se entra".** Nulo bom tem que embaralhar a coisa cuja contribuição
+você quer medir; se a mecânica de medição sobrevive intacta nos dois braços, ela
+passa direto.
+
+**O que continua de pé do relatório anterior:** que nenhum % redondo é especial e que
+a distância não discrimina. Essas comparam regiões entre si sob a MESMA mecânica, e o
+viés se cancela. Cai a afirmação de que a região sozinha tem borda operável.
+Relatório publicado atualizado com a correção no topo.
+
+**Estudo 4 propriamente — confluência.** Cinco condições pré-registradas (S/R do
+`pivo_imediato_*`, gatilho de pin, exaustão, dia esticado, 1º toque), medidas por
+ganho marginal sobre o complemento, IC por bootstrap em blocos por dia, e o teste
+principal sendo **consistência de sinal entre os 6 ativos** (foi o que denunciou o
+Estudo 1). Resultado:
+
+- **base negativa em todos** (−0,005 a −0,091): comprar/vender a região no escuro
+  perde, medido de forma realista.
+- **gatilho de pin — a única com acordo entre ativos**: 5/6 positivos, ganho médio
+  **+0,026 ATR** (US100 +0,082, WDO +0,048, USDJPY +0,030, EUR +0,021, XAU +0,014;
+  WIN é a exceção, −0,039 com n=158). Bate com o `just_confluencia`, que já dizia que
+  o edge era o candle, não a região. Mas é pequeno e a amostra por ativo é fina
+  (99–309 toques).
+- **S/R junto da região**: 3/6 — inconsistente.
+- **dia esticado**: 3/6 — inconsistente.
+- **exaustão** e **1º toque**: 1/6, e a média é negativa.
+
+`delta`/`vol_comprador` ficaram fora: 93% nulos (só há tick recente).
+
+---
+
+## 2026-09-01 — Estudo 1 do roteiro: Mapa de extremo do dia (`estudos/mapa_extremo.py`) — **negativo na pergunta principal**
+
+**A pergunta.** "O preço está aqui, nesta hora, com o dia já tendo andado tanto —
+qual a chance de este ser o ponto mais barato que vou ver hoje?" Alvo binário por
+barra: o preço não vai mais que 0,10×ADR abaixo do fechamento desta barra dentro do
+horizonte (60 min, e resto do dia). Eixos: distância da baseline em ADR × posição
+dentro do range do dia × ADR já consumido × hora.
+
+**Rigor aplicado** (o que faltava antes): IC por **bootstrap em blocos por dia** —
+barras do mesmo dia não são independentes, então 56 mil barras do WIN valem ~530
+observações de verdade; validação **por ano** com curva de calibração (previsto ×
+realizado) fora da amostra; e o viés direcional medido com bootstrap **pareado**
+(as duas taxas nos mesmos dias reamostrados), porque a diferença é o que informa —
+`piso` e `teto` altos ao mesmo tempo só querem dizer "preço parado", não "barato".
+
+**Resultado — separar duas coisas que o mapa mistura:**
+
+1. **O quanto o preço vai se mexer: PREVISÍVEL.** A taxa-base varia muito e de forma
+   estável por ativo (B3 ~50%, XAU/EUR ~60%, USDJPY ~63%, US100 ~64%) e calibra bem
+   fora da amostra nos ativos com base grande — US100 previu amplitude 0,308 e
+   realizou 0,286; USDJPY previu 0,157 e realizou 0,176. Isso é agrupamento de
+   volatilidade, e é real.
+2. **PARA QUE LADO — barato ou caro: NÃO previsível pela geometria.** Só
+   **23 de 178 células** (12,9%) têm viés direcional com IC fora do zero — contra
+   ~5% que o acaso daria a 95%, e sem correção pra 178 comparações. Pior: as células
+   significativas **se contradizem entre ativos**. `−1,0 a −0,6 ADR | fundo do dia`
+   sai "caro" no WIN e "barato" no EURUSD; `+0,3 a +0,6 | 40–60%` sai "barato" no
+   XAU e no JPY e "caro" no EUR. Efeitos de ±0,03 a ±0,12, os maiores nas menores
+   amostras. É ruído com cara de mapa.
+
+**Conclusão que redireciona o trabalho:** onde o preço está — em relação ao
+fechamento de ontem e ao range de hoje — **não diz se ele está barato ou caro**.
+Geometria sozinha não responde. O indicador pode honestamente mostrar "expectativa
+de movimento"; não pode afirmar barato/caro a partir de posição.
+
+Isso sobe a prioridade do **Estudo 4 (confluência com o motor de features)** — S/R
+(`pivo_imediato_*`), gatilho de candle, fase de tendência, delta — que é onde o
+`just_confluencia` já tinha achado borda de verdade (+0,198R no WIN). E do
+**Estudo 3 (gap/regime)**, porque o único eixo que se mostrou previsível aqui foi o
+de volatilidade.
+
+---
+
+## 2026-09-01 — Regiões de preço (`estudos/price_regions.py`) — o estudo que o anterior deveria ter sido
+
+**Por que refazer.** O Jesué leu o relatório de `price_levels.py` e disse, com razão,
+que não concluía nada. Três erros meus: (a) medi TAXONOMIA (rejeição/impulsão/…) em
+vez de vantagem econômica — saber que 41% dos toques são "impulsão" não muda decisão
+nenhuma, e o rótulo dependia mais da janela `Z` que do mercado; (b) medi o nível
+ISOLADO e INCONDICIONAL, promediando todos os contextos, o que garante achar nada — e
+esse achado já estava no repo (`just_confluencia_3etapas`: *"só região = borda ZERO;
+o edge é o candle + confluência"*); (c) o score normalizado dentro do ativo SEMPRE
+produz um "melhor nível", inclusive em ruído puro, porque nunca teve hipótese nula.
+
+**O que mudou.** Grandeza nova, econômica e com sinal:
+`vantagem = E[excursão de volta − excursão de continuação]`, em unidades de ATR do dia.
+Região (banda de 0,10×ADR), não linha. Sem stop/alvo — MFE×MAE já ranqueia sem ter
+onde curve-fittar. IC por bootstrap. E os dois nulos que faltavam: **permutação**
+(cada dia recebe a baseline de outro dia sorteado, 30×) e **deslocamento** (redondo vs
+deslocado em 0,05%, banda estreita). Grid duplo: % fixo × múltiplos de ADR.
+
+**Resultado (6 ativos, 2 mercados).**
+1. **Existe vantagem de reversão e ela sobrevive ao acaso** — excesso sobre o nulo
+   +0,110 (WIN) · +0,160 (WDO) · +0,138 (US100) · +0,127 (USDJPY) · +0,186 (EURUSD,
+   amostra fina) · +0,053 (XAUUSD, o fraco). 42/43 regiões do WIN com excesso positivo.
+   O nulo de fato produz +0,00 a +0,06 sozinho — viés geométrico conhecido (do extremo
+   do caminho, a volta é mecanicamente maior). O que vale é o excesso.
+2. **Não existe número redondo mágico** — redondo × deslocado empatam nos 6 ativos
+   (WIN 0,033 vs 0,035; US100 0,054 vs 0,054). A curva também é lisa, sem degrau em
+   0,50/1,00/1,50%.
+3. **A distância não discrimina** — em % fixo a curva sobe (+0,03 → +0,27), mas isso é
+   SELEÇÃO: só dia de amplitude grande chega a 2,3%. Medindo a distância em ADR, a
+   vantagem fica plana entre 0,10 e 0,18 em toda a faixa.
+
+**Consequência pro indicador:** marcar por múltiplos de ADR (auto-escala por ativo) em
+vez de % fixo; não gastar precisão em passo de 0,10%; e a próxima busca é por
+**contexto** (quanto o dia já andou, 1º toque, hora, velocidade da chegada, confluência
+S/R), não por qual %.
+
+**Ressalva registrada no relatório:** vantagem é MFE−MAE = POTENCIAL, não lucro.
+Virar dinheiro exige a etapa de stop/alvo com custo e validação fora da amostra.
+
+Relatório: https://claude.ai/code/artifact/07d8f7d2-91c4-4575-8c7b-6659cf256bba
+
+---
+
+## 2026-09-01 — Backtest "Price Levels Anticovardia" (`estudos/price_levels.py`) + suporte a CSV de 1 min
+
+**Motor.** Implementa `BACKTEST_Price_Levels_Anticovardia.md`: mede em quais
+variações % fixas de uma baseline (fechamento do pregão anterior) o preço
+mais reage — sem simular trade. Grid de 58 níveis (± 0,20% a 3,00%, passo
+0,10%), classificação do 1º toque de cada nível/dia em rejeição / impulsão /
+reteste / rompimento falso / consolidação / neutro (janela Z=60min, prioridade
+da spec §5.2), score 0–100 (spec §8, com `relevancia` virando GATE de amostra
+em vez de componente aditivo — senão ±3% tocado em 2% dos dias, n=10,
+encabeçava o ranking), robustez X/Y/Z/C, walk-forward anual, confundidor de
+tendência maior (H1). Baseline B (preço de ajuste) fora de escopo — não há
+série de settlement (ver `FONTES_DADOS_BACKTEST_PriceLevels.md`). `--tf 5`
+(parquet) / `--tf 1` (CSV do Profit). Segue as invariantes de `estudos/`
+(READ-ONLY, sem exclusão silenciosa, anti-lookahead por assert de `comum.py`).
+
+**Resultado WIN/WDO M5 (~2 anos): premissa NÃO sustentada.** O preço IMPULSA
+através dos níveis % fixos ~2× mais do que os respeita (impulsão ~40% vs
+reação útil ~20%); nenhum % se destaca (scores dos níveis confiáveis todos
+parecidos); walk-forward instável. Consistente com o backtest mecânico do
+JUST (2026-08-30): "% como gatilho isolado perde".
+
+**`csv_loader.py`.** Passou a entender o export de **1 minuto** do ProfitChart,
+que difere do de 5 min: (a) SEM linha de cabeçalho, (b) vírgula decimal com
+pontos cheios (`182355,00`) em vez de ponto-decimal comprimido (`174.620` ->
+174.62). O `FATOR_ESCALA_CSV` do WIN (×1000) agora só se aplica quando o
+pandas leu o preço como float por causa do ponto — no formato de 1 min ele
+estragaria (bug de 1000×). Detecção por `_serie_veio_com_virgula` +
+`_ler_profit_bruto`. Os CSVs de 1 min vivem em `data/`, não `data/csv/`.
+
+---
+
+## 2026-09-01 — Motor forex Dukascopy (`dukascopy_loader.py`) — candle M5 histórico fundo pro Quant Lab
+
+**Contexto.** Levantamento de dados pro backtest "Price Levels Anticovardia"
+(`BACKTEST_Price_Levels_Anticovardia.md`) mostrou que as fontes atuais são
+rasas: cTrader/IC Markets só tem XAU/EUR desde 2020; MT5/BTG só cobre B3 e
+ainda por cima raso (5m ~6 meses/contrato, M1 ~30 dias); MNQ não tem fonte
+programática nenhuma (NinjaTrader ATI não expõe candle histórico). Pesquisa
+(ver `FONTES_DADOS_BACKTEST_PriceLevels.md`) fechou no **arquivo público bi5
+da Dukascopy** — sem login, XAU/EUR desde 2003, índice Nasdaq
+(`USATECHIDXUSD`) desde 2011, confirmado ao vivo.
+
+**O que mudou.**
+- **`dukascopy_loader.py`** (novo) — baixa `datafeed.dukascopy.com/.../BID_candles_min_1.bi5`
+  (diário, 1440 registros/dia, mês 0-indexado), decodifica (LZMA; registro
+  24 B `>iiiii f` = offset_seg, **O, C, L, H**, vol; preço inteiro ÷ escala
+  do ativo), agrega **M1→M5** (o `_candles_min_5` não existe no servidor).
+  Contrato de saída idêntico a `ctrader_openapi_loader.buscar_historico`.
+  Backoff exponencial + teto de 4 workers — o servidor dá 429/503 sob rajada.
+  `baixar_ticks()` é stub documentado (Fase 2).
+- **`config_backtest.py`** — bloco `DUKASCOPY_*` (base URL, `ATIVOS_DUKASCOPY`
+  = XAUUSD/EURUSD/US100/GBPUSD/USDJPY, mapa símbolo, tabela de escala validada
+  no "Passo 0", lookback). `ATIVOS_QUANT_LAB` ganha os 3 novos; `MOEDA_ATIVO`/
+  `UNIDADE_PONTUACAO_ATIVO`/`TAMANHO_PIP` ganham entradas dos forex.
+- **`run_backtest.py`** — `--setup-dukascopy [--anos N]` e `--atualizar-dukascopy`
+  (espelham o par `--setup-ctrader`/`--atualizar-ctrader`).
+- **`contas_ativos.py`** — `_seed_ativos` semeia os 3 novos (fresh install);
+  `garantir_ativos_dukascopy()` migra catálogo já existente (idempotente,
+  chamado no topo de `rodar_setup_dukascopy`).
+
+**Decisões (Jesué, 2026-09-01).** XAUUSD/EURUSD são **re-source**: o histórico
+passa a vir da Dukascopy (muito mais fundo); cTrader fica só pra cotação ao
+vivo. US100 entra como **proxy do MNQ** (é o CFD `USATECHIDXUSD` — 23h/dia,
+sem RTH, sem settlement; recortar RTH na análise). GBPUSD/USDJPY entram
+porque é barato (mesma lib). v1 é **só M5** — painel Forex dedicado e o motor
+multi-timeframe (5m/1m/15s, via `baixar_ticks`) ficaram anotados como **P1**
+em `PENDENCIAS.md`.
+
+---
+
+## 2026-08-29 — Fase 4.6: um modelo de salvamento só, decidido pela natureza do registro
+
+Último item aberto do plano de UX/Design. Auto-save por campo e botão
+"Salvar" conviviam no mesmo app desde sempre, escolhidos tela a tela sem
+critério. A pergunta que ficou pendente pro Jesué era "auto-save em tudo ou
+botão em tudo?" — e a resposta é que a pergunta estava mal posta: os dois
+estão certos, para coisas diferentes.
+
+**A regra** (agora em CLAUDE.md, seção "Save model"): decide a natureza do
+registro, não o gosto de quem escreveu a tela.
+
+- Registro que **já existe**, ou que é identificado por algo que não seja o
+  formulário estar completo — trade editado, posição, nota, o check-in de
+  uma data, o checklist do dia → **auto-save por campo**. Um estado
+  meio-preenchido aqui é significativo, e o campo é a unidade de intenção.
+- Formulário que **cria** uma entidade que não existe até estar completa —
+  Novo Trade, novo registro da Roda da Vida, "Adicionar X" dos cadastros →
+  **botão explícito**. Auto-save ali fabricaria registro-lixo a partir de
+  campo meio digitado, e não há estado intermediário válido pra persistir.
+
+**Check-in do Dia perdeu o botão.** É o caso canônico do primeiro grupo: a
+data identifica o registro, ele não precisa estar completo pra valer, e o
+campo de gratidão/observações é texto longo — a mesma classe de dado que já
+se perdeu aqui (nota apagada no Alt+Tab, 2026-08-03).
+
+**35 call-sites de salvamento passaram a emitir toast**, não só o span de
+11px ao lado do botão. Os 9 cadastros, Novo Trade, Roda da Vida e o
+Check-in. `_status_ok`/`_status_alerta` devolvem exatamente o que
+`_texto_com_icone` devolvia, então **nenhum callback ganhou Output** — o
+toast sai por `set_props`, que não muda assinatura e não entra na auditoria
+de acoplamento. O span fica: é a memória do que aconteceu depois do toast
+sumir.
+
+### Dois bugs reais achados no caminho
+
+**1. O Check-in do Dia gravava no dia errado.** O formulário sempre foi
+montado com os valores de HOJE e nada reagia à troca de data. Escolher um
+dia passado e salvar gravava os valores de hoje por cima daquele dia — as
+10 chaves vão sempre em `campos`, e `salvar_checkin_dia` sobrescreve toda
+chave presente. Com botão isso exigia um clique distraído; com auto-save
+passaria a acontecer sozinho. Ou seja: a callback de recarga não é um
+extra, é **pré-requisito** do auto-save.
+
+**2. O "Salvar" do popup de traçado era mudo.** Devolvia `no_update` sem
+dizer nada quando o preço era ilegível. O comentário no próprio código
+registrava que o Jesué relatou "não salva" em 2026-07-14 — a correção da
+época tirou o `ValueError` que derrubava a callback, mas deixou o botão sem
+resposta, que para quem usa é a mesma coisa. Agora a recusa é visível.
+
+### O guarda-corpo do auto-save: o "eco"
+
+Auto-save que também **carrega** nos próprios inputs tem uma armadilha: o
+Dash dispara callback para componente recém-inserido na árvore, e a recarga
+por data escreve justamente nos campos que são Input do save. Sem proteção,
+**abrir** a aba Bem-Estar gravaria um check-in que ninguém tocou, e ainda
+com toast a cada visita.
+
+Um `dcc.Store` guarda o retrato do que acabou de sair do disco; o save é
+pulado quando os valores da tela são idênticos a ele. É o mesmo
+signature-diffing já usado no trio de 6 s do Histórico. Para o eco nunca
+divergir da montagem, os dois saem da MESMA função
+(`_valores_checkin_do_registro`) — se cada um calculasse o seu, um default
+diferente faria a abertura da tela parecer uma edição.
+
+`testes/teste_checkin_autosave.py` cobre os dois modos de falha: round-trip
+disco→tela (se o que volta não for idêntico ao que foi salvo, o eco nunca
+casa e cada montagem vira gravação) e um teste estrutural de que as duas
+callbacks **derivam** sua ordem de `CAMPOS_CHECKIN_DIA` em vez de repetir a
+lista na mão — o que gravaria cada valor na coluna errada, em silêncio.
+
+Ajuste de base: o id do toast virou contador em vez de hash do conteúdo.
+Com hash, dois saves seguidos do mesmo campo produziam a mesma mensagem,
+logo o mesmo id — e o Mantine trata id repetido como atualização, não como
+nova notificação. O 2º "Salvo" dentro de 4 s não aparecia, que é silêncio
+exatamente onde o auto-save mais precisa confirmar.
+
+**Fora de escopo de propósito**: `gerenciar_estrategias` não recebeu os
+toasts — outra sessão está reescrevendo essa função agora (migração pro
+drawer/cards) e aplicar ali seria colidir com trabalho em voo. É o único
+cadastro sem toast; quem fechar aquela reforma usa `_status_ok`/
+`_status_alerta` como os outros 9 já usam.
+
+---
+
+## 2026-08-28 — Cadastro de Estratégias vira cards + campos modelados no ebook "5 Estratégias" + mídia (imagem/anexo)
+
+Jesué trouxe `referencia/5-estrategias-mercado-internacional.pdf` (ebook de
+1 minuto XAUUSD/US100/BTCUSD) e pediu pra implementar os 5 setups como
+novos itens do sistema, com upgrade geral no Cadastro de Estratégias:
+campos modelados na estrutura do ebook, exibição em cards, e a
+possibilidade de anexar imagem (ilustração do setup) e arquivo (PDF/doc de
+consulta) por estratégia.
+
+**Escopo — catálogo/base de conhecimento, não motor de sinal.** Fora de
+propósito: detecção automática/ao vivo desses 5 setups (candle patterns,
+overlay no gráfico) — projeto à parte, do tamanho do S/R Engine, se um dia
+for pedido.
+
+- `COLUNAS_ESTRATEGIAS` (`diario_trade.py`) ganhou 10 campos novos
+  (`ativo_ideal`, `janela_ideal`, `regra_stop`, `regra_alvo`,
+  `passo_a_passo`, `quando_nao_operar`, `erro_mais_comum`, `imagem_capa`,
+  `imagens_ilustracao`, `anexos`) — todos opcionais/retrocompatíveis,
+  `reindex` defensivo em `criar_estrategia`/`editar_estrategia` (mesmo
+  cuidado do bug de Gerenciamento de Risco, 2026-08-05).
+- Mecanismo de mídia NOVO — pasta própria `PASTA_ESTRATEGIA_MIDIAS`
+  (`config_backtest.py`), separada de `PASTA_DIARIO_IMAGENS` (presa ao
+  naming de trade/posição): `salvar_imagem_ilustracao_estrategia`/
+  `remover_imagem_ilustracao_estrategia` (galeria de diagramas, mesmo
+  resize de `salvar_imagem`) e `salvar_anexo_estrategia`/
+  `remover_anexo_estrategia` (PDF/doc/txt — **não existia mecanismo de
+  anexo genérico em lugar nenhum do sistema antes disto**; extensão e
+  tamanho validados antes de gravar qualquer byte). Duas rotas Flask novas
+  (`/estrategia-imagens/`, `/estrategia-anexos/`), cada uma com regex de
+  whitelist própria.
+- UI (`diario_app_classico.py`): `_tabela_estrategias` (linha de tabela)
+  virou `_grid_cards_estrategias`/`_card_estrategia` (grid de cards, capa +
+  categoria colorida + contadores de passo/anexo), e o form único inline
+  migrou pro `_drawer_editor` compartilhado (mesma casca de Novo Trade/
+  Editar Trade) — `_bloco_editar_estrategia`. Criar mantém o drawer
+  ABERTO trocando pro id recém-criado (em vez de fechar), já que
+  ilustração/anexo só ficam habilitados depois que a estratégia tem um
+  `slug` salvo.
+- Seed idempotente dos 5 setups (`_seed_estrategias_ebook_se_necessario`,
+  checagem por slug) — textos são paráfrase própria da lógica de cada
+  setup, nunca transcrição do PDF; títulos já são termos genéricos de
+  mercado (Rompimento da Abertura, Pullback na Estrutura, Rejeição na
+  VWAP, Sweep de Topo e Fundo/Caça de Liquidez, Operando o Range), mesmo
+  cuidado de direitos autorais do caso "Método Prime" (2026-08-19) — zero
+  atribuição a curso/professor.
+- Verificado: suite de smoke test em scratch (paths monkeypatched) cobrindo
+  criar/editar/desativar + salvar/remover imagem + salvar/remover anexo +
+  rejeição de extensão não permitida — todos passaram. Restart do
+  `diario_app_classico.py` confirmou a seed rodando contra o parquet REAL
+  (49 estratégias, 5 novas presentes, as 44 antigas com os campos novos em
+  `None`, nenhum dado antigo corrompido).
+
+### Pós-implementação: 3 bugs reais de navegação (2 corrigidos, 1 em aberto)
+
+O Jesué reportou "clico em Estratégia e abre o histórico" ao testar. Achados,
+em ordem:
+
+1. **`ReferenceError` derrubando o roteamento inteiro** — `btn-diario-add-
+   estrategia` (o botão Salvar do Drawer) era `Input` de id FIXO, só
+   existindo depois que o Drawer abre. Misturado no mesmo callback
+   (`gerenciar_estrategias`) com `Input` em padrão (`{'type':'diario-
+   estrategia-desativar','index':ALL}`), essa combinação faz o dash-
+   renderer revalidar TODOS os Inputs/Outputs do callback a cada troca de
+   seção, e o id ausente derrubava tudo em silêncio. Mesma classe de bug já
+   documentada no CLAUDE.md, e o mesmo padrão já resolvido uma vez neste
+   arquivo pros overlays de imagem/pendência (2026-07-27, ver comentário
+   perto de `diario-sub-aba-conteudo`). Corrigido: `btn-diario-add-
+   estrategia`, `estrategia-upload-ilustracao`/`estrategia-upload-anexo`
+   viraram ids em padrão; `diario-estrategia-status`/`estrategia-galeria-
+   ilustracoes`/`estrategia-lista-anexos` viraram SEMPRE montados (`_bloco_
+   editar_estrategia(None)` vira `conteudo_inicial` do Drawer, `_drawer_
+   editor` ganhou esse parâmetro novo); `gerenciar_estrategias` não escreve
+   mais direto em `diario-tabela-estrategias` (Output lazy) — só incrementa
+   `store-diario-estrategias-refresh` (Store global), e uma callback nova
+   (`atualizar_grid_estrategias`, Input de id fixo) reconstrói o grid.
+2. **Corrida entre 2 callbacks reagindo ao mesmo Input** — `montar_sub_aba_
+   diario` (reconstrói o shell) e o antigo `atualizar_estrategias`
+   (preenchia o conteúdo) reagiam ao MESMO `store-diario-sub-aba`, sem
+   garantia de ordem entre as 2 respostas HTTP independentes — se o shell
+   chegasse DEPOIS do preenchimento, sobrescrevia com um placeholder vazio
+   de novo. Corrigido fundindo os dois numa callback só, síncrona (`'estra
+   tegias': _construir_diario_estrategias` direto no dict, mesmo padrão já
+   usado por `historico`/`posicao`/`padroes` — nunca tiveram esse
+   problema por isso); `atualizar_estrategias` removida.
+3. **Mesmo depois de (1) e (2), a seção às vezes ainda voltava pro
+   Histórico.** Confirmado ao vivo (log server-side com stack trace +
+   monkey-patch de `fetch` no browser, isolando cada hipótese) que o
+   PRÓPRIO dash-renderer emitia um 2º dispatch sozinho pra `store-diario-
+   sub-aba`, ~1,4-1,6s depois de qualquer troca pra 'estrategias'
+   especificamente (nunca pra posicao/padroes/historico), revertendo pro
+   valor default 'historico'. Descartado, cada um com teste isolado
+   dedicado: Store duplicado no layout, outro Output Python pra esse id,
+   `set_props` chamado 2x, hot-reload (`debug=False`), `dcc.Interval`
+   órfão, timing de hidratação. Uma mitigação de JS (reforçar o valor 3x)
+   foi tentada nesta rodada e descartada por dar resultado inconsistente —
+   ver a entrada seguinte (2026-08-29) pra causa raiz real e correção
+   definitiva.
+
+---
+
+## 2026-08-29 — Causa raiz real do bug de navegação da seção Estratégias, achada e corrigida
+
+Continuação da entrada anterior. O Jesué apontou, com razão, que a sessão
+tinha gasto mais de 1h sem resolver — o gargalo real era estar testando por
+tentativa-e-erro no navegador (cada rodada custa um ciclo completo de
+restart+abrir aba+esperar) em vez de investigar a fonte. Mudança de método:
+**ler o código-fonte do próprio Dash**, que já vem instalado localmente,
+sem minificação — `site-packages/dash/dash-renderer/build/dash_renderer.
+dev.js` (existe ao lado do `.min.js` que o navegador carrega). Isso troca
+"adivinhar e testar no navegador" por "ler a lógica real", muito mais
+barato por tentativa.
+
+**Causa raiz**: o cliente do Dash (`src/index.js`, função `observer`) limita
+a **12 callbacks/observers em execução simultânea** — o excedente vira fila
+(`prioritized`/`blocked`, reordenada por profundidade da cadeia, não por
+ordem de chegada). Cada card de estratégia usa **2 ids em padrão** (capa
+clicável = editar, botão = desativar). Com o catálogo real (49 estratégias,
+36 ativas na tela), isso é até ~72-98 ids em padrão montados de uma vez —
+muito acima do limite. A fila sobrecarregada é o que faz o cliente
+"esquecer" o valor certo de `store-diario-sub-aba` e cair de volta no
+default pouco depois — não é um bug de lógica deste app, é o cliente do
+Dash engasgando com volume.
+
+Confirmado por calibração ao vivo (3 rodadas rápidas, cada uma restart +
+1 verificação, não mais tentativa-cega): 5 cards (10 ids) funciona, 12
+cards (24 ids) funciona, 20 cards (40 ids) quebra. AG-Grid do mini-
+dashboard testado à parte e descartado como causa (funciona igual com ou
+sem ele, contanto que o número de cards esteja baixo).
+
+**Correção real**: paginar o grid de Estratégias em `_ESTRATEGIAS_PAGINA_
+TAMANHO = 12` cards por página (mesma ordem de grandeza de `_GALERIA_
+PAGINA_TAMANHO`, que já paginava a Galeria do Histórico por motivo de
+performance, sem saber que também evitaria este bug). `_grid_cards_
+estrategias(df, pagina)` agora fatia e mostra navegação "‹ Página X de Y
+(N estratégias) ›"; `gerenciar_estrategias`/`navegar_pagina_estrategias`
+escrevem em `store-diario-estrategias-pagina`, e `atualizar_grid_
+estrategias` (Input de id fixo, sem padrão nenhum) reconstrói só o grid —
+resolve pra qualquer quantidade de estratégias cadastradas no futuro, não
+só as de hoje. A mitigação de JS da entrada anterior (reforçar o valor 3x)
+foi revertida — não fazia mais sentido com a causa raiz corrigida, e só
+adicionava complexidade.
+
+**Verificado**: 3 idas-e-voltas consecutivas reais (posição↔estratégias)
+via `dashboard.py`, no fluxo real de clique — 100% de acerto, grid com
+paginação visível e funcional, dados reais (36 estratégias ativas)
+corretos.
+
+**Mídia real anexada nas 5 estratégias do ebook** (pedido do Jesué em
+seguida): PDF (`pymupdf`, instalado ad hoc só no interpretador do projeto
+— `pip install` direto no `.exe` de `pythoncore-3.14-64`, não no Python
+default do PATH) usado pra (1) recortar o diagrama de cada estratégia
+direto da página certa do PDF (`page.get_drawings()` achou a caixa exata
+do diagrama — sem precisar chutar coordenadas) e (2) anexar o PDF inteiro
+como arquivo de estudo. Os 5 recortes + os 5 anexos foram salvos via
+`salvar_imagem_ilustracao_estrategia`/`salvar_anexo_estrategia` direto no
+catálogo real (não é dado de teste). Confirmado: rotas Flask servindo 200,
+`imagem_capa`/`imagens_ilustracao`/`anexos` corretos no parquet, `<img>`
+aparecendo no HTML renderizado do grid (páginas 2 e 3, onde essas 5 caem
+alfabeticamente).
+
+## 2026-08-29 (2) — O bug de navegação REABRIU; a causa raiz de cima estava errada
+
+O Jesué reportou de novo: paginar o grid de Estratégias fazia a tela
+alternar entre Estratégias e Diário. A causa raiz da entrada anterior
+("limite de 12 callbacks simultâneos do cliente") foi **refutada por
+teste direto**: tirar TODOS os ids em padrão da paginação/cards (cards e
+botões de navegação 100% client-side, via novo `assets/estrategia_cards.js`
++ `dash_clientside.set_props`, mesmo padrão de `assets/hero_gauges.js`) não
+resolveu — o bug persistiu igual, mesmo com zero ids rastreados pelo Dash
+envolvidos na interação.
+
+Investigação mais funda, lendo a resposta de rede real (`fetch`
+monkey-patchado + um parser recursivo validando a estrutura `{props, type,
+namespace}` de toda árvore de componente de cada resposta): **o JSON que o
+servidor devolve está sempre estruturalmente correto** — zero anomalias em
+dezenas de respostas capturadas. O problema é 100% no cliente: ao aplicar
+certas respostas, o React lança `Minified React error #31: object with
+keys {props, type, namespace}` e a página inteira reverte pro layout
+estático (dá pra confirmar isso lendo o texto renderizado — some, aparece
+"HISTÓRICO" de novo, e vários componentes em padrão do Histórico dão
+"re-disparo fantasma" de `n_clicks=0`, exatamente o efeito colateral já
+documentado no `CLAUDE.md` pra esse padrão).
+
+**3 achados que descartam Estratégias/paginação como causa**:
+1. O erro acontece na PRIMEIRA troca de sub-aba (Histórico → Estratégias),
+   sem nenhum clique de paginação envolvido.
+2. Troca de sub-aba pra "Posição" (não relacionada a Estratégias) quebra
+   do mesmo jeito.
+3. **Rodando o `diario_app_classico.py` do `git HEAD` (sem NENHUMA
+   mudança desta sessão) numa porta separada (8059), isolado, o MESMO bug
+   reproduz.** Ou seja, isto não é uma regressão introduzida agora — é um
+   bug que já existia no código anterior a este trabalho todo.
+
+Suspeita mais forte, ainda NÃO implementada (fica pra uma tarefa própria):
+Histórico é a única sub-aba pré-renderizada de forma estática no
+`app.layout` (todas as outras nascem vazias e são montadas sob demanda por
+`montar_sub_aba_diario`) — suas 2 callbacks de analytics
+(`atualizar_historico`, `atualizar_evolucao_periodo`) **não têm
+`prevent_initial_call`**, então disparam sozinhas em TODO carregamento de
+página. Se o usuário troca de sub-aba antes delas resolverem, a resposta
+atrasada pode ser exatamente o gatilho que corrompe a árvore do cliente —
+mesma classe de corrida já documentada e corrigida uma vez para
+`montar_sub_aba_diario` (ver entrada de 2026-08-28), só que desta vez a
+fonte da corrida são as callbacks do PRÓPRIO Histórico, não a de troca de
+seção. Fix ainda não tentado: pré-preencher o conteúdo inicial de
+Histórico direto no `app.layout` (mesmo padrão já usado em
+`diario-tabela-estrategias`) + `prevent_initial_call=True` nas duas —
+elimina o disparo automático por completo sem deixar Histórico em branco
+no primeiro load.
+
+**O que ficou desta rodada, mesmo sem resolver o sintoma**: a paginação de
+Estratégias virou genuinamente mais robusta — `_grid_cards_estrategias`
+pré-renderiza todas as páginas (escondidas via CSS `display:none`) e
+`assets/estrategia_cards.js` só alterna visibilidade + atualiza o rótulo,
+zero Output do Dash disparado pela paginação em si. Isso é uma melhoria
+real (elimina de vez a classe de bug "Output aninhado dentro de Output"),
+mas não era a causa do sintoma relatado.
 
 ---
 

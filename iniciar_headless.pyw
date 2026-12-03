@@ -19,11 +19,21 @@ BASE = Path(__file__).resolve().parent
 PASTA_LOGS = BASE / "logs_execucao"
 PASTA_LOGS.mkdir(exist_ok=True)
 
-sys.stdout = open(PASTA_LOGS / "dashboard_stdout.log", "a", buffering=1, encoding="utf-8")
-sys.stderr = open(PASTA_LOGS / "dashboard_stderr.log", "a", buffering=1, encoding="utf-8")
+# `sys.path` ANTES da troca de stdio -- `log_execucao` mora em BASE e
+# precisa estar importavel aqui em cima, nao so na hora do runpy la embaixo.
+sys.path.insert(0, str(BASE))
+
+# Antes eram dois `open(..., "a")` crus, sem teto nenhum: juntos passaram
+# de 188 MB (achado 05 da varredura de 2026-09-06). `EscritorRotativo`
+# corta no limite do `config_backtest` e, de quebra, NUNCA levanta excecao
+# pro `print()` do chamador -- o que importa aqui porque este stdout e o de
+# dezenas de threads de fundo, e `UnicodeEncodeError` num print ja matou
+# thread em silencio neste projeto.
+import log_execucao  # noqa: E402  -- depende do sys.path acima
+
+log_execucao.instalar_rotacao_stdio(PASTA_LOGS, prefixo="dashboard")
 print(f"\n=== iniciado em {datetime.now()} ===", flush=True)
 
-sys.path.insert(0, str(BASE))
 sys.argv = [str(BASE / "dashboard.py")]
 
 

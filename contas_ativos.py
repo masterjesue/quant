@@ -225,6 +225,12 @@ def _seed_ativos() -> pd.DataFrame:
     ]
     for nome_nt in cfg.ATIVOS_NINJATRADER:
         linhas.append(_linha(nome_nt, "NinjaTrader"))
+    # Forex Dukascopy (2026-09-01) — candle histórico fundo pro Quant Lab.
+    # XAUUSD/EURUSD já entraram acima via cTrader (o histórico re-source pra
+    # Dukascopy é só troca de fonte, não muda o cadastro). Aqui só os NOVOS.
+    for nome_duka in cfg.ATIVOS_DUKASCOPY:
+        if nome_duka not in {l["nome_broker"] for l in linhas}:
+            linhas.append(_linha(nome_duka, "Dukascopy"))
 
     for i, linha in enumerate(linhas):
         linha["id"] = i + 1
@@ -324,6 +330,30 @@ def desativar_ativo(id_ativo: int) -> bool:
     """Soft-delete só — mesmo tratamento de Estratégias (catálogo mais
     referenciado/fundamental não ganha hard-delete)."""
     return editar_ativo(id_ativo, ativo=False, status=STATUS_ATIVO_INATIVO)
+
+
+def garantir_ativos_dukascopy() -> list[str]:
+    """Idempotente. Cria no catálogo os ativos forex novos de
+    `cfg.ATIVOS_DUKASCOPY` que ainda não existem (US100/GBPUSD/USDJPY num
+    catálogo criado antes de 2026-09-01; XAUUSD/EURUSD já existem via
+    cTrader). O `_seed_ativos` já cobre instalação nova — esta função é o
+    caminho de MIGRAÇÃO pra quem já tem o Parquet. Chamada no topo de
+    `run_backtest.rodar_setup_dukascopy`. Devolve os nomes criados agora."""
+    existentes = set(listar_ativos(somente_ativos=False)["nome_broker"])
+    criados = []
+    for nome in cfg.ATIVOS_DUKASCOPY:
+        if nome in existentes:
+            continue
+        criar_ativo(
+            nome_broker=nome, nome_exibicao=nome, corretora="Dukascopy",
+            moeda=cfg.MOEDA_ATIVO.get(nome, "USD"),
+            unidade_pontuacao=cfg.UNIDADE_PONTUACAO_ATIVO.get(nome, "pts"),
+            tamanho_pip=cfg.TAMANHO_PIP.get(nome),
+            tem_pipeline_quant_lab=True, tem_tick_persistencia=False,
+            origem_descoberta="seed_dukascopy",
+        )
+        criados.append(nome)
+    return criados
 
 
 def registrar_ativo_auto_descoberto(nome_broker: str, corretora: str) -> int:

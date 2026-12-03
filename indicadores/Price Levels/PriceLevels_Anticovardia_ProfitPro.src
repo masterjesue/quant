@@ -1,0 +1,384 @@
+//===================================================================
+//  PRICE LEVELS ANTICOVARDIA(R)  -  por Jesue Solara
+//  Metodo Anticovardia(R).  Profit Pro/Ultra (NTSL)
+//  Versao 3.2    Data: 2026-09-01
+//  Nome ao salvar no Profit: "Price Levels Anticovardia"
+//-------------------------------------------------------------------
+//  UM indicador para qualquer ativo.  Baseline = FECHAMENTO do
+//  periodo anterior (CloseD(1)) - o padrao que funciona para todos.
+//  Cada ativo reage num nivel % diferente; por isso a lista de
+//  niveis e' ampla (9 slots liga/desliga por lado).
+//
+//  Input BaselineAjuste: 0 = fechamento (padrao) ; 1 = PRECO DE AJUSTE
+//  do pregao anterior, via PriorCote(4) (o "ajuste anterior" da B3).
+//  Se a bolsa do ativo nao publica ajuste, volta ao fechamento.
+//
+//  Indicador NEUTRO: marca apenas os niveis (% da baseline) onde o
+//  preco costuma reagir.  Entrada, stop e alvo ficam a criterio do
+//  operador.  O texto e' a distancia em % da baseline.
+//
+//  Padrao ligado: 0,60 / 1,00 / 1,20 / 1,60 / 1,80 / 2,00% (cada lado).
+//  Extras desligados: 0,80 / 2,20 / 2,60%.
+//
+//  Origem: adaptacao do Metodo JUST (Paulinho Lima).
+//  Desenha SO o periodo atual.  Cores: secao CORES.  Sem "botao":
+//  Editar Indicador > Salvar como padrao.
+//-------------------------------------------------------------------
+//  Aparencia:
+//    BASELINE ........ cinza,          pontilhada, texto "BASELINE"
+//    Niveis ACIMA .... rosa,           tracejada,  texto "+X,XX%"
+//    Niveis ABAIXO ... verde-azulado,  tracejada,  texto "-X,XX%"
+//===================================================================
+
+input
+  MostrarTextos(1);
+  IniciarNoFechAnterior(0);
+  BaselineAjuste(0);
+
+  N1_On(1);
+  N1_Pc(0.60);
+  N2_On(0);
+  N2_Pc(0.80);
+  N3_On(1);
+  N3_Pc(1.00);
+  N4_On(1);
+  N4_Pc(1.20);
+  N5_On(1);
+  N5_Pc(1.60);
+  N6_On(1);
+  N6_Pc(1.80);
+  N7_On(1);
+  N7_Pc(2.00);
+  N8_On(0);
+  N8_Pc(2.20);
+  N9_On(0);
+  N9_Pc(2.60);
+
+  AncEsp(1);
+  AncEst(2);
+  AncFonte(10);
+  AncPos(1);
+  NivEsp(1);
+  NivEst(1);
+  NivFonte(10);
+  NivPos(3);
+
+var
+  corAnc    : Integer;
+  corAcima  : Integer;
+  corAbaixo : Integer;
+
+  ultimaChave      : Float;
+  iniPeriodoData   : Integer;
+  basePeriodoAtual : Float;
+
+  chaveAtual : Float;
+  novaChave  : Boolean;
+  dentroCalc : Boolean;
+  gBase      : Float;
+  vBaseRef   : Float;
+  sBaseTxt   : String;
+  i          : Integer;
+  efAbs      : Float;
+  sSig       : String;
+  sTxt       : String;
+  vPosAnc    : Integer;
+  vPosNiv    : Integer;
+  dIniDraw   : Integer;
+  dFimDraw   : Integer;
+
+  Lon    : array[1..18] of Integer;
+  Lpreco : array[1..18] of Float;
+  Lcor   : array[1..18] of Integer;
+  Lpc    : array[1..18] of Float;
+  Lsig   : array[1..18] of Integer;
+
+begin
+  //================= CORES =================
+  corAnc    := RGB(145, 145, 145);
+  corAcima  := RGB(230, 30, 120);
+  corAbaixo := RGB(20, 160, 135);
+
+  //================= baseline do periodo =================
+  //  vBaseRef = referencia do periodo anterior.
+  //  BaselineAjuste = 0 -> fechamento (CloseD(1))
+  //  BaselineAjuste = 1 -> preco de ajuste anterior (PriorCote(4));
+  //                        se a bolsa nao publica ajuste, volta ao fechamento.
+  if (BaselineAjuste = 1) then
+  begin
+    vBaseRef := PriorCote(4);
+    if (vBaseRef <= 0) then
+      vBaseRef := CloseD(1);
+    sBaseTxt := "BASELINE (ajuste)";
+  end
+  else
+  begin
+    vBaseRef := CloseD(1);
+    sBaseTxt := "BASELINE";
+  end;
+
+  chaveAtual := Date;
+  novaChave := (chaveAtual <> ultimaChave);
+  dentroCalc := (CalcDate(Date, 6) >= LastCalcDate);
+
+  if (novaChave) then
+  begin
+    ultimaChave := chaveAtual;
+    iniPeriodoData := Date;
+    if (dentroCalc) then
+      basePeriodoAtual := vBaseRef
+    else
+      basePeriodoAtual := 0;
+  end;
+
+  gBase := 0;
+  if (LastBarOnChart) then
+  begin
+    gBase := basePeriodoAtual;
+    if (gBase <= 0) then
+      gBase := vBaseRef;
+  end;
+
+  //================= calculo e desenho =================
+  if (gBase > 0) then
+  begin
+    Lon[1] := N1_On;
+    Lon[2] := N1_On;
+    Lon[3] := N2_On;
+    Lon[4] := N2_On;
+    Lon[5] := N3_On;
+    Lon[6] := N3_On;
+    Lon[7] := N4_On;
+    Lon[8] := N4_On;
+    Lon[9] := N5_On;
+    Lon[10] := N5_On;
+    Lon[11] := N6_On;
+    Lon[12] := N6_On;
+    Lon[13] := N7_On;
+    Lon[14] := N7_On;
+    Lon[15] := N8_On;
+    Lon[16] := N8_On;
+    Lon[17] := N9_On;
+    Lon[18] := N9_On;
+
+    Lpc[1] := N1_Pc;
+    Lpc[2] := N1_Pc;
+    Lpc[3] := N2_Pc;
+    Lpc[4] := N2_Pc;
+    Lpc[5] := N3_Pc;
+    Lpc[6] := N3_Pc;
+    Lpc[7] := N4_Pc;
+    Lpc[8] := N4_Pc;
+    Lpc[9] := N5_Pc;
+    Lpc[10] := N5_Pc;
+    Lpc[11] := N6_Pc;
+    Lpc[12] := N6_Pc;
+    Lpc[13] := N7_Pc;
+    Lpc[14] := N7_Pc;
+    Lpc[15] := N8_Pc;
+    Lpc[16] := N8_Pc;
+    Lpc[17] := N9_Pc;
+    Lpc[18] := N9_Pc;
+
+    Lsig[1] := 1;
+    Lsig[2] := -1;
+    Lsig[3] := 1;
+    Lsig[4] := -1;
+    Lsig[5] := 1;
+    Lsig[6] := -1;
+    Lsig[7] := 1;
+    Lsig[8] := -1;
+    Lsig[9] := 1;
+    Lsig[10] := -1;
+    Lsig[11] := 1;
+    Lsig[12] := -1;
+    Lsig[13] := 1;
+    Lsig[14] := -1;
+    Lsig[15] := 1;
+    Lsig[16] := -1;
+    Lsig[17] := 1;
+    Lsig[18] := -1;
+
+    for i := 1 to 18 do
+    begin
+      if (Lpc[i] <= 0) then
+        Lon[i] := 0;
+      if (Lsig[i] = 1) then
+      begin
+        Lcor[i] := corAcima;
+        Lpreco[i] := gBase + gBase * Lpc[i] / 100;
+      end
+      else
+      begin
+        Lcor[i] := corAbaixo;
+        Lpreco[i] := gBase - gBase * Lpc[i] / 100;
+      end;
+    end;
+
+    //---- extensao do tracado ----
+    dIniDraw := iniPeriodoData;
+    if (IniciarNoFechAnterior = 1) then
+      dIniDraw := CalcDate(iniPeriodoData, -1);
+    dFimDraw := 0;
+
+    vPosAnc := tpTopRight;
+    if (AncPos = 0) then vPosAnc := tpTopLeft;
+    if (AncPos = 2) then vPosAnc := tpBottomLeft;
+    if (AncPos = 3) then vPosAnc := tpBottomRight;
+    vPosNiv := tpTopRight;
+    if (NivPos = 0) then vPosNiv := tpTopLeft;
+    if (NivPos = 2) then vPosNiv := tpBottomLeft;
+    if (NivPos = 3) then vPosNiv := tpBottomRight;
+
+    //---- BASELINE ----
+    sTxt := sBaseTxt;
+    if (MostrarTextos = 0) then sTxt := " ";
+    HorizontalLineCustom(gBase, corAnc, AncEsp, AncEst, sTxt, AncFonte, vPosAnc, dIniDraw, dFimDraw, 0);
+
+    //---- NIVEIS (18 chamadas desenroladas) ----
+    if (Lon[1] = 1) then
+    begin
+      efAbs := Lpc[1];
+      if (Lsig[1] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[1], Lcor[1], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[2] = 1) then
+    begin
+      efAbs := Lpc[2];
+      if (Lsig[2] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[2], Lcor[2], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[3] = 1) then
+    begin
+      efAbs := Lpc[3];
+      if (Lsig[3] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[3], Lcor[3], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[4] = 1) then
+    begin
+      efAbs := Lpc[4];
+      if (Lsig[4] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[4], Lcor[4], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[5] = 1) then
+    begin
+      efAbs := Lpc[5];
+      if (Lsig[5] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[5], Lcor[5], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[6] = 1) then
+    begin
+      efAbs := Lpc[6];
+      if (Lsig[6] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[6], Lcor[6], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[7] = 1) then
+    begin
+      efAbs := Lpc[7];
+      if (Lsig[7] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[7], Lcor[7], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[8] = 1) then
+    begin
+      efAbs := Lpc[8];
+      if (Lsig[8] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[8], Lcor[8], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[9] = 1) then
+    begin
+      efAbs := Lpc[9];
+      if (Lsig[9] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[9], Lcor[9], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[10] = 1) then
+    begin
+      efAbs := Lpc[10];
+      if (Lsig[10] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[10], Lcor[10], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[11] = 1) then
+    begin
+      efAbs := Lpc[11];
+      if (Lsig[11] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[11], Lcor[11], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[12] = 1) then
+    begin
+      efAbs := Lpc[12];
+      if (Lsig[12] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[12], Lcor[12], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[13] = 1) then
+    begin
+      efAbs := Lpc[13];
+      if (Lsig[13] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[13], Lcor[13], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[14] = 1) then
+    begin
+      efAbs := Lpc[14];
+      if (Lsig[14] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[14], Lcor[14], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[15] = 1) then
+    begin
+      efAbs := Lpc[15];
+      if (Lsig[15] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[15], Lcor[15], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[16] = 1) then
+    begin
+      efAbs := Lpc[16];
+      if (Lsig[16] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[16], Lcor[16], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[17] = 1) then
+    begin
+      efAbs := Lpc[17];
+      if (Lsig[17] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[17], Lcor[17], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+    if (Lon[18] = 1) then
+    begin
+      efAbs := Lpc[18];
+      if (Lsig[18] >= 0) then sSig := "+" else sSig := "-";
+      sTxt := sSig + FloatToString(efAbs, 2) + "%";
+      if (MostrarTextos = 0) then sTxt := " ";
+      HorizontalLineCustom(Lpreco[18], Lcor[18], NivEsp, NivEst, sTxt, NivFonte, vPosNiv, dIniDraw, dFimDraw, 0);
+    end;
+  end;
+end;

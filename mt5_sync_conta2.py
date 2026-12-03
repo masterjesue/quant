@@ -42,13 +42,15 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import logging
 
+import log_execucao  # rotação: ver `log_execucao.py` (achado 05, 2026-09-06)
+
 log = logging.getLogger('sync_mt5_conta2')
 log.setLevel(logging.INFO)
 log.propagate = False
 if not log.handlers:
-    _handler = logging.FileHandler(str(Path(__file__).parent / 'log_sync_mt5_conta2.log'), encoding='utf-8')
-    _handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
-    log.addHandler(_handler)
+    log.addHandler(
+        log_execucao.handler_rotativo(Path(__file__).parent / 'log_sync_mt5_conta2.log'))
+log_execucao.deduplicar_avisos()
 
 import config_operacional
 import contas_ativos
